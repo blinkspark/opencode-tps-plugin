@@ -2,13 +2,41 @@
 
 # @blinkspark/opencode-tps-plugin
 
+English · 中文
+
+## Overview / 简介
+
+**English**
+
+Live, previous-step and session-average tokens per second, session run time, first-token latency and cache hit rate in the OpenCode Desktop **session header**.
+
+**中文**
+
 在 OpenCode Desktop 的**会话标题栏**显示实时 / 上一轮 / 本会话平均 tokens per second、本会话运行时间、首 token 延迟和缓存命中率。
 
-五段，单行：
+Five segments, one row / 五段，单行：
 
-- 生成中：`~41 tok/s · 42 · 1m30s · TTFT 0.9s · 87%`
-- 结束后：`38 avg · 42 · 1m30s · TTFT 0.9s · 87%`
-- 紧凑：`~41 · 42 · 1m30s · 0.9s · 87%` / `38 · 42 · 1m30s · 0.9s · 87%`
+- Generating / 生成中：`~41 tok/s · 42 · 1m30s · TTFT 0.9s · 87%`
+- After a step / 结束后：`38 avg · 42 · 1m30s · TTFT 0.9s · 87%`
+- Compact / 紧凑：`~41 · 42 · 1m30s · 0.9s · 87%` / `38 · 42 · 0.9s · 87%`
+
+## Layout / 布局
+
+**English**
+
+| Segment | Display | Notes |
+| --- | --- | --- |
+| Live / previous (merged) | `~41 tok/s` while generating, `38 avg` after | The two share one slot and never show at once. While generating with no new output for 2 seconds (waiting for the first token, tool execution), it falls back to the previous step and is dimmed. |
+| Session average | `42` | Always shown; estimates carry a `~` prefix. |
+| Run time | `1m30s` | Actual busy time of this session; keeps ticking while generating or executing tools. |
+| TTFT | `TTFT 0.9s` | Time to first token; counts up live while waiting (`TTFT 1.2s…`). |
+| Cache | `87%` | Cumulative input cache hit rate of the current session. |
+
+- Hover: the merged segment shows current / previous details; the session-average segment shows counted tokens, duration, steps, long waits and estimate notes; the run-time segment splits model calls, tool calls and the total; TTFT and cache show their own details.
+- End of each step: the live value switches to the previous-step average and **stays** until the next generation, dimmed; the session average keeps accumulating.
+- Stats survive session or tab switches: the global tracker buckets events by `sessionID` and keeps its state inside the plugin.
+
+**中文**
 
 | 段 | 显示 | 说明 |
 | --- | --- | --- |
@@ -22,15 +50,21 @@
 - 每步结束：实时值切回上一轮平均值，并**一直保留**到下一次生成，颜色变淡；会话平均同时累计。
 - 切换会话或 tab 后统计不会丢失：事件由全局 tracker 按 `sessionID` 分桶记录，状态保存在插件内。
 
-插件 id：`blinkspark-tps-meter`。测试于 OpenCode Desktop `2.2.5`。
+**English** — Plugin id: `blinkspark-tps-meter`. Tested on OpenCode Desktop `2.2.5`.
 
-## 安装
+**中文** — 插件 id：`blinkspark-tps-meter`。测试于 OpenCode Desktop `2.2.5`。
+
+## Install / 安装
+
+**English**
+
+Install from npm:
 
 ```bash
 opencode plugin add @blinkspark/opencode-tps-plugin
 ```
 
-或者手动写入全局配置 `~/.config/opencode/opencode.jsonc`：
+Or add the package to the global `~/.config/opencode/opencode.jsonc`:
 
 ```jsonc
 {
@@ -38,11 +72,17 @@ opencode plugin add @blinkspark/opencode-tps-plugin
 }
 ```
 
-OpenCode Desktop 只从全局 `opencode.json(c)` 加载 GUI 插件。
+OpenCode Desktop only loads GUI plugins from the global `opencode.json(c)`.
 
-## 配置项
+**中文**
 
-需要改行为时，把条目换成对象形式：
+从 npm 安装（命令见上），或手动写入全局配置 `~/.config/opencode/opencode.jsonc`（示例见上）。OpenCode Desktop 只从全局 `opencode.json(c)` 加载 GUI 插件。
+
+## Options / 配置项
+
+**English**
+
+To change behavior, replace the entry with the object form:
 
 ```jsonc
 {
@@ -57,13 +97,23 @@ OpenCode Desktop 只从全局 `opencode.json(c)` 加载 GUI 插件。
 }
 ```
 
+| Option | Default | Notes |
+| --- | --- | --- |
+| `countReasoning` | `true` | Whether reasoning tokens count toward TPS and totals. When off, reasoning stream deltas are ignored, but TTFT still treats a reasoning event as the first token. |
+
+**中文**
+
+需要改行为时，把插件条目换成上面的对象形式。
+
 | 选项 | 默认 | 说明 |
 | --- | --- | --- |
 | `countReasoning` | `true` | 是否把 reasoning tokens 计入 TPS 与总量；关闭时 reasoning 流式增量会被忽略，但 TTFT 仍把 reasoning 事件视作首个 token |
 
-## 本地开发
+## Local Development / 本地开发
 
-把插件目录本身配置进 `opencode.jsonc` 即可，无需发布：
+**English**
+
+Point the config at the plugin directory itself; no publish is needed:
 
 ```jsonc
 {
@@ -71,39 +121,90 @@ OpenCode Desktop 只从全局 `opencode.json(c)` 加载 GUI 插件。
 }
 ```
 
-需要 Node.js（≥ 22.6，`verify` 依赖类型剥离）与 npm：
+Requires Node.js (≥ 22.6, `verify` relies on type stripping) and npm:
 
 ```bash
 npm install
-npm run build      # 产出 dist/gui-experimental.cjs
+npm run build      # writes dist/gui-experimental.cjs
 npm run typecheck
-npm run verify     # 离线回归：指标计算 + tracker 事件模拟，不发真实请求
-npm run watch      # 监听构建；GUI 热重载不稳定，加载新 bundle 通常需重启 Desktop
+npm run verify     # offline regression: metric math + tracker event simulation, no real requests
+npm run watch      # watch build; GUI hot reload is unreliable, restart Desktop to load a new bundle
 ```
 
-## 发布
+**中文**
+
+把插件目录本身配置进 `opencode.jsonc` 即可，无需发布（示例见上）。需要 Node.js（≥ 22.6，`verify` 依赖类型剥离）与 npm；各脚本的含义见上方注释，`watch` 监听到的改动通常需要重启 Desktop 才能生效。
+
+## Publishing / 发布
+
+**English**
 
 ```bash
 npm login --registry=https://registry.npmjs.org/
-npm publish        # publishConfig 已指定官方源与 public
+npm publish        # publishConfig already targets the official registry and public access
 ```
 
-`prepublishOnly` 会先执行构建和类型检查。完整的发布流程、2FA 处理、验证与常见错误见 [docs/PUBLISH.md](docs/PUBLISH.md)。
+`prepublishOnly` runs the build and type check first. See [docs/PUBLISH.md](docs/PUBLISH.md) for the full release flow, 2FA handling, verification and common errors.
 
-## 结构
+**中文**
 
+命令见上。`prepublishOnly` 会先执行构建和类型检查。完整的发布流程、2FA 处理、验证与常见错误见 [docs/PUBLISH.md](docs/PUBLISH.md)。
+
+## Structure / 结构
+
+**English**
+
+The GUI part is bundled into a single CJS file; the rest is a normal OpenCode plugin.
+
+**中文**
+
+GUI 部分会打包成单个 CJS 文件，其余部分按普通 OpenCode 插件组织。
+
+```text
+src/index.ts                 server side / 服务端（Plugin.define, id: blinkspark-tps-meter）
+src/gui.tsx                  GUI entry: registers styles and the session.header slot / GUI 入口
+src/gui/badge.tsx            view: five segments, merge logic, tooltips / 视图
+src/gui/tracker.ts           global event subscription, per-sessionID state machine / 全局事件订阅
+src/gui/metrics.ts           pure math: windows, wait splitting, totals, formatting / 纯计算
+src/gui/badge.css            badge styles / 徽标样式
+scripts/verify-metrics.mjs   offline regression: metric math + tracker simulation (npm run verify) / 离线回归
+dist/gui-experimental.cjs    build output (the GUI part must be a single CJS file) / 构建产物
 ```
-src/index.ts         服务端部分（Plugin.define，id: blinkspark-tps-meter）
-src/gui.tsx          GUI 入口：注册样式与 session.header slot
-src/gui/badge.tsx    视图：五段渲染、合并逻辑、tooltip
-src/gui/tracker.ts   全局事件订阅、按 sessionID 分桶的状态机
-src/gui/metrics.ts   纯计算：窗口、等待拆分、汇总、格式化
-src/gui/badge.css    徽标样式
-scripts/verify-metrics.mjs  离线回归：指标计算 + tracker 事件模拟（npm run verify）
-dist/gui-experimental.cjs   构建产物（GUI 部分必须为单个 CJS 文件）
-```
 
-## 计算方式
+## How It Works / 计算方式
+
+**English**
+
+| Metric | Source | Definition |
+| --- | --- | --- |
+| Live TPS | character counts of `session.text.delta` / `session.reasoning.delta`, 2-second sliding window | Estimate, prefixed with `~`; the chars/token ratio adapts from the last completed step |
+| Previous-step average | `session.step.ended.data.tokens` | `(output + reasoning) / generation window`, excluding TTFT and long waits |
+| Session average | loaded assistant messages (skipping errored / aborted) + observed `session.step.ended` | `Σ(output + reasoning) / Σ generation window`, deduped by `assistantMessageID`; failed / retried attempts excluded; long waits excluded from the denominator |
+| Session run time | model: `session.step.started → session.step.ended/failed`; tools: `session.tool.called → success/failed`; history backfill uses `time.created → time.streamed` / `time.ran → time.completed` | Model and tool are accumulated **separately**; the total is their **union**; idle time, permission prompts and retry backoff excluded; a single tool over 30 minutes counts as 30 minutes; time actually spent in failed / interrupted turns is included |
+| TTFT | `session.step.started.data.started` → first text / reasoning event | **Only text / reasoning `started` / `delta` events count**; tool-call arguments only extend the generation window and never count for TTFT; counted even with `countReasoning: false`; **failed / retried attempts are excluded** |
+| Cache hit rate | cumulative session `tokens` | `cache.read / (input + cache.read + cache.write)` |
+
+`tokens.input` is uncached input, so the denominator adds `cache.read` and `cache.write` back. The cache rate is **cumulative for the session** and follows session switches; the first request is usually 0%.
+
+The generation window prefers `session.step.streamed` (the moment the stream ends) and covers `session.tool.input.started` / `.ended`, because tool-argument tokens also count toward `tokens.output` and the server does not emit `tool.input.delta`.
+
+The server batches deltas at roughly 100 ms, and some providers flush whole chunks. If the observation window is shorter than 500 ms, there are fewer than 3 valid deltas, or the model hides reasoning, the average is computed from "first visible token → stream end" and marked `~` (with a 250 ms floor so it cannot divide out thousands of tok/s); **only a step with no visible events at all falls back to the full step duration**. The full step duration no longer includes TTFT or queueing.
+
+**Long wait**: when request start to the first visible token exceeds 10 seconds (provider queueing, rate limiting, proxy waits, hidden reasoning), the wait is recorded separately and **excluded from the generation window and the session-average denominator**; TTFT is marked `~` with a note that it includes queue/wait time rather than pure generation latency, and the session-average tooltip lists the total excluded wait. A 108-second wait is no longer displayed as `~1.8 avg`.
+
+The session average never fetches full history; it counts only currently loaded assistant messages (about the last 20/40 on Desktop) plus steps observed by the plugin. If older history is not loaded, the tooltip says so. When more than half of the accumulated time is estimated, the session average is marked `~` too.
+
+Tool-only steps have no text / reasoning tokens; TTFT keeps the value from the previous successful step that produced text and the tooltip notes that the previous step only called tools. The generation window still starts at the tool arguments, so average speed is unaffected.
+
+TTFT's main display is the **previous** step — the latest **successfully completed** step that produced text / reasoning; the tooltip also shows "average: 1.1s (12 steps)". The average only includes steps the plugin observed and that completed successfully: tool-only steps are excluded, and **failed attempts during retries are excluded** (a successful retry counts once). Steps that hit a long wait are noted as "includes N long-wait steps". While generating, the tooltip shows the average of completed steps and excludes the current one.
+
+The session average (the second number) likewise counts only successfully completed steps: partial tokens from a failed attempt do not count, and a successful retry counts once using that attempt's tokens and duration.
+
+**Run time** (its own segment) accumulates model calls and tool calls separately: model from `step.started` to `step.ended` / `step.failed` (including first-token wait), tools from `tool.called` to `tool.success` / `tool.failed`; the total is the **union**, so the two rows can add up to slightly more than the total. Permission prompts happen before `tool.called`, and retry backoff happens between two `step.started` events, so neither is counted; background shells and compaction are not counted either. A single tool over 30 minutes is capped at 30 minutes, and the tooltip notes the number of capped intervals. Time actually spent in failed / interrupted turns is kept — run time measures busy time, not quality. After a window reload or event-stream disconnect, history is backfilled from loaded messages: model uses `time.created → time.streamed` (falling back to `time.completed` when absent), tools use `time.ran → time.completed`.
+
+`session.retry.scheduled` does not participate in timing: its `at` is the future `nextRetryAt`, and every retry is immediately followed by a new `session.step.started`.
+
+**中文**
 
 | 指标 | 数据来源 | 口径 |
 | --- | --- | --- |
@@ -134,7 +235,26 @@ TTFT 主显示**上一轮**（最近一个**成功完成**且产出 text / reaso
 
 `session.retry.scheduled` 不参与计时：它的 `at` 是未来的 `nextRetryAt`，每次重试都会紧随一个新的 `session.step.started`。
 
-## 已知限制
+## Known Limitations / 已知限制
+
+**English**
+
+- Live values are estimates; the server's final token counts are authoritative.
+- TTFT only counts the first text / reasoning token; tool-only steps keep the previous value (noted in the tooltip); failed / retried attempts neither update the main display nor count toward the average.
+- The TTFT average only includes steps the plugin observed and that completed successfully; loaded historical messages have no first-token timestamps, so they cannot be backfilled.
+- Tool-argument tokens count toward the average numerator, and their generation time is estimated from `tool.input.started` / `.ended`; the server provides no finer timing.
+- The session average only counts loaded session messages and steps observed by the plugin; **loaded historical messages have no first-token timestamps, so waits cannot be split out — they use the full step duration and are marked `~`**. Full history is never fetched for stats.
+- An interrupted or failed step drops its live stats (no completed `step.ended` / `step.failed` with tokens) and does not enter the session average; the step is filled in from loaded messages after a reload.
+- Failed attempts (including failures before an automatic retry) do not count toward the session average; errored / aborted assistant messages are skipped when reloading. If a step ultimately fails and never succeeds, it contributes nothing.
+- The tool part of run time caps a single tool at 30 minutes; background shells (`session.shell.*`) and compaction are not counted.
+- Run-time history backfill can only see the `time.created` retained on the assistant message: retries overwrite the start time of the same message, so after a reload, failed attempts may be undercounted compared with live observation. If the plugin loads mid-step, the tooltip omits the first half until the step completes and is then filled in from loaded messages. The rare old message without `time.streamed` falls back to `time.completed`, in which case model time includes tool execution.
+- The plugin keeps stats for at most 32 sessions in memory (LRU eviction); older sessions are rebuilt from loaded messages when you switch back.
+- Cache hit rate depends on server-reported cumulative session tokens; the segment is hidden when the model or platform does not return cache fields.
+- Only works in OpenCode Desktop; the TUI does not load the GUI part.
+- The GUI plugin API is experimental (`gui-experimental`); the plugin targets the Desktop `2.2.5` API (dependency `^2.2.5`) and may need updates after a major OpenCode upgrade.
+- With a remote server, clock skew between client and server affects live estimates (final values are unaffected).
+
+**中文**
 
 - 实时值是估算，最终以服务端 token 统计为准。
 - TTFT 只统计 text / reasoning 的首 token；纯工具调用的 step 沿用上一步的值（tooltip 会标注）；失败 / 重试的 attempt 不更新主显示，也不计入平均。
