@@ -121,7 +121,8 @@ type DeltaKind = "text" | "reasoning"
 const MAX_SESSIONS = 32
 
 const sessions = new Map<string, SessionState>()
-const attached = new WeakSet<Data>()
+const subscriptions: Array<() => void> = []
+let attached = new WeakSet<Data>()
 let configured = true
 /** Defer notifications while a page of history is seeded (see batchSeeds). */
 let batchDepth = 0
@@ -131,17 +132,24 @@ let pendingBump = false
 // whole plugin lifetime. Header badges come and go as tabs are cached, so their
 // owner is not a safe place for the single global subscription.
 let owner: Owner | null = null
+let rootAlive = false
 let disposeRoot: () => void = () => {}
 let readVersion: () => number = () => 0
 let bump: () => void = () => {}
 
-createRoot((dispose) => {
-  disposeRoot = dispose
-  owner = getOwner()
-  const [version, setVersion] = createSignal(0)
-  readVersion = version
-  bump = () => setVersion((value) => value + 1)
-})
+function initRoot() {
+  if (rootAlive) return
+  rootAlive = true
+  createRoot((dispose) => {
+    disposeRoot = dispose
+    owner = getOwner()
+    const [version, setVersion] = createSignal(0)
+    readVersion = version
+    bump = () => setVersion((value) => value + 1)
+  })
+}
+
+initRoot()
 
 /** Subscribe to version changes so a header re-renders after any event. */
 export function version(): number {
@@ -150,8 +158,12 @@ export function version(): number {
 
 /** Withdraw the global subscriptions when the plugin goes away (hot reload). */
 export function dispose() {
+  for (const unsubscribe of subscriptions.splice(0)) unsubscribe()
+  attached = new WeakSet<Data>()
+  sessions.clear()
   owner = null
   disposeRoot()
+  rootAlive = false
 }
 
 export function key(serverID: string, sessionID: string): string {
@@ -241,16 +253,29 @@ function ensure(id: string): SessionState {
     sessions.set(id, state)
 
     if (sessions.size > MAX_SESSIONS) {
-      let oldest: string | undefined
-      let oldestTouch = Infinity
+      let idle: string | undefined
+      let idleTouch = Infinity
+      let fallback: string | undefined
+      let fallbackTouch = Infinity
       for (const [candidate, value] of sessions) {
-        if (candidate !== id && value.touched < oldestTouch) {
-          oldestTouch = value.touched
-          oldest = candidate
+        if (candidate === id) continue
+        if (value.touched < fallbackTouch) {
+          fallbackTouch = value.touched
+          fallback = candidate
+        }
+        // A running step or an in-flight history read cannot be rebuilt from
+        // the transcript without losing the current live data. Evict an idle
+        // session when one exists; fall back to the oldest if all are busy.
+        const busy = value.running || value.runtime.open.size > 0 || value.history === "loading"
+        if (busy) continue
+        if (value.touched < idleTouch) {
+          idleTouch = value.touched
+          idle = candidate
         }
       }
-      if (oldest !== undefined) {
-        sessions.delete(oldest)
+      const victim = idle ?? fallback
+      if (victim !== undefined) {
+        sessions.delete(victim)
         // Let mounted headers notice that their state was dropped: they can
         // then seed and backfill the transcript again.
         scheduleBump()
@@ -313,6 +338,7 @@ function mergeStep(state: SessionState, step: StepEntry): boolean {
 }
 
 export function configure(countReasoning: boolean) {
+  initRoot()
   if (configured === countReasoning) return
   configured = countReasoning
   sessions.clear()
@@ -401,9 +427,11 @@ export function seedStep(
   end: number,
   model?: ModelRef,
 ) {
-  // A message without a usable interval cannot contribute a rate; skipping is
-  // safer than dividing tokens by an epoch-sized or zero duration.
-  if (tokens <= 0 || !(created > 0) || !(end > created)) return
+  // A message without a usable start cannot contribute a rate. Millisecond
+  // timestamps can legitimately be equal for a very fast step; keep it with a
+  // 1 ms floor instead of dropping its tokens.
+  if (tokens <= 0 || !Number.isFinite(created) || !Number.isFinite(end)) return
+  if (!(created > 0) || end < created) return
 
   const state = ensure(key(serverID, sessionID))
   const changed = mergeStep(state, {
@@ -500,6 +528,7 @@ export function seedRun(
   tool: boolean,
   model?: ModelRef,
 ) {
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return
   if (!(start > 0) || !(end > start)) return
 
   const state = ensure(key(serverID, sessionID))
@@ -537,9 +566,11 @@ function begin(serverID: string, sessionID: string, started: number, model?: Mod
   const start = started > 0 ? started : Date.now()
   const modelValue = modelKey(model)
 
-  // A retry reuses the step slot; close a step that never reported an end
-  // before starting the new attempt.
-  closeRun(state, "step", start)
+  // A retry reuses the step slot. The provider stream (if it started) ended at
+  // `streamedAt`; closing there keeps retry backoff out of model time.
+  const previousEnd =
+    state.live.streamedAt > 0 ? Math.min(start, state.live.streamedAt) : start
+  closeRun(state, "step", previousEnd)
   state.live = freshLive(state.live.ratio, modelValue)
   state.live.startedAt = start
   state.running = true
@@ -628,6 +659,22 @@ function streamed(serverID: string, sessionID: string, at: number) {
   const time = at > 0 ? at : Date.now()
   state.live.streamedAt = Math.max(state.live.streamedAt, time)
   state.live.lastActivityAt = Math.max(state.live.lastActivityAt, time)
+  // The provider stream is over; tools may still run, but model time ends here.
+  if (state.live.startedAt > 0 && time >= state.live.startedAt) {
+    closeRun(state, "step", time)
+  }
+  notify(state)
+}
+
+/** Retry backoff is idle time: close the attempt and stop the live/TTFT clocks. */
+function retryScheduled(serverID: string, sessionID: string, at: number) {
+  const state = sessions.get(key(serverID, sessionID))
+  if (!state) return
+
+  const time = at > 0 ? at : Date.now()
+  closeAllRuns(state, time)
+  state.live = freshLive(state.live.ratio, state.live.model)
+  state.running = false
   notify(state)
 }
 
@@ -643,8 +690,10 @@ function finish(
   const live = state.live
   const produced = Math.max(0, tokens.output + (configured ? tokens.reasoning : 0))
   const end = at > 0 ? at : Date.now()
-  // The request window ends with the step, whether it succeeded or failed.
-  closeRun(state, "step", end)
+  // `step.ended` follows tool settlement. Prefer the provider stream boundary;
+  // fall back to the settlement only when the streamed event was missed.
+  const stepEnd = live.streamedAt > 0 ? Math.min(end, live.streamedAt) : end
+  closeRun(state, "step", stepEnd)
   // A step whose `step.started` was missed has no usable baseline. Leave it to
   // the transcript seed instead of dividing by epoch-sized nonsense.
   const valid = live.startedAt > 0 && live.startedAt <= end
@@ -685,6 +734,7 @@ function finish(
           fromHistory: false,
           at: end,
           model: live.model,
+          invisible: measured.invisible,
         })
       }
 
@@ -778,8 +828,13 @@ function stop(serverID: string, sessionID: string, at?: number) {
   if (!state) return
 
   // Execution-level stops close anything that is still open: a step that
-  // never reported an end, or a tool whose completion was lost.
-  closeAllRuns(state, at && at > 0 ? at : Date.now())
+  // never reported an end, or a tool whose completion was lost. If the stream
+  // boundary is known, the model span ends there, not at teardown.
+  const end = at && at > 0 ? at : Date.now()
+  if (state.live.streamedAt > 0 && state.live.streamedAt <= end) {
+    closeRun(state, "step", state.live.streamedAt)
+  }
+  closeAllRuns(state, end)
   state.live = freshLive(state.live.ratio, state.live.model)
   state.running = false
   // Keep `ttft`: it describes the last completed step, and it must survive
@@ -792,79 +847,94 @@ function stop(serverID: string, sessionID: string, at?: number) {
  * `event.data.sessionID` instead of the currently displayed session, so steps
  * running in a background tab are still recorded.
  *
- * `session.retry.scheduled` is intentionally ignored: `data.at` is the future
- * `nextRetryAt`, and a real `session.step.started` follows each retry. Using it
- * as the step start produced `TTFT 0s…` during backoff.
+ * `session.retry.scheduled` uses `event.created` (the failure time), not
+ * `data.at` (the future `nextRetryAt`): closing the attempt there keeps retry
+ * backoff out of model time and stops the TTFT count-up. The next
+ * `session.step.started` starts a fresh attempt.
  */
 export function attach(data: Data, serverID: string) {
+  initRoot()
   if (attached.has(data)) return
   attached.add(data)
 
+  const on = ((type: string, handler: (event: never) => void) => {
+    const subscribe = data.on as unknown as (
+      type: string,
+      handler: (event: never) => void,
+    ) => () => void
+    const unsubscribe = subscribe(type, handler)
+    subscriptions.push(unsubscribe)
+    return unsubscribe
+  }) as typeof data.on
+
   const register = () => {
-    data.on("session.step.started", (event) => {
+    on("session.step.started", (event) => {
       begin(serverID, event.data.sessionID, event.data.started, event.data.model)
     })
-    data.on("session.text.started", (event) => {
+    on("session.text.started", (event) => {
       const state = ensure(key(serverID, event.data.sessionID))
       markFirstText(state.live, event.created)
       notify(state)
     })
-    data.on("session.reasoning.started", (event) => {
+    on("session.reasoning.started", (event) => {
       const state = ensure(key(serverID, event.data.sessionID))
       markFirstText(state.live, event.created)
       state.live.sawReasoningOutput = true
       notify(state)
     })
-    data.on("session.text.delta", (event) => {
+    on("session.text.delta", (event) => {
       push(serverID, event.data.sessionID, event.data.delta, event.created, "text")
     })
-    data.on("session.reasoning.delta", (event) => {
+    on("session.reasoning.delta", (event) => {
       push(serverID, event.data.sessionID, event.data.delta, event.created, "reasoning")
     })
-    data.on("session.tool.input.started", (event) => {
+    on("session.tool.input.started", (event) => {
       toolInputStart(serverID, event.data.sessionID, event.created)
     })
-    data.on("session.tool.input.ended", (event) => {
+    on("session.tool.input.ended", (event) => {
       toolInputEnd(serverID, event.data.sessionID, event.data.text, event.created)
     })
-    data.on("session.tool.called", (event) => {
+    on("session.tool.called", (event) => {
       toolStart(serverID, event.data.sessionID, event.data.id, event.created)
     })
-    data.on("session.tool.success", (event) => {
+    on("session.tool.success", (event) => {
       toolEnd(serverID, event.data.sessionID, event.data.id, event.created)
     })
-    data.on("session.tool.failed", (event) => {
+    on("session.tool.failed", (event) => {
       toolEnd(serverID, event.data.sessionID, event.data.id, event.created)
     })
-    data.on("session.step.streamed", (event) => {
+    on("session.step.streamed", (event) => {
       streamed(serverID, event.data.sessionID, event.created)
     })
-    data.on("session.step.ended", (event) => {
+    on("session.retry.scheduled", (event) => {
+      retryScheduled(serverID, event.data.sessionID, event.created)
+    })
+    on("session.step.ended", (event) => {
       finish(serverID, event.data.sessionID, event.data.assistantMessageID, event.data.tokens, event.created, false)
     })
     // Failed attempts stay out of the session average and TTFT, but the time
     // they actually spent still counts toward run time. `tokens` can be absent
     // when the failure happened before any usage was reported.
-    data.on("session.step.failed", (event) => {
+    on("session.step.failed", (event) => {
       if (event.data.tokens) {
         finish(serverID, event.data.sessionID, event.data.assistantMessageID, event.data.tokens, event.created, true)
       } else {
         stop(serverID, event.data.sessionID, event.created)
       }
     })
-    data.on("session.idle", (event) => {
+    on("session.idle", (event) => {
       stop(serverID, event.data.sessionID, event.created)
     })
-    data.on("session.execution.succeeded", (event) => {
+    on("session.execution.succeeded", (event) => {
       stop(serverID, event.data.sessionID, event.created)
     })
-    data.on("session.execution.failed", (event) => {
+    on("session.execution.failed", (event) => {
       stop(serverID, event.data.sessionID, event.created)
     })
-    data.on("session.execution.interrupted", (event) => {
+    on("session.execution.interrupted", (event) => {
       stop(serverID, event.data.sessionID, event.created)
     })
-    data.on("session.revert.committed", (event) => {
+    on("session.revert.committed", (event) => {
       reset(serverID, event.data.sessionID)
     })
   }

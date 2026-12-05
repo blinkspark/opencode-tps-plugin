@@ -7,18 +7,29 @@ export type HistoryStatus = "idle" | "loading" | "complete" | "partial" | "faile
 
 export const HISTORY_PAGE_LIMIT = 200
 export const MAX_HISTORY_PAGES = 10
+/** Failed reads retry a few times before the tooltip keeps the bound for good. */
+export const HISTORY_RETRY_MAX = 3
+const RETRY_BASE_MS = 30_000
+const RETRY_CAP_MS = 300_000
+
+export function historyRetryDelay(attempt: number): number {
+  return Math.min(RETRY_BASE_MS * 2 ** Math.max(0, attempt), RETRY_CAP_MS)
+}
 
 /**
  * Whether the displayed totals may still be missing older messages.
- * A failed read only matters when the client itself has more to load; while
- * loading, the client's `more` flag is likewise the honest answer.
+ *
+ * The plugin's own server read is independent of the client store cursor: the
+ * client can report `more === false` before its initial sync finishes, or when
+ * it has loaded a different window. A read that is still in flight, truncated
+ * or failed therefore stays incomplete regardless of `more`; only a completed
+ * read is authoritative.
  */
 export function historyIncomplete(history: HistoryStatus, more: boolean): boolean {
   if (history === "complete") return false
   if (history === "partial") return true
-  // idle / loading / failed: the client's own cursor says whether older
-  // messages exist. A failed read over an already-complete transcript is not
-  // an incomplete total.
+  if (history === "loading" || history === "failed") return true
+  // idle: the read has not started yet; the client cursor is the best signal.
   return more
 }
 

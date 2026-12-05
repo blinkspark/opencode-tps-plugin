@@ -1,7 +1,14 @@
 import { Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
 import type { MountedSession } from "@opencode/plugin/gui"
 import type { SessionMessageInfo } from "@opencode/client/promise"
-import { backfillOnce, fetchHistory, historyIncomplete, type HistoryStatus } from "./history"
+import {
+  HISTORY_RETRY_MAX,
+  backfillOnce,
+  fetchHistory,
+  historyIncomplete,
+  historyRetryDelay,
+  type HistoryStatus,
+} from "./history"
 import * as tracker from "./tracker"
 import {
   TICK_MS,
@@ -50,6 +57,12 @@ const historyNote = (history: HistoryStatus) => {
 
 export function TpsBadge(props: TpsBadgeProps) {
   const [tick, setTick] = createSignal(0)
+  let retryTimer: ReturnType<typeof setTimeout> | undefined
+  let retryAttempts = 0
+  let retrySession = ""
+  onCleanup(() => {
+    if (retryTimer) clearTimeout(retryTimer)
+  })
 
   // The global subscription lives in the tracker's own owner, so this is
   // idempotent even when several headers (cached tabs) mount at once.
@@ -129,7 +142,37 @@ export function TpsBadge(props: TpsBadgeProps) {
     if (props.session.pending) return
     const serverID = props.session.server.id
     const sessionID = props.session.id
-    if (tracker.historyStatus(serverID, sessionID) !== "idle") return
+    const sessionKey = tracker.key(serverID, sessionID)
+    if (retrySession !== sessionKey) {
+      retrySession = sessionKey
+      retryAttempts = 0
+      if (retryTimer) {
+        clearTimeout(retryTimer)
+        retryTimer = undefined
+      }
+    }
+    const status = tracker.historyStatus(serverID, sessionID)
+
+    if (status !== "failed" && retryTimer) {
+      clearTimeout(retryTimer)
+      retryTimer = undefined
+    }
+
+    if (status === "failed") {
+      // A transient network/server failure should not disable the read for the
+      // rest of the plugin lifetime. Retry a few times with backoff; a remount
+      // starts a fresh attempt budget.
+      if (retryTimer || retryAttempts >= HISTORY_RETRY_MAX) return
+      const delay = historyRetryDelay(retryAttempts)
+      retryAttempts += 1
+      retryTimer = setTimeout(() => {
+        retryTimer = undefined
+        tracker.setHistory(serverID, sessionID, "idle")
+      }, delay)
+      return
+    }
+
+    if (status !== "idle") return
 
     const client = props.session.server.client
     void backfillOnce(tracker.key(serverID, sessionID), async (signal) => {
@@ -145,6 +188,7 @@ export function TpsBadge(props: TpsBadgeProps) {
         // resolved; never overwrite the replacement run's status.
         if (signal.aborted) return "failed"
         tracker.setHistory(serverID, sessionID, result)
+        if (result === "complete") retryAttempts = 0
         return result
       } catch (error) {
         if (!signal.aborted) tracker.setHistory(serverID, sessionID, "failed")
@@ -268,8 +312,14 @@ export function TpsBadge(props: TpsBadgeProps) {
       `本会话平均：${suffix}${formatRate(tps)} tok/s`,
       `已统计 ${formatTokens(totals.tokens)} tok / ${formatDuration(totals.ms)} · ${totals.steps} 步`,
     ]
-    if (totals.longWaitSteps > 0) {
-      lines.push(`${totals.longWaitSteps} 步含长等待（等待 ${formatDuration(totals.waitMs)} 未计入）`)
+    const excludedWait = Math.max(0, totals.waitMs - totals.invisibleWaitMs)
+    if (totals.longWaitSteps > 0 && excludedWait > 0) {
+      lines.push(`${totals.longWaitSteps} 步含长等待（可拆分等待 ${formatDuration(excludedWait)} 未计入）`)
+    }
+    if (totals.invisibleSteps > 0) {
+      lines.push(
+        `${totals.invisibleSteps} 步无可见输出，按整步耗时估算（等待 ${formatDuration(totals.invisibleWaitMs)} 含在分母内）`,
+      )
     }
     if (totals.approxMs > 0) lines.push("部分 step 为估算值（整步或可见窗口）")
     if (incomplete) lines.push(historyNote(state.history))
@@ -395,6 +445,22 @@ export function TpsBadge(props: TpsBadgeProps) {
         return {
           label: `TTFT ${formatSeconds(measured)}`,
           title: ["首个 token 延迟（当前步）", ...detailLines].join("\n"),
+        }
+      }
+
+      // Tool-only steps start output without any text/reasoning token; do not
+      // count that as TTFT. Keep the previous successful value instead.
+      if (state.live.firstOutputAt > 0 && state.live.firstTextAt === 0) {
+        if (!state.ttft) return undefined
+        const mark = state.ttft.approx || state.ttft.longWait ? "~" : ""
+        const value = `${mark}${formatSeconds(state.ttft.ms)}`
+        return {
+          label: props.compact ? value : `TTFT ${value}`,
+          title: [
+            "当前步只有工具调用，沿用更早一次的值",
+            ...(state.ttft.model ? [`沿用模型：${modelLabel(state.ttft.model)}`] : []),
+            ...detailLines,
+          ].join("\n"),
         }
       }
 

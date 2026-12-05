@@ -47,6 +47,8 @@ export interface StepEntry {
   at: number
   /** Model key of the step, when the event or transcript message carries it. */
   model?: string
+  /** No visible text/reasoning/tool output; the whole step is the only window. */
+  invisible?: boolean
 }
 
 export interface Totals {
@@ -55,6 +57,9 @@ export interface Totals {
   waitMs: number
   approxMs: number
   longWaitSteps: number
+  /** Long-wait time from steps with no visible output, so it is in the denominator. */
+  invisibleWaitMs: number
+  invisibleSteps: number
   steps: number
 }
 
@@ -112,6 +117,8 @@ export interface StepMeasurement {
   approx: boolean
   longWait: boolean
   reliable: boolean
+  /** No visible output, so the wait cannot be split from generation. */
+  invisible: boolean
 }
 
 export function clamp(value: number, min: number, max: number): number {
@@ -325,12 +332,26 @@ export function measureStep(input: StepTimingInput): StepMeasurement {
   } = input
 
   const timingStart = firstCountedAt > 0 ? firstCountedAt : firstOutputAt
-  const observedEnd = Math.max(streamedAt, lastActivityAt, lastDeltaAt)
+  // The provider stream ends before tools settle. Once `streamedAt` is known,
+  // later tool activity must not extend the model's generation window.
+  const observedEnd =
+    streamedAt > 0 ? Math.max(streamedAt, lastDeltaAt) : Math.max(lastActivityAt, lastDeltaAt)
   const observedSpan = timingStart > 0 && observedEnd >= timingStart ? observedEnd - timingStart : 0
   const reliable =
     !ignoredReasoning && countedDeltas >= MIN_AVG_DELTAS && observedSpan >= MIN_AVG_SPAN_MS
 
-  const waitMs = startedAt > 0 && firstOutputAt > 0 ? Math.max(0, firstOutputAt - startedAt) : 0
+  // Fully hidden output (reasoning tokens reported, nothing streamed) has no
+  // visible window to split. Report the whole attempt as the wait; the caller
+  // marks the entry invisible and keeps the full duration in the denominator.
+  const invisible = startedAt > 0 && firstOutputAt === 0
+  const waitMs =
+    startedAt > 0
+      ? invisible
+        ? Math.max(0, (streamedAt > 0 ? streamedAt : end) - startedAt)
+        : firstOutputAt > 0
+          ? Math.max(0, firstOutputAt - startedAt)
+          : 0
+      : 0
   const longWait = waitMs > LONG_WAIT_MS
 
   let genMs: number
@@ -350,7 +371,7 @@ export function measureStep(input: StepTimingInput): StepMeasurement {
         : Math.max(1, (streamedAt > 0 ? streamedAt : end) - startedAt)
   }
 
-  return { genMs, waitMs, approx: !reliable, longWait, reliable }
+  return { genMs, waitMs, approx: !reliable, longWait, reliable, invisible }
 }
 
 export function totalsOf(entries: Iterable<StepEntry>): Totals {
@@ -359,6 +380,8 @@ export function totalsOf(entries: Iterable<StepEntry>): Totals {
   let waitMs = 0
   let approxMs = 0
   let longWaitSteps = 0
+  let invisibleWaitMs = 0
+  let invisibleSteps = 0
   let steps = 0
 
   for (const step of entries) {
@@ -367,10 +390,14 @@ export function totalsOf(entries: Iterable<StepEntry>): Totals {
     waitMs += step.waitMs
     if (step.approx) approxMs += step.genMs
     if (step.longWait) longWaitSteps += 1
+    if (step.invisible) {
+      invisibleSteps += 1
+      invisibleWaitMs += step.waitMs
+    }
     steps += 1
   }
 
-  return { tokens, ms, waitMs, approxMs, longWaitSteps, steps }
+  return { tokens, ms, waitMs, approxMs, longWaitSteps, invisibleWaitMs, invisibleSteps, steps }
 }
 
 /** Session totals split by model key, so tooltips can show one row per model. */

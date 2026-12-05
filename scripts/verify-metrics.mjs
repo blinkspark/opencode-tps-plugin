@@ -124,6 +124,40 @@ console.log("hidden reasoning:", h)
 assert.equal(h.reliable, false)
 assert.ok(h.genMs >= 3_000, "falls back to full step duration")
 
+// With a real start, fully hidden output is reported as an invisible step: the
+// wait is measured and the full duration stays in the denominator.
+const invisible = measureStep({
+  startedAt: 1_000,
+  firstOutputAt: 0,
+  firstCountedAt: 0,
+  lastDeltaAt: 0,
+  lastActivityAt: 0,
+  streamedAt: 61_000,
+  countedDeltas: 0,
+  ignoredReasoning: true,
+  end: 61_100,
+})
+assert.equal(invisible.invisible, true)
+assert.equal(invisible.waitMs, 60_000, "the whole attempt is the invisible wait")
+assert.equal(invisible.longWait, true)
+assert.equal(invisible.approx, true)
+assert.ok(invisible.genMs >= 60_000)
+const invisibleTotals = totalsOf([
+  {
+    id: "invisible",
+    tokens: 100,
+    genMs: invisible.genMs,
+    waitMs: invisible.waitMs,
+    approx: invisible.approx,
+    longWait: invisible.longWait,
+    fromHistory: false,
+    at: 1,
+    invisible: true,
+  },
+])
+assert.equal(invisibleTotals.invisibleSteps, 1)
+assert.equal(invisibleTotals.invisibleWaitMs, 60_000)
+
 // ---- 5. Tool-only step: window starts at the tool input, not the request --
 // TTFT itself is not computed here: tracker only uses firstTextAt for that.
 const tool = measureStep({
@@ -143,6 +177,22 @@ assert.equal(tool.waitMs, 1_000, "wait ends at the first tool output")
 assert.equal(tool.genMs, 4_000, "window is tool output -> stream end")
 assert.equal(tool.longWait, false)
 assert.equal(rateOf(80, tool.genMs), 20)
+
+// Tool activity after the provider stream must not extend the generation
+// window: step.streamed is the model boundary, tool.success comes later.
+const afterStream = measureStep({
+  startedAt: 1_000,
+  firstOutputAt: 1_500,
+  firstCountedAt: 1_500,
+  lastDeltaAt: 1_900,
+  lastActivityAt: 61_000,
+  streamedAt: 2_000,
+  countedDeltas: 5,
+  ignoredReasoning: false,
+  end: 61_100,
+})
+assert.equal(afterStream.genMs, 500, "the window ends at step.streamed")
+assert.equal(afterStream.waitMs, 500)
 
 // ---- 6. Run intervals: union, open windows and the tool cap --------------
 const spans = []
@@ -305,6 +355,42 @@ assert.equal(snap().run.totalMs, 3_500, "both the failed attempt and the retry c
 assert.equal(snap().run.modelMs, 3_500, "both attempts are model time")
 assert.equal(snap().run.toolMs, 0)
 
+// A pre-output retry publishes retry.scheduled instead of step.failed. The
+// backoff between attempts is idle time: it must not enter model/run time or
+// make TTFT count up.
+const backoffSES = { sessionID: "ses_backoff" }
+const backoffAt = 1_200_000
+emit("session.step.started", backoffAt, { ...backoffSES, started: backoffAt })
+emit("session.step.streamed", backoffAt + 1_000, { ...backoffSES })
+emit("session.retry.scheduled", backoffAt + 1_000, {
+  ...backoffSES,
+  assistantMessageID: "msg_backoff",
+  attempt: 1,
+  at: backoffAt + 31_000,
+  error: { type: "rate-limit", message: "429" },
+})
+const backoff = tracker.snapshot("srv", backoffSES.sessionID)
+assert.equal(backoff.run.totalMs, 1_000, "the failed attempt's stream time is kept")
+assert.equal(backoff.run.modelMs, 1_000)
+assert.equal(backoff.running, false, "the session is idle during retry backoff")
+assert.equal(backoff.live.startedAt, 0, "TTFT stops counting through the backoff")
+assert.equal(backoff.ttft, undefined)
+
+const retryStart = backoffAt + 31_000
+emit("session.step.started", retryStart, { ...backoffSES, started: retryStart })
+emit("session.text.delta", retryStart + 500, { ...backoffSES, delta: "ok" })
+emit("session.step.ended", retryStart + 1_500, {
+  ...backoffSES,
+  assistantMessageID: "msg_backoff",
+  tokens: tokens(10),
+})
+assert.equal(
+  tracker.snapshot("srv", backoffSES.sessionID).run.totalMs,
+  2_500,
+  "the 30s retry backoff is not model time",
+)
+assert.equal(tracker.snapshot("srv", backoffSES.sessionID).ttft.ms, 500)
+
 // A later attempt fails with no text at all: nothing changes, and it must not
 // be mislabelled as a tool-only step.
 const failedAt = 1_060_000
@@ -324,23 +410,23 @@ assert.equal(snap().run.modelMs, 4_000)
 assert.equal(snap().run.toolMs, 0)
 
 // A successful tool-only step keeps the previous value, marks it stale, and
-// stays out of the average.
+// stays out of the average. The real order is: stream ends, then tools run,
+// then step.ended settles the step.
 const toolAt = 1_120_000
 emit("session.step.started", toolAt, { ...SES, started: toolAt })
 emit("session.tool.input.started", toolAt + 400, { ...SES })
 emit("session.tool.input.ended", toolAt + 600, { ...SES, text: '{"path":"a.ts"}' })
-emit("session.step.ended", toolAt + 1_200, {
-  ...SES,
-  assistantMessageID: "msg_3",
-  tokens: tokens(12),
-})
-
-assert.equal(snap().ttft.ms, 800)
-assert.equal(snap().ttft.stale, true, "a successful tool-only step marks the value stale")
-assert.equal(snap().ttftAverage.steps, 1, "tool-only steps stay out of the average")
-assert.equal(snap().run.totalMs, 5_200, "a tool-only step still counts as run time")
-assert.equal(snap().run.modelMs, 5_200, "a tool-only step is still model time")
-assert.equal(snap().run.toolMs, 0)
+emit("session.step.streamed", toolAt + 1_000, { ...SES })
+assert.equal(
+  runtimeWithOpen(trackOf(snap().run, "model"), toolAt + 1_000),
+  5_000,
+  "model time ends at step.streamed",
+)
+assert.equal(
+  snap().live.firstOutputAt > 0 && snap().live.firstTextAt === 0,
+  true,
+  "a tool-only step has output but no text token",
+)
 
 // Tool execution expands the window beyond the step that requested it, but
 // only from `tool.called` (after any permission prompt) to success/failure.
@@ -353,12 +439,12 @@ emit("session.tool.called", toolAt + 1_300, {
 })
 assert.equal(
   runtimeWithOpen(snap().run, toolAt + 3_300),
-  7_200,
+  7_000,
   "a running tool keeps the clock going",
 )
 assert.equal(
   runtimeWithOpen(trackOf(snap().run, "model"), toolAt + 3_300),
-  5_200,
+  5_000,
   "the open tool does not inflate model time",
 )
 assert.equal(
@@ -373,10 +459,22 @@ emit("session.tool.success", toolAt + 5_300, {
   content: [],
   executed: true,
 })
-assert.equal(snap().run.totalMs, 9_200, "tool execution is part of run time")
-assert.equal(snap().run.modelMs, 5_200)
+assert.equal(snap().run.totalMs, 9_000, "tool execution is part of run time")
+assert.equal(snap().run.modelMs, 5_000)
 assert.equal(snap().run.toolMs, 4_000)
 assert.equal(snap().run.capped, 0)
+
+emit("session.step.ended", toolAt + 5_400, {
+  ...SES,
+  assistantMessageID: "msg_3",
+  tokens: tokens(12),
+})
+assert.equal(snap().ttft.ms, 800)
+assert.equal(snap().ttft.stale, true, "a successful tool-only step marks the value stale")
+assert.equal(snap().ttftAverage.steps, 1, "tool-only steps stay out of the average")
+assert.equal(snap().run.totalMs, 9_000, "step.ended adds no time after the stream ended")
+assert.equal(snap().run.modelMs, 5_000)
+assert.equal(snap().run.toolMs, 4_000)
 
 // A tool that never returns is capped instead of counting an overnight hang.
 const hangAt = 2_000_000
@@ -388,8 +486,8 @@ emit("session.tool.called", hangAt, {
   executed: true,
 })
 emit("session.idle", hangAt + 43 * 3_600_000, { ...SES })
-assert.equal(snap().run.totalMs, 9_200 + TOOL_RUN_CAP_MS, "a hung tool stops at 30 minutes")
-assert.equal(snap().run.modelMs, 5_200)
+assert.equal(snap().run.totalMs, 9_000 + TOOL_RUN_CAP_MS, "a hung tool stops at 30 minutes")
+assert.equal(snap().run.modelMs, 5_000)
 assert.equal(snap().run.toolMs, 4_000 + TOOL_RUN_CAP_MS, "only the tool track is capped")
 assert.equal(snap().run.capped, 1)
 assert.equal(snap().run.open.length, 0, "idle closes every open interval")
@@ -658,15 +756,19 @@ await history.backfillOnce("srv:ses_sync_throw", async () => {
 })
 assert.equal(afterThrow, 1, "a synchronous failure releases the backfill slot")
 
-// Malformed historical timestamps must not create epoch-sized (or zero-length)
-// rates. A step needs a positive start and an end after it.
+// Malformed historical timestamps must not create epoch-sized rates. A positive
+// start and an end at/after it are required; same-millisecond steps keep a 1 ms
+// floor so their tokens are not dropped.
 const badTimeSES = { sessionID: "ses_bad_time" }
 tracker.seedStep("srv", badTimeSES.sessionID, "bad_zero", 100, 0, 5_000)
+tracker.seedStep("srv", badTimeSES.sessionID, "bad_nan", 100, Number.NaN, 5_000)
 tracker.seedStep("srv", badTimeSES.sessionID, "bad_reverse", 100, 5_000, 4_000)
-tracker.seedStep("srv", badTimeSES.sessionID, "bad_same", 100, 5_000, 5_000)
-assert.equal(tracker.snapshot("srv", badTimeSES.sessionID).entries.size, 0, "invalid intervals are skipped")
+tracker.seedStep("srv", badTimeSES.sessionID, "same_ms", 100, 5_000, 5_000)
+const sameMs = tracker.snapshot("srv", badTimeSES.sessionID)
+assert.equal(sameMs.entries.size, 1, "zero-length steps are kept with a floor")
+assert.equal(sameMs.entries.get("same_ms")?.genMs, 1)
 tracker.seedStep("srv", badTimeSES.sessionID, "good_time", 100, 5_000, 6_000)
-assert.equal(tracker.snapshot("srv", badTimeSES.sessionID).entries.size, 1)
+assert.equal(tracker.snapshot("srv", badTimeSES.sessionID).entries.size, 2)
 assert.equal(rateOf(100, 1_000), 100)
 
 // ---- 9. Full-history backfill ---------------------------------------------
@@ -843,11 +945,16 @@ assert.equal(midAbortSeeds, 0, "a page resolved after an abort is discarded")
 assert.equal(history.historyIncomplete("idle", true), true)
 assert.equal(history.historyIncomplete("idle", false), false)
 assert.equal(history.historyIncomplete("loading", true), true)
-assert.equal(history.historyIncomplete("loading", false), false, "nothing missing when the client has no more")
+assert.equal(history.historyIncomplete("loading", false), true, "the plugin read is independent of the client cursor")
 assert.equal(history.historyIncomplete("failed", true), true)
-assert.equal(history.historyIncomplete("failed", false), false, "a redundant failed read does not mark totals incomplete")
+assert.equal(history.historyIncomplete("failed", false), true, "a failed read cannot prove the totals are complete")
 assert.equal(history.historyIncomplete("partial", false), true)
 assert.equal(history.historyIncomplete("complete", true), false)
+assert.equal(history.HISTORY_RETRY_MAX, 3)
+assert.equal(history.historyRetryDelay(0), 30_000)
+assert.equal(history.historyRetryDelay(1), 60_000)
+assert.equal(history.historyRetryDelay(2), 120_000)
+assert.equal(history.historyRetryDelay(10), 300_000, "retry delay is capped")
 
 // Seeding a page should notify the UI once, not once per message.
 const batchSES = { sessionID: "ses_batch_seed" }
@@ -859,6 +966,24 @@ tracker.batchSeeds(() => {
 })
 assert.equal(tracker.version(), beforeBatch + 1, "a whole page produces one version bump")
 assert.equal(totalsOf(tracker.snapshot("srv", batchSES.sessionID).entries.values()).steps, 2)
+
+// LRU eviction must skip a session with a running step or an in-flight history
+// read; otherwise live data is lost and a backfill can mark a recreated state
+// complete with gaps.
+const lruRunning = { sessionID: "ses_lru_running" }
+const lruLoading = { sessionID: "ses_lru_loading" }
+const lruAt = 6_000_000
+emit("session.step.started", lruAt, { ...lruRunning, started: lruAt, model: MODEL_A })
+tracker.setHistory("srv", lruLoading.sessionID, "loading")
+for (let index = 0; index < 40; index++) {
+  tracker.seedStep("srv", `ses_lru_${index}`, `lru_${index}`, 10, 7_000_000 + index * 10, 7_001_000 + index * 10)
+}
+assert.equal(tracker.snapshot("srv", lruRunning.sessionID).running, true, "a running step survives eviction")
+assert.equal(
+  tracker.snapshot("srv", lruLoading.sessionID).history,
+  "loading",
+  "an in-flight backfill survives eviction",
+)
 
 let onceRuns = 0
 const first = history.backfillOnce("srv:ses_once", async () => {
@@ -876,6 +1001,11 @@ assert.equal(onceRuns, 1)
 history.disposeBackfills()
 
 tracker.dispose()
+assert.equal(handlers.size, 0, "dispose withdraws every event subscription")
+tracker.attach(data, "srv")
+assert.ok(handlers.size > 0, "the same data can be attached again after dispose")
+tracker.dispose()
+assert.equal(handlers.size, 0)
 rmSync(trackerDir, { recursive: true, force: true })
 console.log("tracker TTFT, run-time, per-model and history assertions passed.")
 

@@ -102,7 +102,7 @@ npm publish
 `prepublishOnly` 会自动执行：
 
 ```
-npm run build && npm run typecheck
+npm run build && npm run typecheck && npm run verify
 ```
 
 `publishConfig` 自动确保：
