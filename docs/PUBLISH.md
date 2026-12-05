@@ -16,7 +16,7 @@
 ## 1. 发布前检查
 
 ```bash
-cd /e/dev/tps-plugin
+cd /e/dev/opencode-tps-plugin
 
 git status                     # 应为 clean
 npm run typecheck
@@ -36,6 +36,7 @@ package.json
 src/gui.tsx
 src/gui/badge.css
 src/gui/badge.tsx
+src/gui/history.ts
 src/gui/metrics.ts
 src/gui/tracker.ts
 src/index.ts
@@ -113,7 +114,7 @@ npm run build && npm run typecheck
 
 ```
 npm notice Publishing to https://registry.npmjs.org/ with tag latest and public access
-+ @blinkspark/opencode-tps-plugin@0.1.0
++ @blinkspark/opencode-tps-plugin@0.1.1
 ```
 
 ## 5. 发布后验证
@@ -126,7 +127,7 @@ npm view @blinkspark/opencode-tps-plugin version --registry=https://registry.npm
 
 ```bash
 # 先移除全局配置里的本地路径条目，避免同一个插件加载两份
-# ~/.config/opencode/opencode.jsonc 中删除 "E:/dev/tps-plugin"
+# ~/.config/opencode/opencode.jsonc 中删除指向插件目录的本地路径条目
 opencode plugin add @blinkspark/opencode-tps-plugin
 ```
 
@@ -146,8 +147,8 @@ opencode api plugin.gui --param id=blinkspark-tps-meter
 打 tag：
 
 ```bash
-git tag v0.1.0
-git push --tags
+git tag v0.1.1
+git push origin v0.1.1
 ```
 
 ## 6. 版本迭代
@@ -173,7 +174,7 @@ git push --follow-tags
 | `E404 ... Not found` | 包名拼错，或 token 无该 scope 权限 | 检查包名与 token 权限 |
 | `E409 ... cannot publish over` | 版本号已存在 | `npm version patch` 后重发 |
 | `npm ERR! need auth` | 未登录，或登录到了淘宝镜像 | `npm login --registry=https://registry.npmjs.org/` |
-| 发布成功但 `opencode plugin add` 找不到 | 镜像同步延迟 / 安装源不是官方 | 等待同步，或用 `@0.1.0` 指定版本重试 |
+| 发布成功但 `opencode plugin add` 找不到 | 镜像同步延迟 / 安装源不是官方 | 等待同步，或用 `@0.1.1` 指定版本重试 |
 | 桌面端出现两个 TPS 徽标 | 本地路径与 npm 包同时配置 | 删除全局配置里的本地路径条目后重载 |
 
 ## 8. 安全检查

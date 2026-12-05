@@ -1,5 +1,6 @@
 import { createRoot, createSignal, getOwner, runWithOwner, type Owner } from "solid-js"
 import type { MountedSession } from "@opencode/plugin/gui"
+import { abortBackfill, type HistoryStatus } from "./history"
 import {
   DEFAULT_CHARS_PER_TOKEN,
   LONG_WAIT_MS,
@@ -63,9 +64,6 @@ export interface ModelSnapshot {
   run: RunInfo
 }
 
-/** How much of a session's older transcript has been backfilled. */
-export type HistoryStatus = "idle" | "loading" | "complete" | "partial" | "failed"
-
 export interface Snapshot {
   running: boolean
   live: LiveState
@@ -125,6 +123,9 @@ const MAX_SESSIONS = 32
 const sessions = new Map<string, SessionState>()
 const attached = new WeakSet<Data>()
 let configured = true
+/** Defer notifications while a page of history is seeded (see batchSeeds). */
+let batchDepth = 0
+let pendingBump = false
 
 // A private, never-disposed owner keeps the event subscriptions alive for the
 // whole plugin lifetime. Header badges come and go as tabs are cached, so their
@@ -252,7 +253,7 @@ function ensure(id: string): SessionState {
         sessions.delete(oldest)
         // Let mounted headers notice that their state was dropped: they can
         // then seed and backfill the transcript again.
-        bump()
+        scheduleBump()
       }
     }
   }
@@ -261,9 +262,36 @@ function ensure(id: string): SessionState {
   return state
 }
 
+/** Defer a notification while a seeded page is still being applied. */
+function scheduleBump() {
+  if (batchDepth > 0) {
+    pendingBump = true
+    return
+  }
+  bump()
+}
+
 function notify(state: SessionState) {
   state.touched = Date.now()
-  bump()
+  scheduleBump()
+}
+
+/**
+ * Coalesce the notifications caused by seeding a whole page of history.
+ * Without this, a 200-message page bumps the version 200 times and reruns
+ * every header memo (including O(entries) totals) after each single message.
+ */
+export function batchSeeds<T>(run: () => T): T {
+  batchDepth += 1
+  try {
+    return run()
+  } finally {
+    batchDepth -= 1
+    if (batchDepth === 0 && pendingBump) {
+      pendingBump = false
+      bump()
+    }
+  }
 }
 
 /**
@@ -373,7 +401,9 @@ export function seedStep(
   end: number,
   model?: ModelRef,
 ) {
-  if (tokens <= 0) return
+  // A message without a usable interval cannot contribute a rate; skipping is
+  // safer than dividing tokens by an epoch-sized or zero duration.
+  if (tokens <= 0 || !(created > 0) || !(end > created)) return
 
   const state = ensure(key(serverID, sessionID))
   const changed = mergeStep(state, {
@@ -702,6 +732,47 @@ function finish(
   notify(state)
 }
 
+/**
+ * A committed revert removes transcript messages, so every accumulated step,
+ * run interval and TTFT sample describes content that is no longer there.
+ * Drop the state; the badge re-seeds the loaded transcript and the backfill
+ * reads the current server history again.
+ */
+function reset(serverID: string, sessionID: string) {
+  const id = key(serverID, sessionID)
+  // A page already in flight must not seed the transcript we are about to
+  // drop, even if LRU dropped the state but left the read running.
+  abortBackfill(id)
+
+  const state = sessions.get(id)
+  if (!state) {
+    // Still let mounted headers notice that a fresh read may be needed.
+    bump()
+    return
+  }
+
+  state.entries = new Map()
+  state.ttft = undefined
+  state.ttftAverage = { totalMs: 0, steps: 0, longWaitSteps: 0 }
+  state.ttftByModel = new Map()
+  state.live = freshLive(state.live.ratio)
+  state.running = false
+  state.runtime = {
+    spans: [],
+    totalMs: 0,
+    model: [],
+    modelMs: 0,
+    tool: [],
+    toolMs: 0,
+    open: new Map(),
+    capped: 0,
+    byModel: new Map(),
+    seeded: new Set(),
+  }
+  state.history = "idle"
+  notify(state)
+}
+
 function stop(serverID: string, sessionID: string, at?: number) {
   const state = sessions.get(key(serverID, sessionID))
   if (!state) return
@@ -771,9 +842,9 @@ export function attach(data: Data, serverID: string) {
     data.on("session.step.ended", (event) => {
       finish(serverID, event.data.sessionID, event.data.assistantMessageID, event.data.tokens, event.created, false)
     })
-    // Partial tokens from a failed attempt still count for the session
-    // average; the `failed` flag keeps the attempt out of TTFT. `tokens` can be
-    // absent when the failure happened before any usage was reported.
+    // Failed attempts stay out of the session average and TTFT, but the time
+    // they actually spent still counts toward run time. `tokens` can be absent
+    // when the failure happened before any usage was reported.
     data.on("session.step.failed", (event) => {
       if (event.data.tokens) {
         finish(serverID, event.data.sessionID, event.data.assistantMessageID, event.data.tokens, event.created, true)
@@ -792,6 +863,9 @@ export function attach(data: Data, serverID: string) {
     })
     data.on("session.execution.interrupted", (event) => {
       stop(serverID, event.data.sessionID, event.created)
+    })
+    data.on("session.revert.committed", (event) => {
+      reset(serverID, event.data.sessionID)
     })
   }
 

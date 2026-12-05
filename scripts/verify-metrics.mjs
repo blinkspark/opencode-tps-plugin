@@ -223,10 +223,9 @@ mkdirSync(trackerDir, { recursive: true })
 writeFileSync(join(trackerDir, "metrics.ts"), readFileSync(metricsPath, "utf8"))
 writeFileSync(
   join(trackerDir, "tracker.ts"),
-  readFileSync(join(repoRoot, "src/gui/tracker.ts"), "utf8").replace(
-    'from "./metrics"',
-    'from "./metrics.ts"',
-  ),
+  readFileSync(join(repoRoot, "src/gui/tracker.ts"), "utf8")
+    .replace('from "./metrics"', 'from "./metrics.ts"')
+    .replace('from "./history"', 'from "./history.ts"'),
 )
 writeFileSync(join(trackerDir, "history.ts"), readFileSync(join(repoRoot, "src/gui/history.ts"), "utf8"))
 
@@ -558,11 +557,124 @@ assert.equal(
 )
 assert.equal(groupTotalsByModel(seeded.entries.values()).length, 2)
 
+// A committed revert removes the reverted messages: every accumulated number
+// derived from them must go, and the transcript is read again.
+const revertSES = { sessionID: "ses_revert" }
+const revAt = 4_000_000
+emit("session.step.started", revAt, { ...revertSES, started: revAt, model: MODEL_A })
+emit("session.text.delta", revAt + 500, { ...revertSES, delta: "hello" })
+emit("session.step.ended", revAt + 1_500, {
+  ...revertSES,
+  assistantMessageID: "rev_1",
+  tokens: tokens(20),
+})
+tracker.setHistory("srv", revertSES.sessionID, "complete")
+assert.equal(tracker.snapshot("srv", revertSES.sessionID).entries.size, 1)
+emit("session.revert.committed", revAt + 2_000, { ...revertSES, to: "rev_1" })
+const reverted = tracker.snapshot("srv", revertSES.sessionID)
+assert.equal(reverted.entries.size, 0, "a committed revert drops steps")
+assert.equal(reverted.run.totalMs, 0, "a committed revert drops run time")
+assert.equal(reverted.ttft, undefined, "a committed revert drops TTFT")
+assert.equal(reverted.ttftAverage.steps, 0)
+assert.equal(reverted.history, "idle", "the reverted session is backfilled again")
+
+// The reset must also cancel that session's in-flight read, or a stale page
+// could reseed the messages the revert removed.
+const revertAbortSES = { sessionID: "ses_revert_abort" }
+tracker.setHistory("srv", revertAbortSES.sessionID, "loading")
+let revertAborts = 0
+const revertBackfill = history.backfillOnce(
+  tracker.key("srv", revertAbortSES.sessionID),
+  async (signal) => {
+    await new Promise((_, reject) => {
+      signal.addEventListener(
+        "abort",
+        () => {
+          revertAborts += 1
+          reject(new Error("aborted"))
+        },
+        { once: true },
+      )
+    })
+    return "complete"
+  },
+)
+emit("session.revert.committed", revAt + 2_000, { ...revertAbortSES, to: "rev_1" })
+await revertBackfill.catch(() => {})
+assert.equal(revertAborts, 1, "a revert aborts the session's backfill")
+assert.equal(tracker.snapshot("srv", revertAbortSES.sessionID).history, "idle")
+
+// Aborting one session's backfill must not block a replacement read, and the
+// aborted run's cleanup must not remove the replacement.
+let abortedRuns = 0
+const aborted = history.backfillOnce("srv:ses_abort", async (signal) => {
+  await new Promise((_, reject) => {
+    signal.addEventListener(
+      "abort",
+      () => {
+        abortedRuns += 1
+        reject(new Error("aborted"))
+      },
+      { once: true },
+    )
+  })
+  return "complete"
+})
+history.abortBackfill("srv:ses_abort")
+
+let replacementRuns = 0
+let releaseReplacement = () => {}
+const gate = new Promise((resolve) => {
+  releaseReplacement = resolve
+})
+const replacement = history.backfillOnce("srv:ses_abort", async () => {
+  replacementRuns += 1
+  await gate
+  return "complete"
+})
+await aborted.catch(() => {})
+// The aborted run's cleanup must not delete the replacement that is still in
+// flight, or a third caller would start yet another read.
+assert.equal(
+  await history.backfillOnce("srv:ses_abort", async () => "complete"),
+  undefined,
+  "the replacement read stays registered",
+)
+releaseReplacement()
+await replacement
+assert.equal(abortedRuns, 1)
+assert.equal(replacementRuns, 1, "an aborted session can start a fresh backfill")
+
+// A synchronous throw must release the slot instead of leaving the session
+// permanently "in flight".
+const syncThrow = history.backfillOnce("srv:ses_sync_throw", () => {
+  throw new Error("boom")
+})
+await syncThrow.catch(() => {})
+let afterThrow = 0
+await history.backfillOnce("srv:ses_sync_throw", async () => {
+  afterThrow += 1
+  return "complete"
+})
+assert.equal(afterThrow, 1, "a synchronous failure releases the backfill slot")
+
+// Malformed historical timestamps must not create epoch-sized (or zero-length)
+// rates. A step needs a positive start and an end after it.
+const badTimeSES = { sessionID: "ses_bad_time" }
+tracker.seedStep("srv", badTimeSES.sessionID, "bad_zero", 100, 0, 5_000)
+tracker.seedStep("srv", badTimeSES.sessionID, "bad_reverse", 100, 5_000, 4_000)
+tracker.seedStep("srv", badTimeSES.sessionID, "bad_same", 100, 5_000, 5_000)
+assert.equal(tracker.snapshot("srv", badTimeSES.sessionID).entries.size, 0, "invalid intervals are skipped")
+tracker.seedStep("srv", badTimeSES.sessionID, "good_time", 100, 5_000, 6_000)
+assert.equal(tracker.snapshot("srv", badTimeSES.sessionID).entries.size, 1)
+assert.equal(rateOf(100, 1_000), 100)
+
 // ---- 9. Full-history backfill ---------------------------------------------
 const fullSES = { sessionID: "ses_full_history" }
-const assistant = (id, start, end, output, tool) => ({
+const assistant = (id, start, end, output, tool, model) => ({
   type: "assistant",
   id,
+  model,
   time: { created: start, streamed: end, completed: end },
   content: tool ? [{ type: "tool", id: `${id}_call`, time: { ran: start + 100, completed: end } }] : [],
   tokens: tokens(output),
@@ -574,33 +686,54 @@ const client = {
       calls.push(input)
       if (input.cursor === undefined) {
         return {
-          data: [assistant("old1", 1_000, 2_000, 100, true), { type: "user", id: "u1" }],
+          data: [assistant("old1", 1_000, 2_000, 100, true, MODEL_A), { type: "user", id: "u1" }],
           cursor: { next: "c1" },
         }
       }
       if (input.cursor === "c1") {
-        return { data: [assistant("old2", 3_000, 4_000, 200, false)], cursor: { next: null } }
+        return { data: [assistant("old2", 3_000, 4_000, 200, false, MODEL_B)], cursor: { next: null } }
       }
       throw new Error(`unexpected cursor ${input.cursor}`)
     },
   },
 }
 const seen = []
-const seed = (message) => {
-  seen.push(message.id)
-  const end = message.time.streamed
-  tracker.seedStep("srv", fullSES.sessionID, message.id, message.tokens.output, message.time.created, end)
-  tracker.seedRun("srv", fullSES.sessionID, `step:${message.id}:${end}`, message.time.created, end, false)
-  for (const part of message.content) {
-    if (part.type !== "tool" || !part.time.ran || !part.time.completed) continue
+let seedPages = 0
+const seed = (messages) => {
+  seedPages += 1
+  for (const message of messages) {
+    seen.push(message.id)
+    const end = message.time.streamed
+    tracker.seedStep(
+      "srv",
+      fullSES.sessionID,
+      message.id,
+      message.tokens.output,
+      message.time.created,
+      end,
+      message.model,
+    )
     tracker.seedRun(
       "srv",
       fullSES.sessionID,
-      `tool:${message.id}:${part.id}:${part.time.completed}`,
-      part.time.ran,
-      part.time.completed,
-      true,
+      `step:${message.id}:${end}`,
+      message.time.created,
+      end,
+      false,
+      message.model,
     )
+    for (const part of message.content) {
+      if (part.type !== "tool" || !part.time.ran || !part.time.completed) continue
+      tracker.seedRun(
+        "srv",
+        fullSES.sessionID,
+        `tool:${message.id}:${part.id}:${part.time.completed}`,
+        part.time.ran,
+        part.time.completed,
+        true,
+        message.model,
+      )
+    }
   }
 }
 
@@ -617,6 +750,7 @@ assert.equal(calls[0].limit, history.HISTORY_PAGE_LIMIT)
 assert.equal(calls[0].order, "desc", "the first page mirrors the client's initial sync")
 assert.equal(calls[1].cursor, "c1")
 assert.deepEqual(seen, ["old1", "old2"], "non-assistant rows are ignored")
+assert.equal(seedPages, 2, "each page is seeded as one batch")
 
 const fullState = tracker.snapshot("srv", fullSES.sessionID)
 assert.equal(fullState.run.modelMs, 2_000, "both historical model windows are counted")
@@ -625,6 +759,15 @@ assert.equal(fullState.run.totalMs, 2_000, "an overlapping tool is unioned, not 
 const fullTotals = totalsOf(fullState.entries.values())
 assert.equal(fullTotals.tokens, 300, "older steps enter the session average")
 assert.equal(fullTotals.steps, 2)
+
+// Fetched messages carry their model into the per-model breakdown.
+assert.equal(fullState.entries.get("old1")?.model, modelKey(MODEL_A))
+assert.equal(fullState.entries.get("old2")?.model, modelKey(MODEL_B))
+const fullA = fullState.models.find((row) => row.key === modelKey(MODEL_A))?.run
+assert.equal(runtimeWithOpen(trackOf(fullA, "model"), 10_000), 1_000)
+assert.equal(runtimeWithOpen(trackOf(fullA, "tool"), 10_000), 900, "history tools keep the message model")
+assert.equal(runtimeWithOpen(fullA, 10_000), 1_000)
+assert.equal(groupTotalsByModel(fullState.entries.values()).length, 2)
 
 await history.fetchHistory(client, fullSES.sessionID, seed)
 assert.equal(
@@ -649,6 +792,73 @@ assert.equal(
   "an endless cursor is bounded",
 )
 assert.equal(cappedPages, history.MAX_HISTORY_PAGES)
+
+// A cursor that does not advance must stop immediately instead of reading the
+// same page ten times.
+let repeatCalls = 0
+const repeatClient = {
+  message: {
+    async list() {
+      repeatCalls += 1
+      return { data: [], cursor: { next: "same" } }
+    },
+  },
+}
+assert.equal(
+  await history.fetchHistory(repeatClient, "ses_repeat_history", () => {}),
+  "partial",
+  "a stuck cursor is reported as partial",
+)
+assert.equal(repeatCalls, 2, "a repeated cursor is detected after one retry")
+
+// An abort before or during a request must not seed its page.
+const preAbort = new AbortController()
+preAbort.abort()
+let preAbortSeeds = 0
+await assert.rejects(
+  history.fetchHistory(client, "ses_pre_abort", () => {
+    preAbortSeeds += 1
+  }, preAbort.signal),
+)
+assert.equal(preAbortSeeds, 0, "an already-aborted read seeds nothing")
+
+const midAbort = new AbortController()
+const slowClient = {
+  message: {
+    async list() {
+      midAbort.abort()
+      return { data: [assistant("mid", 1_000, 2_000, 10, false, MODEL_A)], cursor: { next: null } }
+    },
+  },
+}
+let midAbortSeeds = 0
+await assert.rejects(
+  history.fetchHistory(slowClient, "ses_mid_abort", () => {
+    midAbortSeeds += 1
+  }, midAbort.signal),
+)
+assert.equal(midAbortSeeds, 0, "a page resolved after an abort is discarded")
+
+// The bound only reflects messages that may actually be missing.
+assert.equal(history.historyIncomplete("idle", true), true)
+assert.equal(history.historyIncomplete("idle", false), false)
+assert.equal(history.historyIncomplete("loading", true), true)
+assert.equal(history.historyIncomplete("loading", false), false, "nothing missing when the client has no more")
+assert.equal(history.historyIncomplete("failed", true), true)
+assert.equal(history.historyIncomplete("failed", false), false, "a redundant failed read does not mark totals incomplete")
+assert.equal(history.historyIncomplete("partial", false), true)
+assert.equal(history.historyIncomplete("complete", true), false)
+
+// Seeding a page should notify the UI once, not once per message.
+const batchSES = { sessionID: "ses_batch_seed" }
+const beforeBatch = tracker.version()
+tracker.batchSeeds(() => {
+  tracker.seedStep("srv", batchSES.sessionID, "batch_1", 10, 100_000, 101_000)
+  tracker.seedStep("srv", batchSES.sessionID, "batch_2", 20, 102_000, 103_000)
+  assert.equal(tracker.version(), beforeBatch, "notifications are deferred inside the batch")
+})
+assert.equal(tracker.version(), beforeBatch + 1, "a whole page produces one version bump")
+assert.equal(totalsOf(tracker.snapshot("srv", batchSES.sessionID).entries.values()).steps, 2)
 
 let onceRuns = 0
 const first = history.backfillOnce("srv:ses_once", async () => {

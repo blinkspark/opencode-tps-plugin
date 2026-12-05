@@ -26,14 +26,14 @@ Five segments, one row / 五段，单行：
 
 | Segment | Display | Notes |
 | --- | --- | --- |
-| Live / previous (merged) | `~41 tok/s` while generating, `38 avg` after | The two share one slot and never show at once. While generating with no new output for 2 seconds (waiting for the first token, tool execution), it falls back to the previous step and is dimmed. |
+| Live / previous (merged) | `~41 tok/s` while generating, `38 avg` after | The two share one slot and never show at once. While generating with no new output for 2 seconds (waiting for the first token), or while tools run between steps, it falls back to the previous step and is dimmed. |
 | Session average | `42` | Always shown; estimates carry a `~` prefix. |
 | Run time | `1m30s` | Actual busy time of this session; keeps ticking while generating or executing tools. |
 | TTFT | `TTFT 0.9s` | Time to first token; counts up live while waiting (`TTFT 1.2s…`). |
 | Cache | `87%` | Cumulative input cache hit rate of the current session. |
 
 - Hover: the merged segment shows current / previous details and their models; the session-average segment shows counted tokens, duration, steps, long waits and estimate notes; the run-time segment splits model calls, tool calls and the total; TTFT and cache show their own details.
-- Per model: once a session uses more than one model, the session-average, run-time and TTFT tooltips add a breakdown by `provider/model` (up to 6 rows, sorted by tokens/steps). Cache hit rate is session-cumulative and cannot be split per model.
+- Per model: once a session uses more than one model, the session-average, run-time and TTFT tooltips add a breakdown by `provider/model` (up to 6 rows, sorted by tokens, steps or run time). Cache hit rate is session-cumulative and cannot be split per model.
 - End of each step: the live value switches to the previous-step average and **stays** until the next generation, dimmed; the session average keeps accumulating.
 - Stats survive session or tab switches: the global tracker buckets events by `sessionID` and keeps its state inside the plugin.
 
@@ -41,14 +41,14 @@ Five segments, one row / 五段，单行：
 
 | 段 | 显示 | 说明 |
 | --- | --- | --- |
-| 实时 / 上一轮（合并） | 生成中 `~41 tok/s`，结束后 `38 avg` | 两段共用一个位置，互斥显示。生成中但 2 秒窗口没有新增量（等首 token、工具执行）时回退显示上一轮并置灰 |
+| 实时 / 上一轮（合并） | 生成中 `~41 tok/s`，结束后 `38 avg` | 两段共用一个位置，互斥显示。生成中但 2 秒窗口没有新增量（等首 token）或两步之间工具执行时，回退显示上一轮并置灰 |
 | 本会话平均 | `42` | 始终显示；估算值带 `~` |
 | 运行时间 | `1m30s` | 本会话实际忙碌时长；生成或工具执行时持续累加 |
 | TTFT | `TTFT 0.9s` | 首 token 延迟；等待首 token 时实时累加（`TTFT 1.2s…`） |
 | 缓存 | `87%` | 当前会话累计的输入缓存命中率 |
 
 - 悬停：合并段显示本轮 / 上一轮明细及其模型；会话平均段显示已统计 token、耗时、步数、长等待与估算说明；运行时间段分开显示模型调用、工具调用与合计；TTFT / 缓存段显示各自明细。
-- 分模型：一个会话用过多个模型后，会话平均、运行时间与 TTFT 的 tooltip 会按 `provider/model` 列出各自数值（最多 6 行，按 token / 步数排序）；缓存命中率是会话累计值，无法按模型拆分。
+- 分模型：一个会话用过多个模型后，会话平均、运行时间与 TTFT 的 tooltip 会按 `provider/model` 列出各自数值（最多 6 行，按 token、步数或运行时间排序）；缓存命中率是会话累计值，无法按模型拆分。
 - 每步结束：实时值切回上一轮平均值，并**一直保留**到下一次生成，颜色变淡；会话平均同时累计。
 - 切换会话或 tab 后统计不会丢失：事件由全局 tracker 按 `sessionID` 分桶记录，状态保存在插件内。
 
@@ -119,7 +119,7 @@ Point the config at the plugin directory itself; no publish is needed:
 
 ```jsonc
 {
-  "plugins": ["E:/dev/tps-plugin"],
+  "plugins": ["/absolute/path/to/opencode-tps-plugin"],
 }
 ```
 
@@ -170,7 +170,7 @@ src/gui/tracker.ts           global event subscription, per-sessionID state mach
 src/gui/history.ts           silent paged read of the full assistant transcript / 静默分页读取完整历史
 src/gui/metrics.ts           pure math: windows, wait splitting, totals, formatting / 纯计算
 src/gui/badge.css            badge styles / 徽标样式
-scripts/verify-metrics.mjs   offline regression: metric math + tracker simulation (npm run verify) / 离线回归
+scripts/verify-metrics.mjs   offline regression: metric math + tracker + history pagination (npm run verify) / 离线回归
 dist/gui-experimental.cjs    build output (the GUI part must be a single CJS file) / 构建产物
 ```
 
@@ -198,7 +198,9 @@ The server batches deltas at roughly 100 ms, and some providers flush whole chun
 
 **Long wait**: when request start to the first visible token exceeds 10 seconds (provider queueing, rate limiting, proxy waits, hidden reasoning), the wait is recorded separately and **excluded from the generation window and the session-average denominator**; TTFT is marked `~` with a note that it includes queue/wait time rather than pure generation latency, and the session-average tooltip lists the total excluded wait. A 108-second wait is no longer displayed as `~1.8 avg`.
 
-The session average and run time are backfilled from the full assistant transcript: the messages already loaded in the client (about the last 20/40 on Desktop) are seeded immediately, and the older ones are then read page by page through `session.message.list` on the server's raw client — **without loading them into the chat view**. The read is limited to 10 pages of 200 messages; while it is in flight, truncated or failed, the tooltips keep a `≥` bound and say so, and drop it once complete. When more than half of the accumulated time is estimated, the session average is marked `~` too.
+The session average and run time are backfilled from the full assistant transcript: the messages already loaded in the client (about the last 20/40 on Desktop) are seeded immediately, and the older ones are then read page by page through `session.message.list` on the server's raw client — **without loading them into the chat view**. The read is limited to 10 pages of 200 messages; while older messages may still be missing (the read is in flight, truncated, or failed while the client still has a cursor), the tooltips keep a `≥` bound and say so, and drop it once complete. When more than half of the accumulated time is estimated, the session average is marked `~` too.
+
+A committed revert (`session.revert.committed`) discards the locally accumulated steps, run time and TTFT for that session and starts a fresh backfill: the removed messages no longer describe the transcript.
 
 Tool-only steps have no text / reasoning tokens; TTFT keeps the value from the previous successful step that produced text and the tooltip notes that the previous step only called tools. The generation window still starts at the tool arguments, so average speed is unaffected.
 
@@ -232,7 +234,9 @@ The session average (the second number) likewise counts only successfully comple
 
 **长等待**：请求开始到首个可见 token 超过 10 秒（provider 排队、限流、代理等待、隐藏 reasoning）时，等待时间单独记录，**不计入生成窗口，也不计入会话平均的分母**；TTFT 会标 `~` 并注明「含排队/等待，非纯生成延迟」，会话平均的 tooltip 会列出未计入的等待总时长。这一步不会再把 108 秒的等待显示成 `~1.8 avg`。
 
-会话平均和运行时间会从完整的 assistant 历史回填：先立即统计客户端已加载的消息（桌面端约最近 20/40 条），再通过服务端的原始 client 分页读取更早的消息（`session.message.list`），**不会把历史加载进聊天窗口**。读取上限为 10 页、每页 200 条；在补全中、被截断或失败时悬停信息会保留 `≥` 并说明原因，补全完成后去掉。累计耗时中超过一半来自估算时，会话平均也会标 `~`。
+会话平均和运行时间会从完整的 assistant 历史回填：先立即统计客户端已加载的消息（桌面端约最近 20/40 条），再通过服务端的原始 client 分页读取更早的消息（`session.message.list`），**不会把历史加载进聊天窗口**。读取上限为 10 页、每页 200 条；当更早的消息可能仍缺失时（正在补全、被截断，或读取失败但客户端还有未加载的游标），悬停信息会保留 `≥` 并说明原因，补全完成后去掉。累计耗时中超过一半来自估算时，会话平均也会标 `~`。
+
+提交回退（`session.revert.committed`）会使被移除消息对应的统计失效：该会话本地累计的 step、运行时间与 TTFT 会被清空，并重新读取历史回填。
 
 纯工具调用的 step 没有 text / reasoning token，TTFT 会沿用上一次有文本输出的成功 step 的值，并在 tooltip 注明「上一步只有工具调用，沿用更早一次的值」；该 step 的生成窗口仍从工具参数开始，因此不影响平均速度。
 
@@ -252,7 +256,7 @@ TTFT 主显示**上一轮**（最近一个**成功完成**且产出 text / reaso
 - TTFT only counts the first text / reasoning token; tool-only steps keep the previous value (noted in the tooltip); failed / retried attempts neither update the main display nor count toward the average.
 - The TTFT average only includes steps the plugin observed and that completed successfully; historical messages have no first-token timestamps, so they cannot be backfilled.
 - Tool-argument tokens count toward the average numerator, and their generation time is estimated from `tool.input.started` / `.ended`; the server provides no finer timing.
-- The session average now includes the full assistant history fetched silently from the server (up to 2000 messages); **historical messages have no first-token timestamps, so waits cannot be split out — they use the full step duration and are marked `~`**. If the read is truncated or fails, the tooltip keeps `≥` and says so.
+- The session average now includes the full assistant history fetched silently from the server (up to 2000 messages); **historical messages have no first-token timestamps, so waits cannot be split out — they use the full step duration and are marked `~`**. If the read is truncated, or fails while the client still has older messages, the tooltip keeps `≥` and says so.
 - An interrupted or failed step drops its live stats (no completed `step.ended` / `step.failed` with tokens) and does not enter the session average; the step is filled in from the backfilled transcript after a reload.
 - Failed attempts (including failures before an automatic retry) do not count toward the session average; errored / aborted assistant messages are skipped when reloading. If a step ultimately fails and never succeeds, it contributes nothing.
 - The tool part of run time caps a single tool at 30 minutes; background shells (`session.shell.*`) and compaction are not counted.
@@ -270,7 +274,7 @@ TTFT 主显示**上一轮**（最近一个**成功完成**且产出 text / reaso
 - TTFT 只统计 text / reasoning 的首 token；纯工具调用的 step 沿用上一步的值（tooltip 会标注）；失败 / 重试的 attempt 不更新主显示，也不计入平均。
 - TTFT 平均只包含插件观测到的、成功完成的 step；历史消息没有 first-token 时间戳，无法补算。
 - 工具参数的 token 计入平均值分子，其生成时间按 `tool.input.started` / `.ended` 估算；服务端不提供更细的时序。
-- 会话平均现在包含从服务端静默拉取的完整 assistant 历史（最多 2000 条）；**历史消息没有首 token 时间戳，无法拆分等待，仍按整步耗时并标 `~`**。若读取被截断或失败，悬停会保留 `≥` 并说明。
+- 会话平均现在包含从服务端静默拉取的完整 assistant 历史（最多 2000 条）；**历史消息没有首 token 时间戳，无法拆分等待，仍按整步耗时并标 `~`**。若读取被截断，或失败时客户端仍有更早的消息未加载，悬停会保留 `≥` 并说明。
 - 中断或执行失败会丢弃正在进行中的 step 的实时统计（没有完成的 `step.ended` / 带 tokens 的 `step.failed`），不会写入会话平均；该 step 在重新加载后由补齐的历史补齐。
 - 失败的 attempt（含自动重试前的失败）不计入会话平均；重新加载消息时出错 / 中止的 assistant message 也会跳过。若最终失败且从未成功，该 step 不贡献统计。
 - 运行时间的工具部分对单次工具封顶 30 分钟；后台 shell（`session.shell.*`）和 compaction 不计入。

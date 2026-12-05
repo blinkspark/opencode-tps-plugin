@@ -2,25 +2,46 @@ import type { OpenCodeClient, SessionMessageAssistant } from "@opencode/client/p
 
 export type BackfillResult = "complete" | "partial" | "failed"
 
+/** How much of a session's older transcript has been backfilled. */
+export type HistoryStatus = "idle" | "loading" | "complete" | "partial" | "failed"
+
 export const HISTORY_PAGE_LIMIT = 200
 export const MAX_HISTORY_PAGES = 10
+
+/**
+ * Whether the displayed totals may still be missing older messages.
+ * A failed read only matters when the client itself has more to load; while
+ * loading, the client's `more` flag is likewise the honest answer.
+ */
+export function historyIncomplete(history: HistoryStatus, more: boolean): boolean {
+  if (history === "complete") return false
+  if (history === "partial") return true
+  // idle / loading / failed: the client's own cursor says whether older
+  // messages exist. A failed read over an already-complete transcript is not
+  // an incomplete total.
+  return more
+}
 
 /**
  * Read the full assistant transcript from the server without loading it into
  * the client store (and therefore without changing the user's chat view).
  *
  * The first page mirrors the client's own initial sync (`order: "desc"`); later
- * pages follow the server cursor, as `session.message.loadMore` does.
+ * pages follow the server cursor, as `session.message.loadMore` does. Seeding
+ * happens once per page so a long backfill causes one UI update per page, not
+ * one per message.
  */
 export async function fetchHistory(
   client: OpenCodeClient,
   sessionID: string,
-  seed: (message: SessionMessageAssistant) => void,
+  seed: (messages: readonly SessionMessageAssistant[]) => void,
   signal?: AbortSignal,
 ): Promise<BackfillResult> {
   let cursor: string | undefined
 
   for (let page = 0; page < MAX_HISTORY_PAGES; page++) {
+    if (signal?.aborted) throw new Error("aborted")
+
     const response = await client.message.list(
       {
         sessionID,
@@ -32,9 +53,14 @@ export async function fetchHistory(
       { signal },
     )
 
-    for (const message of response.data) {
-      if (message.type === "assistant") seed(message)
-    }
+    // Some clients resolve an already-started request even after an abort;
+    // never seed a page that belongs to a transcript we no longer show.
+    if (signal?.aborted) throw new Error("aborted")
+
+    const assistants = response.data.filter(
+      (message): message is SessionMessageAssistant => message.type === "assistant",
+    )
+    if (assistants.length > 0) seed(assistants)
 
     const next = response.cursor.next ?? undefined
     if (!next) return "complete"
@@ -56,11 +82,33 @@ export function backfillOnce(
 
   const controller = new AbortController()
   active.set(id, controller)
-  return run(controller.signal).finally(() => active.delete(id))
+
+  let pending: Promise<BackfillResult>
+  try {
+    pending = run(controller.signal)
+  } catch (error) {
+    if (active.get(id) === controller) active.delete(id)
+    return Promise.reject(error)
+  }
+
+  return pending.finally(() => {
+    // A revert may have aborted this read and started a fresh one; only remove
+    // our own controller, never the replacement.
+    if (active.get(id) === controller) active.delete(id)
+  })
+}
+
+/** Stop one session's read, e.g. after a revert invalidated its transcript. */
+export function abortBackfill(id: string) {
+  const controller = active.get(id)
+  if (!controller) return
+  active.delete(id)
+  controller.abort()
 }
 
 /** Abort outstanding reads when the plugin is disposed (hot reload). */
 export function disposeBackfills() {
-  for (const controller of active.values()) controller.abort()
+  const controllers = Array.from(active.values())
   active.clear()
+  for (const controller of controllers) controller.abort()
 }

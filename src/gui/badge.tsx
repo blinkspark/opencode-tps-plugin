@@ -1,9 +1,8 @@
 import { Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
 import type { MountedSession } from "@opencode/plugin/gui"
 import type { SessionMessageInfo } from "@opencode/client/promise"
-import { backfillOnce, fetchHistory } from "./history"
+import { backfillOnce, fetchHistory, historyIncomplete, type HistoryStatus } from "./history"
 import * as tracker from "./tracker"
-import type { HistoryStatus } from "./tracker"
 import {
   TICK_MS,
   UNKNOWN_MODEL,
@@ -43,11 +42,8 @@ type Metric = {
   fallback?: boolean
 }
 
-const historyIncomplete = (history: HistoryStatus, more: boolean) =>
-  history === "idle" ? more : history !== "complete"
-
 const historyNote = (history: HistoryStatus) => {
-  if (history === "failed") return "历史补全失败，仅统计已加载的消息"
+  if (history === "failed") return "历史补全失败，部分历史未计入"
   if (history === "partial") return "历史过长，仅补全了部分历史"
   return "已加载消息之外的历史正在补全…"
 }
@@ -118,15 +114,19 @@ export function TpsBadge(props: TpsBadgeProps) {
     const data = props.session.server.data
     const serverID = props.session.server.id
     const sessionID = props.session.id
-    seedMessages(data.session.message.list(sessionID), serverID, sessionID)
+    const messages = data.session.message.list(sessionID)
+    tracker.batchSeeds(() => seedMessages(messages, serverID, sessionID))
   })
 
   // Ask the server for the older assistant messages as well. This uses the raw
   // client, so the chat view is untouched. The status in the tracker makes the
-  // read once per session (and again if the LRU state is dropped), and keeps
-  // the tooltips honest while it is in flight or truncated.
+  // read once per session (and again if the LRU state is dropped or a revert
+  // invalidates it), and keeps the tooltips honest while it is in flight or
+  // truncated.
   createEffect(() => {
     tracker.version()
+    // A session that is still being created has no server transcript yet.
+    if (props.session.pending) return
     const serverID = props.session.server.id
     const sessionID = props.session.id
     if (tracker.historyStatus(serverID, sessionID) !== "idle") return
@@ -138,9 +138,12 @@ export function TpsBadge(props: TpsBadgeProps) {
         const result = await fetchHistory(
           client,
           sessionID,
-          (message) => seedMessages([message], serverID, sessionID),
+          (messages) => tracker.batchSeeds(() => seedMessages(messages, serverID, sessionID)),
           signal,
         )
+        // A revert or teardown may have aborted this read after the last page
+        // resolved; never overwrite the replacement run's status.
+        if (signal.aborted) return "failed"
         tracker.setHistory(serverID, sessionID, result)
         return result
       } catch (error) {
@@ -182,7 +185,13 @@ export function TpsBadge(props: TpsBadgeProps) {
       : undefined
     const lastDetail = done
       ? [
-          `上一轮：${lastPrefix}${formatRate(lastTps!)} tok/s（${formatTokens(done.tokens)} tok / ${formatSeconds(done.genMs)}${done.approx ? "，按可见窗口估算" : "，不含 TTFT 与长等待"}）`,
+          `上一轮：${lastPrefix}${formatRate(lastTps!)} tok/s（${formatTokens(done.tokens)} tok / ${formatSeconds(done.genMs)}${
+            done.approx
+              ? done.fromHistory
+                ? "，按整步耗时估算"
+                : "，按可见窗口估算"
+              : "，不含 TTFT 与长等待"
+          }）`,
           done.model ? `上一轮模型：${modelLabel(done.model)}` : undefined,
         ]
           .filter((line): line is string => Boolean(line))
@@ -227,6 +236,18 @@ export function TpsBadge(props: TpsBadgeProps) {
     }
 
     if (!done) return undefined
+
+    // Tools run between steps: no model is streaming, but the session is still
+    // busy. Keep the previous value visible and dim it, as during a first-token
+    // wait.
+    if (state.run.open.length > 0) {
+      return {
+        label: lastLabel!,
+        title: ["工具执行中，显示上一轮数值", lastDetail!].join("\n"),
+        fallback: true,
+      }
+    }
+
     return { label: lastLabel!, title: lastDetail! }
   }
 
@@ -250,7 +271,7 @@ export function TpsBadge(props: TpsBadgeProps) {
     if (totals.longWaitSteps > 0) {
       lines.push(`${totals.longWaitSteps} 步含长等待（等待 ${formatDuration(totals.waitMs)} 未计入）`)
     }
-    if (totals.approxMs > 0) lines.push("部分 step 按整步耗时估算")
+    if (totals.approxMs > 0) lines.push("部分 step 为估算值（整步或可见窗口）")
     if (incomplete) lines.push(historyNote(state.history))
 
     const grouped = groupTotalsByModel(state.entries.values()).sort(
@@ -307,19 +328,24 @@ export function TpsBadge(props: TpsBadgeProps) {
     }
     if (incomplete) lines.push(historyNote(state.history))
 
-    if (state.models.length > 1) {
+    const modelRows = state.models
+      .map((entry) => ({
+        entry,
+        modelMs: runtimeWithOpen(trackOf(entry.run, "model"), now),
+        toolMs: runtimeWithOpen(trackOf(entry.run, "tool"), now),
+        unionMs: runtimeWithOpen(entry.run, now),
+      }))
+      .filter((row) => row.unionMs > 0)
+      .sort((left, right) => right.unionMs - left.unionMs)
+    if (modelRows.length > 1) {
       lines.push("按模型（模型调用 / 工具调用 / 合计）：")
-      for (const entry of state.models.slice(0, MAX_MODEL_ROWS)) {
-        const modelMs = runtimeWithOpen(trackOf(entry.run, "model"), now)
-        const toolMs = runtimeWithOpen(trackOf(entry.run, "tool"), now)
-        const unionMs = runtimeWithOpen(entry.run, now)
-        if (unionMs <= 0) continue
+      for (const { entry, modelMs, toolMs, unionMs } of modelRows.slice(0, MAX_MODEL_ROWS)) {
         lines.push(
           `  ${modelLabel(entry.key)}：${bound}${formatDuration(modelMs)} / ${bound}${formatDuration(toolMs)} / ${bound}${formatDuration(unionMs)}`,
         )
       }
-      if (state.models.length > MAX_MODEL_ROWS) {
-        lines.push(`  其余 ${state.models.length - MAX_MODEL_ROWS} 个模型`)
+      if (modelRows.length > MAX_MODEL_ROWS) {
+        lines.push(`  其余 ${modelRows.length - MAX_MODEL_ROWS} 个模型`)
       }
     }
 
@@ -411,7 +437,7 @@ export function TpsBadge(props: TpsBadgeProps) {
     if (data.session.missing(props.session.id)) return undefined
 
     const tokens = data.session.get(props.session.id)?.tokens
-    if (!tokens) return undefined
+    if (!tokens?.cache) return undefined
 
     const read = Math.max(0, tokens.cache.read)
     const write = Math.max(0, tokens.cache.write)
