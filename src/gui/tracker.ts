@@ -63,6 +63,9 @@ export interface ModelSnapshot {
   run: RunInfo
 }
 
+/** How much of a session's older transcript has been backfilled. */
+export type HistoryStatus = "idle" | "loading" | "complete" | "partial" | "failed"
+
 export interface Snapshot {
   running: boolean
   live: LiveState
@@ -76,6 +79,7 @@ export interface Snapshot {
   run: RunInfo
   /** Per-model run-time intervals; tool spans use the model of their step. */
   models: readonly ModelSnapshot[]
+  history: HistoryStatus
 }
 
 interface ModelRuntime {
@@ -111,6 +115,7 @@ interface SessionState {
   ttftByModel: Map<string, TtftAverage>
   touched: number
   runtime: RuntimeState
+  history: HistoryStatus
 }
 
 type DeltaKind = "text" | "reasoning"
@@ -152,6 +157,18 @@ export function key(serverID: string, sessionID: string): string {
   return `${serverID}:${sessionID}`
 }
 
+/** Read without subscribing: the backfill effect must not loop on its own bump. */
+export function historyStatus(serverID: string, sessionID: string): HistoryStatus {
+  return sessions.get(key(serverID, sessionID))?.history ?? "idle"
+}
+
+export function setHistory(serverID: string, sessionID: string, status: HistoryStatus) {
+  const state = ensure(key(serverID, sessionID))
+  if (state.history === status) return
+  state.history = status
+  notify(state)
+}
+
 function freshLive(ratio = DEFAULT_CHARS_PER_TOKEN, model?: string): LiveState {
   return {
     model,
@@ -191,6 +208,7 @@ const EMPTY: Snapshot = {
   ttftByModel: new Map(),
   run: EMPTY_RUN,
   models: [],
+  history: "idle",
 }
 
 function ensure(id: string): SessionState {
@@ -217,6 +235,7 @@ function ensure(id: string): SessionState {
         byModel: new Map(),
         seeded: new Set(),
       },
+      history: "idle",
     }
     sessions.set(id, state)
 
@@ -229,7 +248,12 @@ function ensure(id: string): SessionState {
           oldest = candidate
         }
       }
-      if (oldest !== undefined) sessions.delete(oldest)
+      if (oldest !== undefined) {
+        sessions.delete(oldest)
+        // Let mounted headers notice that their state was dropped: they can
+        // then seed and backfill the transcript again.
+        bump()
+      }
     }
   }
 
@@ -335,6 +359,7 @@ export function snapshot(serverID: string, sessionID: string): Snapshot {
         },
       }
     }),
+    history: state.history,
   }
 }
 

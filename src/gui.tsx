@@ -1,6 +1,7 @@
 import { Plugin, Slot, Style } from "@opencode/plugin/gui"
 import styles from "./gui/badge.css?inline"
 import { TpsBadge } from "./gui/badge"
+import { disposeBackfills } from "./gui/history"
 import * as tracker from "./gui/tracker"
 
 export default Plugin.define({
@@ -22,6 +23,9 @@ export default Plugin.define({
       ),
     })
 
-    return () => tracker.dispose()
+    return () => {
+      disposeBackfills()
+      tracker.dispose()
+    }
   },
 })

@@ -228,8 +228,10 @@ writeFileSync(
     'from "./metrics.ts"',
   ),
 )
+writeFileSync(join(trackerDir, "history.ts"), readFileSync(join(repoRoot, "src/gui/history.ts"), "utf8"))
 
 const tracker = await import(pathToFileURL(join(trackerDir, "tracker.ts")).href)
+const history = await import(pathToFileURL(join(trackerDir, "history.ts")).href)
 
 const handlers = new Map()
 const data = {
@@ -556,8 +558,115 @@ assert.equal(
 )
 assert.equal(groupTotalsByModel(seeded.entries.values()).length, 2)
 
+// ---- 9. Full-history backfill ---------------------------------------------
+const fullSES = { sessionID: "ses_full_history" }
+const assistant = (id, start, end, output, tool) => ({
+  type: "assistant",
+  id,
+  time: { created: start, streamed: end, completed: end },
+  content: tool ? [{ type: "tool", id: `${id}_call`, time: { ran: start + 100, completed: end } }] : [],
+  tokens: tokens(output),
+})
+const calls = []
+const client = {
+  message: {
+    async list(input) {
+      calls.push(input)
+      if (input.cursor === undefined) {
+        return {
+          data: [assistant("old1", 1_000, 2_000, 100, true), { type: "user", id: "u1" }],
+          cursor: { next: "c1" },
+        }
+      }
+      if (input.cursor === "c1") {
+        return { data: [assistant("old2", 3_000, 4_000, 200, false)], cursor: { next: null } }
+      }
+      throw new Error(`unexpected cursor ${input.cursor}`)
+    },
+  },
+}
+const seen = []
+const seed = (message) => {
+  seen.push(message.id)
+  const end = message.time.streamed
+  tracker.seedStep("srv", fullSES.sessionID, message.id, message.tokens.output, message.time.created, end)
+  tracker.seedRun("srv", fullSES.sessionID, `step:${message.id}:${end}`, message.time.created, end, false)
+  for (const part of message.content) {
+    if (part.type !== "tool" || !part.time.ran || !part.time.completed) continue
+    tracker.seedRun(
+      "srv",
+      fullSES.sessionID,
+      `tool:${message.id}:${part.id}:${part.time.completed}`,
+      part.time.ran,
+      part.time.completed,
+      true,
+    )
+  }
+}
+
+assert.equal(tracker.historyStatus("srv", fullSES.sessionID), "idle")
+tracker.setHistory("srv", fullSES.sessionID, "loading")
+assert.equal(tracker.snapshot("srv", fullSES.sessionID).history, "loading")
+tracker.setHistory("srv", fullSES.sessionID, "idle")
+
+const full = await history.fetchHistory(client, fullSES.sessionID, seed)
+assert.equal(full, "complete", "both pages are read until the cursor runs out")
+assert.equal(calls.length, 2)
+assert.equal(calls[0].type, "assistant", "only assistant messages are requested")
+assert.equal(calls[0].limit, history.HISTORY_PAGE_LIMIT)
+assert.equal(calls[0].order, "desc", "the first page mirrors the client's initial sync")
+assert.equal(calls[1].cursor, "c1")
+assert.deepEqual(seen, ["old1", "old2"], "non-assistant rows are ignored")
+
+const fullState = tracker.snapshot("srv", fullSES.sessionID)
+assert.equal(fullState.run.modelMs, 2_000, "both historical model windows are counted")
+assert.equal(fullState.run.toolMs, 900, "the historical tool window is counted")
+assert.equal(fullState.run.totalMs, 2_000, "an overlapping tool is unioned, not added")
+const fullTotals = totalsOf(fullState.entries.values())
+assert.equal(fullTotals.tokens, 300, "older steps enter the session average")
+assert.equal(fullTotals.steps, 2)
+
+await history.fetchHistory(client, fullSES.sessionID, seed)
+assert.equal(
+  tracker.snapshot("srv", fullSES.sessionID).run.totalMs,
+  2_000,
+  "re-reading the same history cannot double count",
+)
+assert.equal(totalsOf(tracker.snapshot("srv", fullSES.sessionID).entries.values()).steps, 2)
+
+let cappedPages = 0
+const cappedClient = {
+  message: {
+    async list() {
+      cappedPages += 1
+      return { data: [], cursor: { next: `c${cappedPages}` } }
+    },
+  },
+}
+assert.equal(
+  await history.fetchHistory(cappedClient, "ses_capped_history", () => {}),
+  "partial",
+  "an endless cursor is bounded",
+)
+assert.equal(cappedPages, history.MAX_HISTORY_PAGES)
+
+let onceRuns = 0
+const first = history.backfillOnce("srv:ses_once", async () => {
+  onceRuns += 1
+  await Promise.resolve()
+  return "complete"
+})
+const second = history.backfillOnce("srv:ses_once", async () => {
+  onceRuns += 1
+  return "complete"
+})
+assert.equal(await second, undefined, "cached headers share one backfill")
+await first
+assert.equal(onceRuns, 1)
+history.disposeBackfills()
+
 tracker.dispose()
 rmSync(trackerDir, { recursive: true, force: true })
-console.log("tracker TTFT, run-time and per-model assertions passed.")
+console.log("tracker TTFT, run-time, per-model and history assertions passed.")
 
 console.log("\nAll metric replay assertions passed.")

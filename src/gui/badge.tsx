@@ -1,6 +1,9 @@
 import { Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
 import type { MountedSession } from "@opencode/plugin/gui"
+import type { SessionMessageInfo } from "@opencode/client/promise"
+import { backfillOnce, fetchHistory } from "./history"
 import * as tracker from "./tracker"
+import type { HistoryStatus } from "./tracker"
 import {
   TICK_MS,
   UNKNOWN_MODEL,
@@ -40,6 +43,15 @@ type Metric = {
   fallback?: boolean
 }
 
+const historyIncomplete = (history: HistoryStatus, more: boolean) =>
+  history === "idle" ? more : history !== "complete"
+
+const historyNote = (history: HistoryStatus) => {
+  if (history === "failed") return "历史补全失败，仅统计已加载的消息"
+  if (history === "partial") return "历史过长，仅补全了部分历史"
+  return "已加载消息之外的历史正在补全…"
+}
+
 export function TpsBadge(props: TpsBadgeProps) {
   const [tick, setTick] = createSignal(0)
 
@@ -49,14 +61,10 @@ export function TpsBadge(props: TpsBadgeProps) {
     tracker.attach(props.session.server.data, props.session.server.id)
   })
 
-  // Seed from the transcript already loaded in the client. Observed steps win
-  // over these entries when both refer to the same assistantMessageID.
-  createEffect(() => {
-    const data = props.session.server.data
-    const serverID = props.session.server.id
-    const sessionID = props.session.id
-    const messages = data.session.message.list(sessionID)
-
+  // One seeding routine for both the loaded transcript and the older history
+  // fetched from the server. Observed steps win over these entries when both
+  // refer to the same assistantMessageID, and repeated reads are idempotent.
+  const seedMessages = (messages: readonly SessionMessageInfo[], serverID: string, sessionID: string) => {
     for (const message of messages) {
       if (message.type !== "assistant") continue
 
@@ -103,6 +111,43 @@ export function TpsBadge(props: TpsBadgeProps) {
       )
       tracker.seedStep(serverID, sessionID, message.id, produced, message.time.created, end, message.model)
     }
+  }
+
+  // Seed from the transcript already loaded in the client.
+  createEffect(() => {
+    const data = props.session.server.data
+    const serverID = props.session.server.id
+    const sessionID = props.session.id
+    seedMessages(data.session.message.list(sessionID), serverID, sessionID)
+  })
+
+  // Ask the server for the older assistant messages as well. This uses the raw
+  // client, so the chat view is untouched. The status in the tracker makes the
+  // read once per session (and again if the LRU state is dropped), and keeps
+  // the tooltips honest while it is in flight or truncated.
+  createEffect(() => {
+    tracker.version()
+    const serverID = props.session.server.id
+    const sessionID = props.session.id
+    if (tracker.historyStatus(serverID, sessionID) !== "idle") return
+
+    const client = props.session.server.client
+    void backfillOnce(tracker.key(serverID, sessionID), async (signal) => {
+      tracker.setHistory(serverID, sessionID, "loading")
+      try {
+        const result = await fetchHistory(
+          client,
+          sessionID,
+          (message) => seedMessages([message], serverID, sessionID),
+          signal,
+        )
+        tracker.setHistory(serverID, sessionID, result)
+        return result
+      } catch (error) {
+        if (!signal.aborted) tracker.setHistory(serverID, sessionID, "failed")
+        return "failed"
+      }
+    })
   })
 
   const running = createMemo(() => {
@@ -196,6 +241,7 @@ export function TpsBadge(props: TpsBadgeProps) {
     const suffix = totals.approxMs > totals.ms / 2 ? "~" : ""
     const tps = rateOf(totals.tokens, totals.ms)
     const more = props.session.server.data.session.message.more(props.session.id)
+    const incomplete = historyIncomplete(state.history, more)
 
     const lines = [
       `本会话平均：${suffix}${formatRate(tps)} tok/s`,
@@ -205,9 +251,7 @@ export function TpsBadge(props: TpsBadgeProps) {
       lines.push(`${totals.longWaitSteps} 步含长等待（等待 ${formatDuration(totals.waitMs)} 未计入）`)
     }
     if (totals.approxMs > 0) lines.push("部分 step 按整步耗时估算")
-    if (more) {
-      lines.push("仅统计已加载的消息，更早的历史未计入")
-    }
+    if (incomplete) lines.push(historyNote(state.history))
 
     const grouped = groupTotalsByModel(state.entries.values()).sort(
       (left, right) => right.totals.tokens - left.totals.tokens,
@@ -243,7 +287,8 @@ export function TpsBadge(props: TpsBadgeProps) {
     const model = runtimeWithOpen(trackOf(state.run, "model"), now)
     const tool = runtimeWithOpen(trackOf(state.run, "tool"), now)
     const more = props.session.server.data.session.message.more(props.session.id)
-    const bound = more ? "≥" : ""
+    const incomplete = historyIncomplete(state.history, more)
+    const bound = incomplete ? "≥" : ""
 
     const lines = [
       `本会话运行：${bound}${formatDuration(total)}（不含空闲与权限等待）`,
@@ -260,9 +305,7 @@ export function TpsBadge(props: TpsBadgeProps) {
     if (state.run.capped > 0) {
       lines.push(`${state.run.capped} 次超长工具按 30 分钟计`)
     }
-    if (more) {
-      lines.push("仅基于已加载的消息，更早的历史未计入")
-    }
+    if (incomplete) lines.push(historyNote(state.history))
 
     if (state.models.length > 1) {
       lines.push("按模型（模型调用 / 工具调用 / 合计）：")

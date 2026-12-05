@@ -167,6 +167,7 @@ src/index.ts                 server side / 服务端（Plugin.define, id: blinks
 src/gui.tsx                  GUI entry: registers styles and the session.header slot / GUI 入口
 src/gui/badge.tsx            view: five segments, merge logic, tooltips / 视图
 src/gui/tracker.ts           global event subscription, per-sessionID state machine / 全局事件订阅
+src/gui/history.ts           silent paged read of the full assistant transcript / 静默分页读取完整历史
 src/gui/metrics.ts           pure math: windows, wait splitting, totals, formatting / 纯计算
 src/gui/badge.css            badge styles / 徽标样式
 scripts/verify-metrics.mjs   offline regression: metric math + tracker simulation (npm run verify) / 离线回归
@@ -181,8 +182,8 @@ dist/gui-experimental.cjs    build output (the GUI part must be a single CJS fil
 | --- | --- | --- |
 | Live TPS | character counts of `session.text.delta` / `session.reasoning.delta`, 2-second sliding window | Estimate, prefixed with `~`; the chars/token ratio adapts from the last completed step |
 | Previous-step average | `session.step.ended.data.tokens` | `(output + reasoning) / generation window`, excluding TTFT and long waits |
-| Session average | loaded assistant messages (skipping errored / aborted) + observed `session.step.ended` | `Σ(output + reasoning) / Σ generation window`, deduped by `assistantMessageID`; failed / retried attempts excluded; long waits excluded from the denominator |
-| Session run time | model: `session.step.started → session.step.ended/failed`; tools: `session.tool.called → success/failed`; history backfill uses `time.created → time.streamed` / `time.ran → time.completed` | Model and tool are accumulated **separately**; the total is their **union**; idle time, permission prompts and retry backoff excluded; a single tool over 30 minutes counts as 30 minutes; time actually spent in failed / interrupted turns is included |
+| Session average | assistant messages loaded in the client + older ones fetched silently from the server (skipping errored / aborted) + observed `session.step.ended` | `Σ(output + reasoning) / Σ generation window`, deduped by `assistantMessageID`; failed / retried attempts excluded; long waits excluded from the denominator |
+| Session run time | model: `session.step.started → session.step.ended/failed`; tools: `session.tool.called → success/failed`; history backfill (loaded messages + paged server history) uses `time.created → time.streamed` / `time.ran → time.completed` | Model and tool are accumulated **separately**; the total is their **union**; idle time, permission prompts and retry backoff excluded; a single tool over 30 minutes counts as 30 minutes; time actually spent in failed / interrupted turns is included |
 | TTFT | `session.step.started.data.started` → first text / reasoning event | **Only text / reasoning `started` / `delta` events count**; tool-call arguments only extend the generation window and never count for TTFT; counted even with `countReasoning: false`; **failed / retried attempts are excluded** |
 | Cache hit rate | cumulative session `tokens` | `cache.read / (input + cache.read + cache.write)` |
 | Model attribution | `session.step.started.data.model`, assistant message `model` | Session average, model-call run time and TTFT are bucketed by `providerID/modelID(/variant)`; tool executions inherit the requesting step's model; the cache rate is session-cumulative only. |
@@ -197,7 +198,7 @@ The server batches deltas at roughly 100 ms, and some providers flush whole chun
 
 **Long wait**: when request start to the first visible token exceeds 10 seconds (provider queueing, rate limiting, proxy waits, hidden reasoning), the wait is recorded separately and **excluded from the generation window and the session-average denominator**; TTFT is marked `~` with a note that it includes queue/wait time rather than pure generation latency, and the session-average tooltip lists the total excluded wait. A 108-second wait is no longer displayed as `~1.8 avg`.
 
-The session average never fetches full history; it counts only currently loaded assistant messages (about the last 20/40 on Desktop) plus steps observed by the plugin. If older history is not loaded, the tooltip says so. When more than half of the accumulated time is estimated, the session average is marked `~` too.
+The session average and run time are backfilled from the full assistant transcript: the messages already loaded in the client (about the last 20/40 on Desktop) are seeded immediately, and the older ones are then read page by page through `session.message.list` on the server's raw client — **without loading them into the chat view**. The read is limited to 10 pages of 200 messages; while it is in flight, truncated or failed, the tooltips keep a `≥` bound and say so, and drop it once complete. When more than half of the accumulated time is estimated, the session average is marked `~` too.
 
 Tool-only steps have no text / reasoning tokens; TTFT keeps the value from the previous successful step that produced text and the tooltip notes that the previous step only called tools. The generation window still starts at the tool arguments, so average speed is unaffected.
 
@@ -205,7 +206,7 @@ TTFT's main display is the **previous** step — the latest **successfully compl
 
 The session average (the second number) likewise counts only successfully completed steps: partial tokens from a failed attempt do not count, and a successful retry counts once using that attempt's tokens and duration.
 
-**Run time** (its own segment) accumulates model calls and tool calls separately: model from `step.started` to `step.ended` / `step.failed` (including first-token wait), tools from `tool.called` to `tool.success` / `tool.failed`; the total is the **union**, so the two rows can add up to slightly more than the total. Permission prompts happen before `tool.called`, and retry backoff happens between two `step.started` events, so neither is counted; background shells and compaction are not counted either. A single tool over 30 minutes is capped at 30 minutes, and the tooltip notes the number of capped intervals. Time actually spent in failed / interrupted turns is kept — run time measures busy time, not quality. After a window reload or event-stream disconnect, history is backfilled from loaded messages: model uses `time.created → time.streamed` (falling back to `time.completed` when absent), tools use `time.ran → time.completed`.
+**Run time** (its own segment) accumulates model calls and tool calls separately: model from `step.started` to `step.ended` / `step.failed` (including first-token wait), tools from `tool.called` to `tool.success` / `tool.failed`; the total is the **union**, so the two rows can add up to slightly more than the total. Permission prompts happen before `tool.called`, and retry backoff happens between two `step.started` events, so neither is counted; background shells and compaction are not counted either. A single tool over 30 minutes is capped at 30 minutes, and the tooltip notes the number of capped intervals. Time actually spent in failed / interrupted turns is kept — run time measures busy time, not quality. After a window reload or event-stream disconnect, history is backfilled from both the loaded transcript and the older pages fetched from the server: model uses `time.created → time.streamed` (falling back to `time.completed` when absent), tools use `time.ran → time.completed`. Intervals are deduped, so the two sources never double count.
 
 `session.retry.scheduled` does not participate in timing: its `at` is the future `nextRetryAt`, and every retry is immediately followed by a new `session.step.started`.
 
@@ -215,8 +216,8 @@ The session average (the second number) likewise counts only successfully comple
 | --- | --- | --- |
 | 实时 TPS | `session.text.delta` / `session.reasoning.delta` 的字符数，2 秒滑动窗口 | 估算值，带 `~`；字符/token 比例从上一个完成的 step 自适应学习 |
 | 上一轮平均 | `session.step.ended.data.tokens` | `(output + reasoning) / 生成窗口`，排除 TTFT 与长等待 |
-| 本会话平均 | 已加载的 assistant message（跳过出错 / 中止的）+ 观测到的 `session.step.ended` | `Σ(output + reasoning) / Σ生成窗口`，按 `assistantMessageID` 去重；失败 / 重试 attempt 不计入；长等待不计入分母 |
-| 本会话运行时间 | 模型：`session.step.started → session.step.ended/failed`；工具：`session.tool.called → success/failed`；历史回填用 `time.created → time.streamed` / `time.ran → time.completed` | 模型与工具**分别累计**，合计取两者的**并集**；不含空闲、权限确认与重试退避；单次工具超过 30 分钟按 30 分钟计；失败 / 中断轮次中实际跑过的时间计入 |
+| 本会话平均 | 客户端已加载的 assistant message + 从服务端静默拉取的更早历史（跳过出错 / 中止的）+ 观测到的 `session.step.ended` | `Σ(output + reasoning) / Σ生成窗口`，按 `assistantMessageID` 去重；失败 / 重试 attempt 不计入；长等待不计入分母 |
+| 本会话运行时间 | 模型：`session.step.started → session.step.ended/failed`；工具：`session.tool.called → success/failed`；历史回填（已加载消息 + 服务端分页历史）用 `time.created → time.streamed` / `time.ran → time.completed` | 模型与工具**分别累计**，合计取两者的**并集**；不含空闲、权限确认与重试退避；单次工具超过 30 分钟按 30 分钟计；失败 / 中断轮次中实际跑过的时间计入 |
 | 首 token 延迟 | `session.step.started.data.started` → 首个 text / reasoning 事件 | **只认 text / reasoning 的 `started` / `delta`**；工具调用参数只用于生成窗口，不计入 TTFT；即使 `countReasoning: false` 也算；**失败 / 重试的 attempt 不计入** |
 | 缓存命中率 | 会话累计 `tokens` | `cache.read / (input + cache.read + cache.write)` |
 | 模型归属 | `session.step.started.data.model`、assistant message 的 `model` | 会话平均、模型调用运行时间与 TTFT 按 `providerID/modelID(/variant)` 分桶；工具执行归属发起它的 step；缓存率只按会话累计 |
@@ -231,7 +232,7 @@ The session average (the second number) likewise counts only successfully comple
 
 **长等待**：请求开始到首个可见 token 超过 10 秒（provider 排队、限流、代理等待、隐藏 reasoning）时，等待时间单独记录，**不计入生成窗口，也不计入会话平均的分母**；TTFT 会标 `~` 并注明「含排队/等待，非纯生成延迟」，会话平均的 tooltip 会列出未计入的等待总时长。这一步不会再把 108 秒的等待显示成 `~1.8 avg`。
 
-会话平均不会主动拉取完整的历史消息，只统计当前已加载的 assistant message（桌面端约最近 20/40 条）和插件之后观测到的 step；如果还有更早的历史未加载，悬停信息会注明。累计耗时中超过一半来自估算时，会话平均也会标 `~`。
+会话平均和运行时间会从完整的 assistant 历史回填：先立即统计客户端已加载的消息（桌面端约最近 20/40 条），再通过服务端的原始 client 分页读取更早的消息（`session.message.list`），**不会把历史加载进聊天窗口**。读取上限为 10 页、每页 200 条；在补全中、被截断或失败时悬停信息会保留 `≥` 并说明原因，补全完成后去掉。累计耗时中超过一半来自估算时，会话平均也会标 `~`。
 
 纯工具调用的 step 没有 text / reasoning token，TTFT 会沿用上一次有文本输出的成功 step 的值，并在 tooltip 注明「上一步只有工具调用，沿用更早一次的值」；该 step 的生成窗口仍从工具参数开始，因此不影响平均速度。
 
@@ -239,7 +240,7 @@ TTFT 主显示**上一轮**（最近一个**成功完成**且产出 text / reaso
 
 会话平均（第二个数值）同样只统计成功完成的 step：失败 attempt 的部分 token 不计入，重试成功后按成功那次的 token / 耗时计一次。
 
-**运行时间**（独立段）分别累计模型调用与工具调用：模型从 `step.started` 到 `step.ended` / `step.failed`（含首 token 等待），工具从 `tool.called` 到 `tool.success` / `tool.failed`；合计取两者的**并集**，所以两行相加可能略大于合计。权限确认发生在 `tool.called` 之前，重试退避发生在两次 `step.started` 之间，因此都不计入；后台 shell 与 compaction 也不计入。单个工具超过 30 分钟按 30 分钟封顶，悬停里会注明封顶次数。失败 / 中断轮次中实际已经跑过的时间会保留——运行时间描述的是忙碌时长，不做质量过滤。窗口重载或事件流断开后，会用已加载消息回填：模型用 `time.created → time.streamed`（缺失时退回 `time.completed`），工具用 `time.ran → time.completed`。
+**运行时间**（独立段）分别累计模型调用与工具调用：模型从 `step.started` 到 `step.ended` / `step.failed`（含首 token 等待），工具从 `tool.called` 到 `tool.success` / `tool.failed`；合计取两者的**并集**，所以两行相加可能略大于合计。权限确认发生在 `tool.called` 之前，重试退避发生在两次 `step.started` 之间，因此都不计入；后台 shell 与 compaction 也不计入。单个工具超过 30 分钟按 30 分钟封顶，悬停里会注明封顶次数。失败 / 中断轮次中实际已经跑过的时间会保留——运行时间描述的是忙碌时长，不做质量过滤。窗口重载或事件流断开后，会用已加载消息和从服务端分页拉取的更早历史一起回填：模型用 `time.created → time.streamed`（缺失时退回 `time.completed`），工具用 `time.ran → time.completed`。两个来源按区间去重，不会重复计数。
 
 `session.retry.scheduled` 不参与计时：它的 `at` 是未来的 `nextRetryAt`，每次重试都会紧随一个新的 `session.step.started`。
 
@@ -249,14 +250,14 @@ TTFT 主显示**上一轮**（最近一个**成功完成**且产出 text / reaso
 
 - Live values are estimates; the server's final token counts are authoritative.
 - TTFT only counts the first text / reasoning token; tool-only steps keep the previous value (noted in the tooltip); failed / retried attempts neither update the main display nor count toward the average.
-- The TTFT average only includes steps the plugin observed and that completed successfully; loaded historical messages have no first-token timestamps, so they cannot be backfilled.
+- The TTFT average only includes steps the plugin observed and that completed successfully; historical messages have no first-token timestamps, so they cannot be backfilled.
 - Tool-argument tokens count toward the average numerator, and their generation time is estimated from `tool.input.started` / `.ended`; the server provides no finer timing.
-- The session average only counts loaded session messages and steps observed by the plugin; **loaded historical messages have no first-token timestamps, so waits cannot be split out — they use the full step duration and are marked `~`**. Full history is never fetched for stats.
-- An interrupted or failed step drops its live stats (no completed `step.ended` / `step.failed` with tokens) and does not enter the session average; the step is filled in from loaded messages after a reload.
+- The session average now includes the full assistant history fetched silently from the server (up to 2000 messages); **historical messages have no first-token timestamps, so waits cannot be split out — they use the full step duration and are marked `~`**. If the read is truncated or fails, the tooltip keeps `≥` and says so.
+- An interrupted or failed step drops its live stats (no completed `step.ended` / `step.failed` with tokens) and does not enter the session average; the step is filled in from the backfilled transcript after a reload.
 - Failed attempts (including failures before an automatic retry) do not count toward the session average; errored / aborted assistant messages are skipped when reloading. If a step ultimately fails and never succeeds, it contributes nothing.
 - The tool part of run time caps a single tool at 30 minutes; background shells (`session.shell.*`) and compaction are not counted.
-- Run-time history backfill can only see the `time.created` retained on the assistant message: retries overwrite the start time of the same message, so after a reload, failed attempts may be undercounted compared with live observation. If the plugin loads mid-step, the tooltip omits the first half until the step completes and is then filled in from loaded messages. The rare old message without `time.streamed` falls back to `time.completed`, in which case model time includes tool execution.
-- The plugin keeps stats for at most 32 sessions in memory (LRU eviction); older sessions are rebuilt from loaded messages when you switch back.
+- Run-time history backfill can only see the `time.created` retained on the assistant message: retries overwrite the start time of the same message, so after a reload, failed attempts may be undercounted compared with live observation. If the plugin loads mid-step, the tooltip omits the first half until the step completes and is then filled in from the transcript. The rare old message without `time.streamed` falls back to `time.completed`, in which case model time includes tool execution.
+- The plugin keeps stats for at most 32 sessions in memory (LRU eviction); older sessions are rebuilt from the transcript, including a fresh full-history read, when you switch back.
 - Per-model breakdown depends on the model field on events and messages; steps without it are grouped as unknown. Tool events have no model, so their time is attributed to the requesting step — an approximation if models switch during a long tool call. Sessions using only one model show no breakdown.
 - Cache hit rate depends on server-reported cumulative session tokens; the segment is hidden when the model or platform does not return cache fields, and it cannot be attributed to individual models.
 - Only works in OpenCode Desktop; the TUI does not load the GUI part.
@@ -267,14 +268,14 @@ TTFT 主显示**上一轮**（最近一个**成功完成**且产出 text / reaso
 
 - 实时值是估算，最终以服务端 token 统计为准。
 - TTFT 只统计 text / reasoning 的首 token；纯工具调用的 step 沿用上一步的值（tooltip 会标注）；失败 / 重试的 attempt 不更新主显示，也不计入平均。
-- TTFT 平均只包含插件观测到的、成功完成的 step；已加载的历史消息没有 first-token 时间戳，无法补算。
+- TTFT 平均只包含插件观测到的、成功完成的 step；历史消息没有 first-token 时间戳，无法补算。
 - 工具参数的 token 计入平均值分子，其生成时间按 `tool.input.started` / `.ended` 估算；服务端不提供更细的时序。
-- 会话平均只统计已加载的会话消息和插件观测到的 step；**已加载的历史消息没有首 token 时间戳，无法拆分等待，仍按整步耗时并标 `~`**。不会为了统计去拉取完整历史。
-- 中断或执行失败会丢弃正在进行中的 step 的实时统计（没有完成的 `step.ended` / 带 tokens 的 `step.failed`），不会写入会话平均；该 step 在重新加载后由已加载消息补齐。
+- 会话平均现在包含从服务端静默拉取的完整 assistant 历史（最多 2000 条）；**历史消息没有首 token 时间戳，无法拆分等待，仍按整步耗时并标 `~`**。若读取被截断或失败，悬停会保留 `≥` 并说明。
+- 中断或执行失败会丢弃正在进行中的 step 的实时统计（没有完成的 `step.ended` / 带 tokens 的 `step.failed`），不会写入会话平均；该 step 在重新加载后由补齐的历史补齐。
 - 失败的 attempt（含自动重试前的失败）不计入会话平均；重新加载消息时出错 / 中止的 assistant message 也会跳过。若最终失败且从未成功，该 step 不贡献统计。
 - 运行时间的工具部分对单次工具封顶 30 分钟；后台 shell（`session.shell.*`）和 compaction 不计入。
-- 运行时间的历史回填只能看到 assistant message 最终保留的 `time.created`：重试会覆盖同一 message 的起始时间，所以重新加载后可能比实时观测少算失败 attempt；插件在 step 中途加载时，该 step 完成前悬停不会包含前半段，完成后会由已加载消息补齐。极少数没有 `time.streamed` 的旧消息会退回 `time.completed`，此时模型调用时间会包含工具执行时间。
-- 插件在内存中最多保留 32 个会话的统计（LRU 淘汰）；更早的会话切回来后需从已加载消息重新补齐。
+- 运行时间的历史回填只能看到 assistant message 最终保留的 `time.created`：重试会覆盖同一 message 的起始时间，所以重新加载后可能比实时观测少算失败 attempt；插件在 step 中途加载时，该 step 完成前悬停不会包含前半段，完成后会由历史消息补齐。极少数没有 `time.streamed` 的旧消息会退回 `time.completed`，此时模型调用时间会包含工具执行时间。
+- 插件在内存中最多保留 32 个会话的统计（LRU 淘汰）；更早的会话切回来后会从历史消息重新补齐，包括一次新的完整历史读取。
 - 分模型统计依赖事件与消息里的 model 字段，缺失时归入“未知模型”；工具事件不带模型，其耗时归属发起调用的 step——长时间工具调用期间切换模型时会是近似值。只用一个模型的会话不显示分模型明细。
 - 缓存命中率依赖服务端上报的会话累计 token；模型或平台不返回 cache 字段时该段不显示，且无法按模型拆分。
 - 只作用于 OpenCode Desktop；TUI 不加载 GUI 部分。
