@@ -20,8 +20,10 @@ const {
   TOOL_RUN_CAP_MS,
   formatCompactDuration,
   formatDuration,
+  groupTotalsByModel,
   insertSpan,
   measureStep,
+  modelKey,
   rateOf,
   runtimeWithOpen,
   totalsOf,
@@ -438,8 +440,124 @@ assert.equal(dupRun.modelMs, 0)
 assert.equal(dupRun.toolMs, TOOL_RUN_CAP_MS, "the transcript copy adds no tool time either")
 assert.equal(dupRun.capped, 1, "the transcript copy does not double count the cap")
 
+// ---- 8. Per-model attribution ---------------------------------------------
+const MODEL_A = { providerID: "anthropic", id: "claude-sonnet-4" }
+const MODEL_B = { providerID: "openai", id: "gpt-5", variant: "high" }
+assert.equal(modelKey(), "unknown", "events without a model land in one bucket")
+assert.equal(modelKey(MODEL_A), "anthropic/claude-sonnet-4")
+assert.equal(modelKey(MODEL_B), "openai/gpt-5:high", "variants stay distinct")
+
+const pmSES = { sessionID: "ses_models" }
+const pmSnap = () => tracker.snapshot("srv", pmSES.sessionID)
+
+const aAt = 3_000_000
+emit("session.step.started", aAt, { ...pmSES, started: aAt, model: MODEL_A })
+emit("session.text.delta", aAt + 500, { ...pmSES, delta: "aaaa" })
+const opening = pmSnap()
+assert.equal(
+  runtimeWithOpen(
+    trackOf(opening.models.find((row) => row.key === modelKey(MODEL_A)).run, "model"),
+    aAt + 1_000,
+  ),
+  1_000,
+  "a still-running step already belongs to its model",
+)
+emit("session.step.ended", aAt + 1_500, { ...pmSES, assistantMessageID: "pm_a", tokens: tokens(20) })
+
+const bAt = 3_010_000
+emit("session.step.started", bAt, { ...pmSES, started: bAt, model: MODEL_B })
+emit("session.reasoning.delta", bAt + 700, { ...pmSES, delta: "bbbb" })
+emit("session.tool.called", bAt + 2_000, {
+  ...pmSES,
+  assistantMessageID: "pm_b",
+  id: "pm_call",
+  input: {},
+  executed: true,
+})
+const toolOpening = pmSnap()
+assert.equal(
+  runtimeWithOpen(
+    trackOf(toolOpening.models.find((row) => row.key === modelKey(MODEL_B)).run, "tool"),
+    bAt + 2_500,
+  ),
+  500,
+  "a running tool is attributed to the step's model before it completes",
+)
+emit("session.tool.success", bAt + 3_000, {
+  ...pmSES,
+  assistantMessageID: "pm_b",
+  id: "pm_call",
+  content: [],
+  executed: true,
+})
+emit("session.step.ended", bAt + 3_500, { ...pmSES, assistantMessageID: "pm_b", tokens: tokens(30) })
+
+const pm = pmSnap()
+assert.equal(pm.entries.get("pm_a")?.model, modelKey(MODEL_A))
+assert.equal(pm.entries.get("pm_b")?.model, modelKey(MODEL_B))
+const grouped = groupTotalsByModel(pm.entries.values())
+assert.equal(grouped.length, 2, "two models produce two groups")
+assert.equal(
+  grouped.reduce((sum, row) => sum + row.totals.tokens, 0),
+  totalsOf(pm.entries.values()).tokens,
+  "per-model tokens add up to the session total",
+)
+assert.equal(grouped.find((row) => row.key === modelKey(MODEL_B))?.totals.tokens, 30)
+
+const runA = pm.models.find((row) => row.key === modelKey(MODEL_A))?.run
+const runB = pm.models.find((row) => row.key === modelKey(MODEL_B))?.run
+assert.ok(runA && runB, "both models have run-time buckets")
+assert.equal(runtimeWithOpen(trackOf(runA, "model"), 4_000_000), 1_500)
+assert.equal(runtimeWithOpen(trackOf(runA, "tool"), 4_000_000), 0)
+assert.equal(runtimeWithOpen(runA, 4_000_000), 1_500)
+assert.equal(runtimeWithOpen(trackOf(runB, "model"), 4_000_000), 3_500)
+assert.equal(runtimeWithOpen(trackOf(runB, "tool"), 4_000_000), 1_000, "tools inherit their step's model")
+assert.equal(runtimeWithOpen(runB, 4_000_000), 3_500, "overlapping model/tool time is unioned per model")
+assert.equal(pm.run.totalMs, 5_000, "the session-wide union is unchanged")
+
+assert.equal(pm.ttft.model, modelKey(MODEL_B), "the previous TTFT knows its model")
+assert.equal(pm.ttftByModel.get(modelKey(MODEL_A))?.totalMs, 500)
+assert.equal(pm.ttftByModel.get(modelKey(MODEL_B))?.totalMs, 700)
+assert.equal(pm.ttftAverage.totalMs, 1_200, "session TTFT is still the sum of both models")
+
+// A failed attempt is attributed to its own model for run time, but never
+// contributes an entry or a TTFT sample to that model.
+const aFailAt = 3_020_000
+emit("session.step.started", aFailAt, { ...pmSES, started: aFailAt, model: MODEL_A })
+emit("session.text.delta", aFailAt + 400, { ...pmSES, delta: "zz" })
+emit("session.step.failed", aFailAt + 900, {
+  ...pmSES,
+  assistantMessageID: "pm_failed",
+  tokens: tokens(3),
+})
+const pmAfter = pmSnap()
+assert.equal(pmAfter.entries.size, 2, "a failed attempt adds no entry")
+assert.equal(pmAfter.ttft.model, modelKey(MODEL_B), "a failed attempt keeps the previous TTFT")
+assert.equal(pmAfter.ttftByModel.get(modelKey(MODEL_A))?.steps, 1, "no new TTFT sample for A")
+assert.equal(
+  runtimeWithOpen(trackOf(pmAfter.models.find((row) => row.key === modelKey(MODEL_A)).run, "model"), 4_000_000),
+  2_400,
+  "the failed attempt still spent model time, attributed to A",
+)
+
+// Historical messages carry `model` too, so seeding works the same way.
+const seedModelSES = { sessionID: "ses_seed_models" }
+tracker.seedStep("srv", seedModelSES.sessionID, "h_a", 100, 20_000, 21_000, MODEL_A)
+tracker.seedRun("srv", seedModelSES.sessionID, "step:h_a:21000", 20_000, 21_000, false, MODEL_A)
+tracker.seedStep("srv", seedModelSES.sessionID, "h_b", 200, 22_000, 23_000, MODEL_B)
+tracker.seedRun("srv", seedModelSES.sessionID, "tool:h_b:23000", 22_500, 23_000, true, MODEL_B)
+const seeded = tracker.snapshot("srv", seedModelSES.sessionID)
+assert.equal(seeded.entries.get("h_a")?.model, modelKey(MODEL_A))
+assert.equal(seeded.entries.get("h_b")?.model, modelKey(MODEL_B))
+assert.equal(seeded.models.length, 2)
+assert.equal(
+  runtimeWithOpen(trackOf(seeded.models.find((row) => row.key === modelKey(MODEL_A)).run, "model"), 30_000),
+  1_000,
+)
+assert.equal(groupTotalsByModel(seeded.entries.values()).length, 2)
+
 tracker.dispose()
 rmSync(trackerDir, { recursive: true, force: true })
-console.log("tracker TTFT and run-time assertions passed.")
+console.log("tracker TTFT, run-time and per-model assertions passed.")
 
 console.log("\nAll metric replay assertions passed.")

@@ -13,10 +13,26 @@ export const LONG_WAIT_MS = 10_000
 export const MIN_FALLBACK_MS = 250
 /** A tool that reports no completion for this long stops adding run time. */
 export const TOOL_RUN_CAP_MS = 30 * 60_000
+/** Bucket for steps whose event or transcript message carries no model. */
+export const UNKNOWN_MODEL = "unknown"
 
 export interface Sample {
   at: number
   chars: number
+}
+
+/** The model identity carried by step events and assistant messages. */
+export interface ModelRef {
+  id: string
+  providerID: string
+  variant?: string
+}
+
+/** Stable key for one provider/model/variant combination. */
+export function modelKey(model?: ModelRef): string {
+  if (!model?.id || !model.providerID) return UNKNOWN_MODEL
+  const base = `${model.providerID}/${model.id}`
+  return model.variant ? `${base}:${model.variant}` : base
 }
 
 export interface StepEntry {
@@ -29,6 +45,8 @@ export interface StepEntry {
   /** Seeded from the transcript, which only has full-step timing. */
   fromHistory: boolean
   at: number
+  /** Model key of the step, when the event or transcript message carries it. */
+  model?: string
 }
 
 export interface Totals {
@@ -51,6 +69,8 @@ export interface OpenSpan {
   start: number
   /** Tool intervals are capped; a model step is not. */
   tool: boolean
+  /** Model key inherited from the step that started the work. */
+  model?: string
 }
 
 /** Closed intervals plus whatever is still running for one kind of work. */
@@ -351,6 +371,24 @@ export function totalsOf(entries: Iterable<StepEntry>): Totals {
   }
 
   return { tokens, ms, waitMs, approxMs, longWaitSteps, steps }
+}
+
+/** Session totals split by model key, so tooltips can show one row per model. */
+export function groupTotalsByModel(
+  entries: Iterable<StepEntry>,
+): Array<{ key: string; totals: Totals }> {
+  const groups = new Map<string, StepEntry[]>()
+  for (const step of entries) {
+    const key = step.model ?? UNKNOWN_MODEL
+    let group = groups.get(key)
+    if (!group) {
+      group = []
+      groups.set(key, group)
+    }
+    group.push(step)
+  }
+
+  return Array.from(groups, ([key, steps]) => ({ key, totals: totalsOf(steps) }))
 }
 
 export function latestStep(entries: Iterable<StepEntry>): StepEntry | undefined {

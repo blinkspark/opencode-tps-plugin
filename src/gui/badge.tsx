@@ -3,6 +3,7 @@ import type { MountedSession } from "@opencode/plugin/gui"
 import * as tracker from "./tracker"
 import {
   TICK_MS,
+  UNKNOWN_MODEL,
   clamp,
   formatCompactDuration,
   formatDuration,
@@ -10,6 +11,7 @@ import {
   formatRate,
   formatSeconds,
   formatTokens,
+  groupTotalsByModel,
   latestStep,
   liveRate,
   rateOf,
@@ -17,6 +19,12 @@ import {
   totalsOf,
   trackOf,
 } from "./metrics"
+
+const MAX_MODEL_ROWS = 6
+
+function modelLabel(key?: string): string {
+  return !key || key === UNKNOWN_MODEL ? "未知模型" : key
+}
 
 export interface TpsBadgeProps {
   session: MountedSession
@@ -63,6 +71,7 @@ export function TpsBadge(props: TpsBadgeProps) {
           message.time.created,
           modelEnd,
           false,
+          message.model,
         )
       }
 
@@ -77,6 +86,7 @@ export function TpsBadge(props: TpsBadgeProps) {
           part.time.ran,
           part.time.completed,
           true,
+          message.model,
         )
       }
 
@@ -91,7 +101,7 @@ export function TpsBadge(props: TpsBadgeProps) {
         0,
         message.tokens.output + (props.countReasoning ? message.tokens.reasoning : 0),
       )
-      tracker.seedStep(serverID, sessionID, message.id, produced, message.time.created, end)
+      tracker.seedStep(serverID, sessionID, message.id, produced, message.time.created, end, message.model)
     }
   })
 
@@ -126,7 +136,12 @@ export function TpsBadge(props: TpsBadgeProps) {
       ? `${lastPrefix}${formatRate(lastTps!)}${props.compact ? "" : " avg"}`
       : undefined
     const lastDetail = done
-      ? `上一轮：${lastPrefix}${formatRate(lastTps!)} tok/s（${formatTokens(done.tokens)} tok / ${formatSeconds(done.genMs)}${done.approx ? "，按可见窗口估算" : "，不含 TTFT 与长等待"}）`
+      ? [
+          `上一轮：${lastPrefix}${formatRate(lastTps!)} tok/s（${formatTokens(done.tokens)} tok / ${formatSeconds(done.genMs)}${done.approx ? "，按可见窗口估算" : "，不含 TTFT 与长等待"}）`,
+          done.model ? `上一轮模型：${modelLabel(done.model)}` : undefined,
+        ]
+          .filter((line): line is string => Boolean(line))
+          .join("\n")
       : undefined
 
     if (state.running) {
@@ -138,6 +153,7 @@ export function TpsBadge(props: TpsBadgeProps) {
           label: `~${formatRate(rate)}${props.compact ? "" : " tok/s"}`,
           title: [
             `本轮：≈ ${formatTokens((state.live.stepChars + state.live.toolChars) / state.live.ratio)} tok · ${elapsed.toFixed(1)}s`,
+            state.live.model ? `本轮模型：${modelLabel(state.live.model)}` : undefined,
             lastDetail,
           ]
             .filter((line): line is string => Boolean(line))
@@ -151,7 +167,13 @@ export function TpsBadge(props: TpsBadgeProps) {
       if (done) {
         return {
           label: lastLabel!,
-          title: ["实时值暂不可用（等待首 token / 工具执行中）", lastDetail!].join("\n"),
+          title: [
+            "实时值暂不可用（等待首 token / 工具执行中）",
+            state.live.model ? `本轮模型：${modelLabel(state.live.model)}` : undefined,
+            lastDetail!,
+          ]
+            .filter((line): line is string => Boolean(line))
+            .join("\n"),
           fallback: true,
         }
       }
@@ -185,6 +207,22 @@ export function TpsBadge(props: TpsBadgeProps) {
     if (totals.approxMs > 0) lines.push("部分 step 按整步耗时估算")
     if (more) {
       lines.push("仅统计已加载的消息，更早的历史未计入")
+    }
+
+    const grouped = groupTotalsByModel(state.entries.values()).sort(
+      (left, right) => right.totals.tokens - left.totals.tokens,
+    )
+    if (grouped.length > 1) {
+      lines.push("按模型（平均 · token · 步数）：")
+      for (const { key, totals: item } of grouped.slice(0, MAX_MODEL_ROWS)) {
+        const itemSuffix = item.approxMs > item.ms / 2 ? "~" : ""
+        lines.push(
+          `  ${modelLabel(key)}：${itemSuffix}${formatRate(rateOf(item.tokens, item.ms))} tok/s · ${formatTokens(item.tokens)} tok · ${item.steps} 步`,
+        )
+      }
+      if (grouped.length > MAX_MODEL_ROWS) {
+        lines.push(`  其余 ${grouped.length - MAX_MODEL_ROWS} 个模型`)
+      }
     }
 
     return {
@@ -226,6 +264,22 @@ export function TpsBadge(props: TpsBadgeProps) {
       lines.push("仅基于已加载的消息，更早的历史未计入")
     }
 
+    if (state.models.length > 1) {
+      lines.push("按模型（模型调用 / 工具调用 / 合计）：")
+      for (const entry of state.models.slice(0, MAX_MODEL_ROWS)) {
+        const modelMs = runtimeWithOpen(trackOf(entry.run, "model"), now)
+        const toolMs = runtimeWithOpen(trackOf(entry.run, "tool"), now)
+        const unionMs = runtimeWithOpen(entry.run, now)
+        if (unionMs <= 0) continue
+        lines.push(
+          `  ${modelLabel(entry.key)}：${bound}${formatDuration(modelMs)} / ${bound}${formatDuration(toolMs)} / ${bound}${formatDuration(unionMs)}`,
+        )
+      }
+      if (state.models.length > MAX_MODEL_ROWS) {
+        lines.push(`  其余 ${state.models.length - MAX_MODEL_ROWS} 个模型`)
+      }
+    }
+
     return {
       label: formatCompactDuration(total),
       title: lines.join("\n"),
@@ -245,12 +299,33 @@ export function TpsBadge(props: TpsBadgeProps) {
           }）`
         : undefined
 
+    const perModelLines: string[] = []
+    if (state.ttftByModel.size > 1) {
+      const rows = Array.from(state.ttftByModel, ([model, info]) => ({ model, info }))
+        .filter((row) => row.info.steps > 0)
+        .sort((left, right) => right.info.steps - left.info.steps)
+      if (rows.length > 1) {
+        perModelLines.push("按模型平均：")
+        for (const { model, info } of rows.slice(0, MAX_MODEL_ROWS)) {
+          perModelLines.push(
+            `  ${modelLabel(model)}：${formatSeconds(info.totalMs / info.steps)}（${info.steps} 步${
+              info.longWaitSteps > 0 ? `，含 ${info.longWaitSteps} 步长等待` : ""
+            }）`,
+          )
+        }
+        if (rows.length > MAX_MODEL_ROWS) {
+          perModelLines.push(`  其余 ${rows.length - MAX_MODEL_ROWS} 个模型`)
+        }
+      }
+    }
+    const detailLines = [...(averageLine ? [averageLine] : []), ...perModelLines]
+
     if (state.running) {
       if (state.live.firstTextAt > 0 && state.live.startedAt > 0) {
         const measured = Math.max(0, state.live.firstTextAt - state.live.startedAt)
         return {
           label: `TTFT ${formatSeconds(measured)}`,
-          title: ["首个 token 延迟（当前步）", ...(averageLine ? [averageLine] : [])].join("\n"),
+          title: ["首个 token 延迟（当前步）", ...detailLines].join("\n"),
         }
       }
 
@@ -258,7 +333,7 @@ export function TpsBadge(props: TpsBadgeProps) {
         const elapsed = Math.max(0, Date.now() - state.live.startedAt)
         return {
           label: `TTFT ${formatSeconds(elapsed)}…`,
-          title: ["等待首个 token", ...(averageLine ? [averageLine] : [])].join("\n"),
+          title: ["等待首个 token", ...detailLines].join("\n"),
         }
       }
 
@@ -277,7 +352,8 @@ export function TpsBadge(props: TpsBadgeProps) {
     ]
     const lines = [
       notes.length > 0 ? `首个 token：${value}（${notes.join("；")}）` : `首个 token：${value}`,
-      ...(averageLine ? [averageLine] : []),
+      ...(done.model ? [`上一轮模型：${modelLabel(done.model)}`] : []),
+      ...detailLines,
     ]
 
     return {
@@ -287,6 +363,7 @@ export function TpsBadge(props: TpsBadgeProps) {
   }
 
   const cacheView = (): Metric | undefined => {
+    tracker.version()
     const data = props.session.server.data
     if (data.session.missing(props.session.id)) return undefined
 
@@ -301,9 +378,14 @@ export function TpsBadge(props: TpsBadgeProps) {
 
     const rate = clamp(read / total, 0, 1)
     const percent = formatPercent(rate)
+    const state = tracker.snapshot(props.session.server.id, props.session.id)
+    const multiModel = groupTotalsByModel(state.entries.values()).length > 1
     return {
       label: percent,
-      title: `会话缓存：${formatTokens(read)} read · ${formatTokens(write)} write · ${formatTokens(input)} new`,
+      title: [
+        `会话缓存：${formatTokens(read)} read · ${formatTokens(write)} write · ${formatTokens(input)} new`,
+        ...(multiModel ? ["按会话累计，无法按模型拆分"] : []),
+      ].join("\n"),
     }
   }
 

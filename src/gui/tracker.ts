@@ -10,6 +10,8 @@ import {
   clamp,
   insertSpan,
   measureStep,
+  modelKey,
+  type ModelRef,
   type OpenSpan,
   type RunInfo,
   type Sample,
@@ -25,9 +27,13 @@ export interface TtftInfo {
   longWait: boolean
   /** The step produced no text/reasoning, so this value is the previous one. */
   stale: boolean
+  /** Model key of the successful step that produced this latency. */
+  model?: string
 }
 
 export interface LiveState {
+  /** Model key of the current step, inherited by its tool executions. */
+  model?: string
   startedAt: number
   /** First output of any kind: drives the generation window and averages. */
   firstOutputAt: number
@@ -51,6 +57,12 @@ export interface TtftAverage {
   longWaitSteps: number
 }
 
+/** Run-time intervals attributed to one model, for tooltip breakdowns. */
+export interface ModelSnapshot {
+  key: string
+  run: RunInfo
+}
+
 export interface Snapshot {
   running: boolean
   live: LiveState
@@ -58,8 +70,21 @@ export interface Snapshot {
   ttft: TtftInfo | undefined
   /** Only steps observed live: the transcript has no first-token timestamp. */
   ttftAverage: TtftAverage
+  /** Same TTFT average, bucketed by model key. */
+  ttftByModel: ReadonlyMap<string, TtftAverage>
   /** Wall-clock time the session spent generating or running tools. */
   run: RunInfo
+  /** Per-model run-time intervals; tool spans use the model of their step. */
+  models: readonly ModelSnapshot[]
+}
+
+interface ModelRuntime {
+  spans: Span[]
+  totalMs: number
+  model: Span[]
+  modelMs: number
+  tool: Span[]
+  toolMs: number
 }
 
 interface RuntimeState {
@@ -71,6 +96,8 @@ interface RuntimeState {
   toolMs: number
   open: Map<string, OpenSpan>
   capped: number
+  /** Per-model intervals, merged independently of the session-wide union. */
+  byModel: Map<string, ModelRuntime>
   /** Keys of transcript intervals already merged, so re-reads stay cheap. */
   seeded: Set<string>
 }
@@ -81,6 +108,7 @@ interface SessionState {
   entries: Map<string, StepEntry>
   ttft: TtftInfo | undefined
   ttftAverage: TtftAverage
+  ttftByModel: Map<string, TtftAverage>
   touched: number
   runtime: RuntimeState
 }
@@ -124,8 +152,9 @@ export function key(serverID: string, sessionID: string): string {
   return `${serverID}:${sessionID}`
 }
 
-function freshLive(ratio = DEFAULT_CHARS_PER_TOKEN): LiveState {
+function freshLive(ratio = DEFAULT_CHARS_PER_TOKEN, model?: string): LiveState {
   return {
+    model,
     startedAt: 0,
     firstOutputAt: 0,
     firstTextAt: 0,
@@ -159,7 +188,9 @@ const EMPTY: Snapshot = {
   entries: emptyEntries,
   ttft: undefined,
   ttftAverage: { totalMs: 0, steps: 0, longWaitSteps: 0 },
+  ttftByModel: new Map(),
   run: EMPTY_RUN,
+  models: [],
 }
 
 function ensure(id: string): SessionState {
@@ -170,6 +201,7 @@ function ensure(id: string): SessionState {
       entries: new Map(),
       ttft: undefined,
       ttftAverage: { totalMs: 0, steps: 0, longWaitSteps: 0 },
+      ttftByModel: new Map(),
       live: freshLive(),
       running: false,
       touched: Date.now(),
@@ -182,6 +214,7 @@ function ensure(id: string): SessionState {
         toolMs: 0,
         open: new Map(),
         capped: 0,
+        byModel: new Map(),
         seeded: new Set(),
       },
     }
@@ -234,6 +267,36 @@ export function configure(countReasoning: boolean) {
   bump()
 }
 
+function modelRuntime(state: SessionState, key: string): ModelRuntime {
+  let runtime = state.runtime.byModel.get(key)
+  if (!runtime) {
+    runtime = { spans: [], totalMs: 0, model: [], modelMs: 0, tool: [], toolMs: 0 }
+    state.runtime.byModel.set(key, runtime)
+  }
+  return runtime
+}
+
+/** Closed intervals plus models with work still in flight. */
+function modelKeys(state: SessionState): Set<string> {
+  const keys = new Set(state.runtime.byModel.keys())
+  for (const span of state.runtime.open.values()) {
+    if (span.model) keys.add(span.model)
+  }
+  return keys
+}
+
+function recordTtft(state: SessionState, model: string | undefined, ms: number, longWait: boolean) {
+  if (!model) return
+  let average = state.ttftByModel.get(model)
+  if (!average) {
+    average = { totalMs: 0, steps: 0, longWaitSteps: 0 }
+    state.ttftByModel.set(model, average)
+  }
+  average.totalMs += ms
+  average.steps += 1
+  if (longWait) average.longWaitSteps += 1
+}
+
 export function snapshot(serverID: string, sessionID: string): Snapshot {
   const state = sessions.get(key(serverID, sessionID))
   if (!state) return EMPTY
@@ -245,6 +308,7 @@ export function snapshot(serverID: string, sessionID: string): Snapshot {
     entries: state.entries,
     ttft: state.ttft,
     ttftAverage: state.ttftAverage,
+    ttftByModel: state.ttftByModel,
     run: {
       spans: state.runtime.spans,
       totalMs: state.runtime.totalMs,
@@ -255,6 +319,22 @@ export function snapshot(serverID: string, sessionID: string): Snapshot {
       open: Array.from(state.runtime.open.values()),
       capped: state.runtime.capped,
     },
+    models: Array.from(modelKeys(state), (model) => {
+      const runtime = state.runtime.byModel.get(model)
+      return {
+        key: model,
+        run: {
+          spans: runtime?.spans ?? [],
+          totalMs: runtime?.totalMs ?? 0,
+          modelSpans: runtime?.model ?? [],
+          modelMs: runtime?.modelMs ?? 0,
+          toolSpans: runtime?.tool ?? [],
+          toolMs: runtime?.toolMs ?? 0,
+          open: Array.from(state.runtime.open.values()).filter((span) => span.model === model),
+          capped: 0,
+        },
+      }
+    }),
   }
 }
 
@@ -266,6 +346,7 @@ export function seedStep(
   tokens: number,
   created: number,
   end: number,
+  model?: ModelRef,
 ) {
   if (tokens <= 0) return
 
@@ -279,6 +360,7 @@ export function seedStep(
     longWait: false,
     fromHistory: true,
     at: end,
+    model: modelKey(model),
   })
 
   if (changed) notify(state)
@@ -295,16 +377,17 @@ function markFirstText(live: LiveState, time: number) {
   live.firstTextAt = time
 }
 
-function openRun(state: SessionState, key: string, start: number, tool: boolean) {
+function openRun(state: SessionState, key: string, start: number, tool: boolean, model?: string) {
   if (!(start > 0)) return
 
   const existing = state.runtime.open.get(key)
   if (existing) {
     if (start < existing.start) existing.start = start
+    if (!existing.model && model) existing.model = model
     return
   }
 
-  state.runtime.open.set(key, { start, tool })
+  state.runtime.open.set(key, { start, tool, model })
 }
 
 function closeRunSpan(state: SessionState, span: OpenSpan, end: number) {
@@ -320,6 +403,15 @@ function closeRunSpan(state: SessionState, span: OpenSpan, end: number) {
   const trackAdded = insertSpan(track, span.start, finish)
   if (span.tool) state.runtime.toolMs += trackAdded
   else state.runtime.modelMs += trackAdded
+
+  if (span.model) {
+    const runtime = modelRuntime(state, span.model)
+    runtime.totalMs += insertSpan(runtime.spans, span.start, finish)
+    const perModel = span.tool ? runtime.tool : runtime.model
+    const perModelAdded = insertSpan(perModel, span.start, finish)
+    if (span.tool) runtime.toolMs += perModelAdded
+    else runtime.modelMs += perModelAdded
+  }
 
   if (capped && trackAdded > 0) state.runtime.capped += 1
 }
@@ -351,6 +443,7 @@ export function seedRun(
   start: number,
   end: number,
   tool: boolean,
+  model?: ModelRef,
 ) {
   if (!(start > 0) || !(end > start)) return
 
@@ -369,22 +462,33 @@ export function seedRun(
   if (tool) state.runtime.toolMs += trackAdded
   else state.runtime.modelMs += trackAdded
 
+  const modelKeyValue = modelKey(model)
+  if (modelKeyValue) {
+    const runtime = modelRuntime(state, modelKeyValue)
+    runtime.totalMs += insertSpan(runtime.spans, start, finish)
+    const perModel = tool ? runtime.tool : runtime.model
+    const perModelAdded = insertSpan(perModel, start, finish)
+    if (tool) runtime.toolMs += perModelAdded
+    else runtime.modelMs += perModelAdded
+  }
+
   if (trackAdded <= 0) return
   if (capped) state.runtime.capped += 1
   notify(state)
 }
 
-function begin(serverID: string, sessionID: string, started: number) {
+function begin(serverID: string, sessionID: string, started: number, model?: ModelRef) {
   const state = ensure(key(serverID, sessionID))
   const start = started > 0 ? started : Date.now()
+  const modelValue = modelKey(model)
 
   // A retry reuses the step slot; close a step that never reported an end
   // before starting the new attempt.
   closeRun(state, "step", start)
-  state.live = freshLive(state.live.ratio)
+  state.live = freshLive(state.live.ratio, modelValue)
   state.live.startedAt = start
   state.running = true
-  openRun(state, "step", start, false)
+  openRun(state, "step", start, false, modelValue)
   notify(state)
 }
 
@@ -451,7 +555,8 @@ function toolStart(serverID: string, sessionID: string, id: string, at: number) 
   markFirstOutput(state.live, time)
   // Tool execution is part of the session's run time. `session.tool.called`
   // fires after any permission prompt, so waiting for the user is excluded.
-  openRun(state, `tool:${id}`, time, true)
+  // Tool events carry no model, so inherit the step that requested it.
+  openRun(state, `tool:${id}`, time, true, state.live.model)
   notify(state)
 }
 
@@ -524,6 +629,7 @@ function finish(
           longWait: measured.longWait,
           fromHistory: false,
           at: end,
+          model: live.model,
         })
       }
 
@@ -550,12 +656,14 @@ function finish(
           approx: hiddenReasoning,
           longWait,
           stale: false,
+          model: live.model,
         }
         // Tool-only steps never reach this branch, so they stay out of the
         // average as well.
         state.ttftAverage.totalMs += ms
         state.ttftAverage.steps += 1
         if (longWait) state.ttftAverage.longWaitSteps += 1
+        recordTtft(state, live.model, ms, longWait)
       } else if (state.ttft) {
         // Successful tool-only step: keep the last text-token latency but mark
         // it so the tooltip does not pretend it belongs to this step.
@@ -564,7 +672,7 @@ function finish(
     }
   }
 
-  state.live = freshLive(ratio)
+  state.live = freshLive(ratio, live.model)
   state.running = false
   notify(state)
 }
@@ -576,7 +684,7 @@ function stop(serverID: string, sessionID: string, at?: number) {
   // Execution-level stops close anything that is still open: a step that
   // never reported an end, or a tool whose completion was lost.
   closeAllRuns(state, at && at > 0 ? at : Date.now())
-  state.live = freshLive(state.live.ratio)
+  state.live = freshLive(state.live.ratio, state.live.model)
   state.running = false
   // Keep `ttft`: it describes the last completed step, and it must survive
   // routing changes so the idle badge keeps its value.
@@ -598,7 +706,7 @@ export function attach(data: Data, serverID: string) {
 
   const register = () => {
     data.on("session.step.started", (event) => {
-      begin(serverID, event.data.sessionID, event.data.started)
+      begin(serverID, event.data.sessionID, event.data.started, event.data.model)
     })
     data.on("session.text.started", (event) => {
       const state = ensure(key(serverID, event.data.sessionID))

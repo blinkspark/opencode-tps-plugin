@@ -8,11 +8,11 @@ English · 中文
 
 **English**
 
-Live, previous-step and session-average tokens per second, session run time, first-token latency and cache hit rate in the OpenCode Desktop **session header**.
+Live, previous-step and session-average tokens per second, session run time, first-token latency and cache hit rate in the OpenCode Desktop **session header**, with per-model breakdowns in the tooltips.
 
 **中文**
 
-在 OpenCode Desktop 的**会话标题栏**显示实时 / 上一轮 / 本会话平均 tokens per second、本会话运行时间、首 token 延迟和缓存命中率。
+在 OpenCode Desktop 的**会话标题栏**显示实时 / 上一轮 / 本会话平均 tokens per second、本会话运行时间、首 token 延迟和缓存命中率，并在悬停信息里按模型拆分统计。
 
 Five segments, one row / 五段，单行：
 
@@ -32,7 +32,8 @@ Five segments, one row / 五段，单行：
 | TTFT | `TTFT 0.9s` | Time to first token; counts up live while waiting (`TTFT 1.2s…`). |
 | Cache | `87%` | Cumulative input cache hit rate of the current session. |
 
-- Hover: the merged segment shows current / previous details; the session-average segment shows counted tokens, duration, steps, long waits and estimate notes; the run-time segment splits model calls, tool calls and the total; TTFT and cache show their own details.
+- Hover: the merged segment shows current / previous details and their models; the session-average segment shows counted tokens, duration, steps, long waits and estimate notes; the run-time segment splits model calls, tool calls and the total; TTFT and cache show their own details.
+- Per model: once a session uses more than one model, the session-average, run-time and TTFT tooltips add a breakdown by `provider/model` (up to 6 rows, sorted by tokens/steps). Cache hit rate is session-cumulative and cannot be split per model.
 - End of each step: the live value switches to the previous-step average and **stays** until the next generation, dimmed; the session average keeps accumulating.
 - Stats survive session or tab switches: the global tracker buckets events by `sessionID` and keeps its state inside the plugin.
 
@@ -46,7 +47,8 @@ Five segments, one row / 五段，单行：
 | TTFT | `TTFT 0.9s` | 首 token 延迟；等待首 token 时实时累加（`TTFT 1.2s…`） |
 | 缓存 | `87%` | 当前会话累计的输入缓存命中率 |
 
-- 悬停：合并段显示本轮 / 上一轮明细；会话平均段显示已统计 token、耗时、步数、长等待与估算说明；运行时间段分开显示模型调用、工具调用与合计；TTFT / 缓存段显示各自明细。
+- 悬停：合并段显示本轮 / 上一轮明细及其模型；会话平均段显示已统计 token、耗时、步数、长等待与估算说明；运行时间段分开显示模型调用、工具调用与合计；TTFT / 缓存段显示各自明细。
+- 分模型：一个会话用过多个模型后，会话平均、运行时间与 TTFT 的 tooltip 会按 `provider/model` 列出各自数值（最多 6 行，按 token / 步数排序）；缓存命中率是会话累计值，无法按模型拆分。
 - 每步结束：实时值切回上一轮平均值，并**一直保留**到下一次生成，颜色变淡；会话平均同时累计。
 - 切换会话或 tab 后统计不会丢失：事件由全局 tracker 按 `sessionID` 分桶记录，状态保存在插件内。
 
@@ -183,6 +185,9 @@ dist/gui-experimental.cjs    build output (the GUI part must be a single CJS fil
 | Session run time | model: `session.step.started → session.step.ended/failed`; tools: `session.tool.called → success/failed`; history backfill uses `time.created → time.streamed` / `time.ran → time.completed` | Model and tool are accumulated **separately**; the total is their **union**; idle time, permission prompts and retry backoff excluded; a single tool over 30 minutes counts as 30 minutes; time actually spent in failed / interrupted turns is included |
 | TTFT | `session.step.started.data.started` → first text / reasoning event | **Only text / reasoning `started` / `delta` events count**; tool-call arguments only extend the generation window and never count for TTFT; counted even with `countReasoning: false`; **failed / retried attempts are excluded** |
 | Cache hit rate | cumulative session `tokens` | `cache.read / (input + cache.read + cache.write)` |
+| Model attribution | `session.step.started.data.model`, assistant message `model` | Session average, model-call run time and TTFT are bucketed by `providerID/modelID(/variant)`; tool executions inherit the requesting step's model; the cache rate is session-cumulative only. |
+
+Per-model rows appear only when a session used more than one model. Steps without model data are grouped as `unknown` (shown as 未知模型). Tool events carry no model, so their run time is attributed to the step that called them, even if the tool finishes after that step.
 
 `tokens.input` is uncached input, so the denominator adds `cache.read` and `cache.write` back. The cache rate is **cumulative for the session** and follows session switches; the first request is usually 0%.
 
@@ -214,6 +219,9 @@ The session average (the second number) likewise counts only successfully comple
 | 本会话运行时间 | 模型：`session.step.started → session.step.ended/failed`；工具：`session.tool.called → success/failed`；历史回填用 `time.created → time.streamed` / `time.ran → time.completed` | 模型与工具**分别累计**，合计取两者的**并集**；不含空闲、权限确认与重试退避；单次工具超过 30 分钟按 30 分钟计；失败 / 中断轮次中实际跑过的时间计入 |
 | 首 token 延迟 | `session.step.started.data.started` → 首个 text / reasoning 事件 | **只认 text / reasoning 的 `started` / `delta`**；工具调用参数只用于生成窗口，不计入 TTFT；即使 `countReasoning: false` 也算；**失败 / 重试的 attempt 不计入** |
 | 缓存命中率 | 会话累计 `tokens` | `cache.read / (input + cache.read + cache.write)` |
+| 模型归属 | `session.step.started.data.model`、assistant message 的 `model` | 会话平均、模型调用运行时间与 TTFT 按 `providerID/modelID(/variant)` 分桶；工具执行归属发起它的 step；缓存率只按会话累计 |
+
+只有会话用过多个模型时才显示分模型行。没有模型数据的 step 归入 `unknown`（显示为“未知模型”）。工具事件不带模型，因此其运行时间归属发起调用的 step，即使工具在该 step 结束后才完成。
 
 `tokens.input` 是非缓存输入，所以分母要把 `cache.read` 和 `cache.write` 加回来。缓存率是**会话累计**，切换会话会跟着变；首次请求通常是 0%。
 
@@ -249,7 +257,8 @@ TTFT 主显示**上一轮**（最近一个**成功完成**且产出 text / reaso
 - The tool part of run time caps a single tool at 30 minutes; background shells (`session.shell.*`) and compaction are not counted.
 - Run-time history backfill can only see the `time.created` retained on the assistant message: retries overwrite the start time of the same message, so after a reload, failed attempts may be undercounted compared with live observation. If the plugin loads mid-step, the tooltip omits the first half until the step completes and is then filled in from loaded messages. The rare old message without `time.streamed` falls back to `time.completed`, in which case model time includes tool execution.
 - The plugin keeps stats for at most 32 sessions in memory (LRU eviction); older sessions are rebuilt from loaded messages when you switch back.
-- Cache hit rate depends on server-reported cumulative session tokens; the segment is hidden when the model or platform does not return cache fields.
+- Per-model breakdown depends on the model field on events and messages; steps without it are grouped as unknown. Tool events have no model, so their time is attributed to the requesting step — an approximation if models switch during a long tool call. Sessions using only one model show no breakdown.
+- Cache hit rate depends on server-reported cumulative session tokens; the segment is hidden when the model or platform does not return cache fields, and it cannot be attributed to individual models.
 - Only works in OpenCode Desktop; the TUI does not load the GUI part.
 - The GUI plugin API is experimental (`gui-experimental`); the plugin targets the Desktop `2.2.5` API (dependency `^2.2.5`) and may need updates after a major OpenCode upgrade.
 - With a remote server, clock skew between client and server affects live estimates (final values are unaffected).
@@ -266,7 +275,8 @@ TTFT 主显示**上一轮**（最近一个**成功完成**且产出 text / reaso
 - 运行时间的工具部分对单次工具封顶 30 分钟；后台 shell（`session.shell.*`）和 compaction 不计入。
 - 运行时间的历史回填只能看到 assistant message 最终保留的 `time.created`：重试会覆盖同一 message 的起始时间，所以重新加载后可能比实时观测少算失败 attempt；插件在 step 中途加载时，该 step 完成前悬停不会包含前半段，完成后会由已加载消息补齐。极少数没有 `time.streamed` 的旧消息会退回 `time.completed`，此时模型调用时间会包含工具执行时间。
 - 插件在内存中最多保留 32 个会话的统计（LRU 淘汰）；更早的会话切回来后需从已加载消息重新补齐。
-- 缓存命中率依赖服务端上报的会话累计 token；模型或平台不返回 cache 字段时该段不显示。
+- 分模型统计依赖事件与消息里的 model 字段，缺失时归入“未知模型”；工具事件不带模型，其耗时归属发起调用的 step——长时间工具调用期间切换模型时会是近似值。只用一个模型的会话不显示分模型明细。
+- 缓存命中率依赖服务端上报的会话累计 token；模型或平台不返回 cache 字段时该段不显示，且无法按模型拆分。
 - 只作用于 OpenCode Desktop；TUI 不加载 GUI 部分。
 - GUI 插件 API 目前是实验性的（`gui-experimental`），插件按 Desktop `2.2.5` 的 API 开发（依赖声明 `^2.2.5`），OpenCode 大版本升级后可能需要适配。
 - 远程 server 场景下，客户端与服务器时钟偏差会影响实时估算（最终值不受影响）。
