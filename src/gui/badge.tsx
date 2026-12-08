@@ -92,10 +92,13 @@ export function TpsBadge(props: TpsBadgeProps) {
         )
       }
 
-      // Tool execution is a separate interval. `ran` is set after any
-      // permission prompt, so seeding it keeps permission waits out.
+      // Tool execution is a separate interval. `ran` is the `tool.called`
+      // timestamp: it precedes execution and any permission prompt.
       for (const part of message.content) {
         if (part.type !== "tool" || !part.time.ran || !part.time.completed) continue
+        // A question form's dialog wait is not run time. History has no form
+        // timestamps, so skip the whole question interval instead.
+        if (part.name === "question") continue
         tracker.seedRun(
           serverID,
           sessionID,
@@ -362,7 +365,7 @@ export function TpsBadge(props: TpsBadgeProps) {
     const bound = incomplete ? "≥" : ""
 
     const lines = [
-      `本会话运行：${bound}${formatDuration(total)}（不含空闲与权限等待）`,
+      `本会话运行：${bound}${formatDuration(total)}（不含空闲与提问等待）`,
       `模型调用：${bound}${formatDuration(model)}`,
       `工具调用：${bound}${formatDuration(tool)}`,
     ]

@@ -492,6 +492,124 @@ assert.equal(snap().run.toolMs, 4_000 + TOOL_RUN_CAP_MS, "only the tool track is
 assert.equal(snap().run.capped, 1)
 assert.equal(snap().run.open.length, 0, "idle closes every open interval")
 
+// A question form pauses its tool interval: the dialog wait is idle time.
+// Only the time before the form appears and after the answer counts.
+const questionSES = { sessionID: "ses_question" }
+const questionSnap = () => tracker.snapshot("srv", questionSES.sessionID)
+const questionAt = 2_100_000
+emit("session.step.started", questionAt, { ...questionSES, started: questionAt })
+emit("session.tool.input.started", questionAt + 100, {
+  ...questionSES,
+  assistantMessageID: "msg_question",
+  id: "call_question",
+  name: "question",
+})
+emit("session.tool.input.ended", questionAt + 200, {
+  ...questionSES,
+  assistantMessageID: "msg_question",
+  id: "call_question",
+  text: '{"questions":[]}',
+})
+emit("session.step.streamed", questionAt + 500, {
+  ...questionSES,
+  assistantMessageID: "msg_question",
+})
+emit("session.tool.called", questionAt + 600, {
+  ...questionSES,
+  assistantMessageID: "msg_question",
+  id: "call_question",
+  input: { questions: [] },
+  executed: false,
+})
+emit("form.created", questionAt + 700, {
+  form: {
+    id: "form_question",
+    sessionID: questionSES.sessionID,
+    title: "Questions",
+    metadata: { kind: "question", tool: { messageID: "msg_question", id: "call_question" } },
+    fields: [],
+  },
+})
+assert.equal(
+  runtimeWithOpen(questionSnap().run, questionAt + 10_000),
+  600,
+  "the open question form pauses the tool clock",
+)
+assert.equal(questionSnap().live.firstTextAt, 0, "a question-only step has no text token")
+
+emit("form.replied", questionAt + 45_700, {
+  id: "form_question",
+  sessionID: questionSES.sessionID,
+  answer: {},
+})
+assert.equal(
+  runtimeWithOpen(questionSnap().run, questionAt + 46_000),
+  900,
+  "the answer resumes the tool clock without the wait",
+)
+emit("session.tool.success", questionAt + 45_800, {
+  ...questionSES,
+  assistantMessageID: "msg_question",
+  id: "call_question",
+  content: [],
+  executed: false,
+})
+emit("session.step.ended", questionAt + 45_900, {
+  ...questionSES,
+  assistantMessageID: "msg_question",
+  tokens: tokens(10),
+})
+const questionRun = questionSnap().run
+assert.equal(questionRun.modelMs, 500)
+assert.equal(questionRun.toolMs, 200, "only call→form and reply→success are tool time")
+assert.equal(questionRun.totalMs, 700, "the 45s dialog wait is not run time")
+assert.equal(questionRun.capped, 0)
+assert.equal(questionRun.open.length, 0)
+assert.equal(questionSnap().ttftAverage.steps, 0, "a question-only step has no TTFT sample")
+
+// Cancelling the form also resumes the clock for the tool's failure path.
+const cancelSES = { sessionID: "ses_question_cancel" }
+const cancelAt = 2_200_000
+emit("session.step.started", cancelAt, { ...cancelSES, started: cancelAt })
+emit("session.step.streamed", cancelAt + 300, { ...cancelSES, assistantMessageID: "msg_cancel" })
+emit("session.tool.called", cancelAt + 400, {
+  ...cancelSES,
+  assistantMessageID: "msg_cancel",
+  id: "call_cancel",
+  input: { questions: [] },
+  executed: false,
+})
+emit("form.created", cancelAt + 500, {
+  form: {
+    id: "form_cancel",
+    sessionID: cancelSES.sessionID,
+    title: "Questions",
+    metadata: { kind: "question", tool: { messageID: "msg_cancel", id: "call_cancel" } },
+    fields: [],
+  },
+})
+emit("form.cancelled", cancelAt + 20_500, {
+  id: "form_cancel",
+  sessionID: cancelSES.sessionID,
+})
+emit("session.tool.failed", cancelAt + 20_600, {
+  ...cancelSES,
+  assistantMessageID: "msg_cancel",
+  id: "call_cancel",
+  error: { type: "aborted", message: "dismissed" },
+  executed: false,
+})
+emit("session.step.ended", cancelAt + 20_700, {
+  ...cancelSES,
+  assistantMessageID: "msg_cancel",
+  tokens: tokens(3),
+})
+const cancelRun = tracker.snapshot("srv", cancelSES.sessionID).run
+assert.equal(cancelRun.modelMs, 300)
+assert.equal(cancelRun.toolMs, 200, "cancel→failure is tool time, the wait is not")
+assert.equal(cancelRun.totalMs, 500)
+assert.equal(cancelRun.open.length, 0)
+
 // Transcript seeding unions step/tool intervals and is idempotent.
 const seedSES = { sessionID: "ses_seed" }
 const seedSnap = () => tracker.snapshot("srv", seedSES.sessionID)

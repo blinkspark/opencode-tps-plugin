@@ -114,6 +114,12 @@ interface SessionState {
   touched: number
   runtime: RuntimeState
   history: HistoryStatus
+  /** Question forms waiting for the user: form ID → tool call ID. */
+  forms: Map<string, string>
+  /** Tool calls that started but have not settled yet. */
+  runningTools: Set<string>
+  /** Tool calls paused at a question form; the dialog wait is not run time. */
+  pausedTools: Set<string>
 }
 
 type DeltaKind = "text" | "reasoning"
@@ -249,6 +255,9 @@ function ensure(id: string): SessionState {
         seeded: new Set(),
       },
       history: "idle",
+      forms: new Map(),
+      runningTools: new Set(),
+      pausedTools: new Set(),
     }
     sessions.set(id, state)
 
@@ -264,9 +273,14 @@ function ensure(id: string): SessionState {
           fallback = candidate
         }
         // A running step or an in-flight history read cannot be rebuilt from
-        // the transcript without losing the current live data. Evict an idle
-        // session when one exists; fall back to the oldest if all are busy.
-        const busy = value.running || value.runtime.open.size > 0 || value.history === "loading"
+        // the transcript without losing the current live data. A tool paused
+        // at a question form has no open span either, but its session is not
+        // idle. Evict an idle session when one exists; fall back otherwise.
+        const busy =
+          value.running ||
+          value.runtime.open.size > 0 ||
+          value.runningTools.size > 0 ||
+          value.history === "loading"
         if (busy) continue
         if (value.touched < idleTouch) {
           idleTouch = value.touched
@@ -515,6 +529,43 @@ function closeAllRuns(state: SessionState, end: number) {
 }
 
 /**
+ * Cut a user-wait out of a running tool. `form.created` fires while the
+ * question tool is executing, and `form.replied` / `form.cancelled` fires
+ * when the user is done; only the time between them is idle.
+ */
+function pauseToolRun(state: SessionState, callID: string, at: number) {
+  state.pausedTools.add(callID)
+  closeRun(state, `tool:${callID}`, at)
+}
+
+function resumeToolRun(state: SessionState, callID: string, at: number) {
+  if (!state.pausedTools.delete(callID)) return
+  if (!state.runningTools.has(callID)) return
+  openRun(state, `tool:${callID}`, at, true, state.live.model)
+}
+
+function forgetToolForms(state: SessionState, callID: string) {
+  for (const [formID, id] of state.forms) {
+    if (id === callID) state.forms.delete(formID)
+  }
+}
+
+function clearToolWaits(state: SessionState) {
+  state.forms.clear()
+  state.runningTools.clear()
+  state.pausedTools.clear()
+}
+
+function questionCallID(form: { metadata?: unknown }): string | undefined {
+  const metadata = form.metadata
+  if (!metadata || typeof metadata !== "object") return undefined
+  const record = metadata as { kind?: unknown; tool?: unknown }
+  if (record.kind !== "question" || !record.tool || typeof record.tool !== "object") return undefined
+  const id = (record.tool as { id?: unknown }).id
+  return typeof id === "string" && id.length > 0 ? id : undefined
+}
+
+/**
  * Merge a step or tool interval from the loaded transcript. Keys include the
  * completion timestamp, and `insertSpan` is idempotent, so re-reading the
  * same message cannot double count.
@@ -639,10 +690,14 @@ function toolStart(serverID: string, sessionID: string, id: string, at: number) 
   const state = ensure(key(serverID, sessionID))
   const time = at > 0 ? at : Date.now()
   markFirstOutput(state.live, time)
+  state.runningTools.add(id)
   // Tool execution is part of the session's run time. `session.tool.called`
-  // fires after any permission prompt, so waiting for the user is excluded.
-  // Tool events carry no model, so inherit the step that requested it.
-  openRun(state, `tool:${id}`, time, true, state.live.model)
+  // fires before any permission prompt, so that wait (and a question form)
+  // stays inside the interval until it is cut out explicitly. Tool events
+  // carry no model, so inherit the step that requested it.
+  if (!state.pausedTools.has(id)) {
+    openRun(state, `tool:${id}`, time, true, state.live.model)
+  }
   notify(state)
 }
 
@@ -650,6 +705,9 @@ function toolEnd(serverID: string, sessionID: string, id: string, at: number) {
   const state = ensure(key(serverID, sessionID))
   const time = at > 0 ? at : Date.now()
   state.live.lastActivityAt = Math.max(state.live.lastActivityAt, time)
+  state.runningTools.delete(id)
+  state.pausedTools.delete(id)
+  forgetToolForms(state, id)
   closeRun(state, `tool:${id}`, time)
   notify(state)
 }
@@ -673,6 +731,7 @@ function retryScheduled(serverID: string, sessionID: string, at: number) {
 
   const time = at > 0 ? at : Date.now()
   closeAllRuns(state, time)
+  clearToolWaits(state)
   state.live = freshLive(state.live.ratio, state.live.model)
   state.running = false
   notify(state)
@@ -819,6 +878,7 @@ function reset(serverID: string, sessionID: string) {
     byModel: new Map(),
     seeded: new Set(),
   }
+  clearToolWaits(state)
   state.history = "idle"
   notify(state)
 }
@@ -835,10 +895,43 @@ function stop(serverID: string, sessionID: string, at?: number) {
     closeRun(state, "step", state.live.streamedAt)
   }
   closeAllRuns(state, end)
+  clearToolWaits(state)
   state.live = freshLive(state.live.ratio, state.live.model)
   state.running = false
   // Keep `ttft`: it describes the last completed step, and it must survive
   // routing changes so the idle badge keeps its value.
+  notify(state)
+}
+
+/**
+ * A question form is shown while the question tool is executing. Pause the
+ * tool interval there; the answer or cancellation resumes it, so only the
+ * dialog wait is excluded. Permission prompts are not forms and stay counted.
+ */
+function formCreated(
+  serverID: string,
+  sessionID: string,
+  form: { id: string; metadata?: unknown },
+  at: number,
+) {
+  const callID = questionCallID(form)
+  if (!callID) return
+
+  const state = ensure(key(serverID, sessionID))
+  state.forms.set(form.id, callID)
+  pauseToolRun(state, callID, at > 0 ? at : Date.now())
+  notify(state)
+}
+
+function formSettled(serverID: string, sessionID: string, formID: string, at: number) {
+  const state = sessions.get(key(serverID, sessionID))
+  if (!state) return
+
+  const callID = state.forms.get(formID)
+  if (!callID) return
+
+  state.forms.delete(formID)
+  resumeToolRun(state, callID, at > 0 ? at : Date.now())
   notify(state)
 }
 
@@ -902,6 +995,15 @@ export function attach(data: Data, serverID: string) {
     })
     on("session.tool.failed", (event) => {
       toolEnd(serverID, event.data.sessionID, event.data.id, event.created)
+    })
+    on("form.created", (event) => {
+      formCreated(serverID, event.data.form.sessionID, event.data.form, event.created)
+    })
+    on("form.replied", (event) => {
+      formSettled(serverID, event.data.sessionID, event.data.id, event.created)
+    })
+    on("form.cancelled", (event) => {
+      formSettled(serverID, event.data.sessionID, event.data.id, event.created)
     })
     on("session.step.streamed", (event) => {
       streamed(serverID, event.data.sessionID, event.created)
