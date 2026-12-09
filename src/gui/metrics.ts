@@ -502,6 +502,90 @@ export function stepSeries(entries: Iterable<StepEntry>): StepPoint[] {
   return points
 }
 
+export interface StepBar {
+  x: number
+  y: number
+  w: number
+  h: number
+  approx: boolean
+  /** The newest sampled point; charts highlight it. */
+  last: boolean
+  at: number
+  model: string
+  tokens: number
+  rate: number
+}
+
+export interface StepBars {
+  width: number
+  height: number
+  maxRate: number
+  average: number
+  averageY: number
+  sampledCount: number
+  total: number
+  bars: StepBar[]
+}
+
+/** Down-sampled per-step TPS bars shared by the full chart and the overview hero. */
+export function stepBars(
+  points: readonly StepPoint[],
+  opts: { width: number; height: number; maxBars: number },
+): StepBars {
+  const { width, height, maxBars } = opts
+  const bottom = height - 18
+  const top = 10
+  const maxRate = Math.max(...points.map((point) => point.rate), 1)
+  const stride = Math.max(1, Math.ceil(points.length / Math.max(1, maxBars)))
+  const sampled = points.filter((_, index) => index % stride === 0 || index === points.length - 1)
+  const barWidth = Math.max(1, (width - 16) / Math.max(1, sampled.length))
+  const average = points.length > 0 ? points.reduce((sum, point) => sum + point.rate, 0) / points.length : 0
+  return {
+    width,
+    height,
+    maxRate,
+    average,
+    averageY: bottom - (average / maxRate) * (bottom - top),
+    sampledCount: sampled.length,
+    total: points.length,
+    bars: sampled.map((point, index) => {
+      const barHeight = (point.rate / maxRate) * (bottom - top)
+      return {
+        x: 8 + index * barWidth,
+        y: bottom - barHeight,
+        w: Math.max(1, barWidth - 1),
+        h: Math.max(0, barHeight),
+        approx: point.approx,
+        last: index === sampled.length - 1,
+        at: point.at,
+        model: point.model,
+        tokens: point.tokens,
+        rate: point.rate,
+      }
+    }),
+  }
+}
+
+/** Polyline points for a tiny trend sparkline, scaled into [0,width] x [0,height]. */
+export function sparklinePoints(values: readonly number[], width: number, height: number): string {
+  if (values.length === 0) return ""
+  const max = Math.max(...values, 1)
+  const pad = 2
+  const y = (value: number) => height - pad - (value / max) * (height - pad * 2)
+  const format = (value: number, x: number) => `${x.toFixed(1)},${y(value).toFixed(1)}`
+  if (values.length === 1) {
+    const only = values[0] ?? 0
+    return `${format(only, 0)} ${format(only, width)}`
+  }
+  const step = width / (values.length - 1)
+  return values.map((value, index) => format(value, index * step)).join(" ")
+}
+
+/** stroke-dashoffset for a progress ring: rate 0 leaves it empty, rate 1 fills it. */
+export function ringStroke(rate: number, radius: number): number {
+  return 2 * Math.PI * radius * (1 - clamp(rate, 0, 1))
+}
+
 export interface ModelRunRow {
   key: string
   modelMs: number

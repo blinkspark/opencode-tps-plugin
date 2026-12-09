@@ -277,3 +277,117 @@
   flex-direction: column;
   gap: 8px;
 }
+
+.opencode-tps-panel-hero {
+  margin-bottom: 10px;
+}
+
+.opencode-tps-panel-hero-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.opencode-tps-panel-hero-note {
+  opacity: 0.65;
+  font-weight: 400;
+}
+
+.opencode-tps-panel-hero-chart {
+  width: 100%;
+  height: 84px;
+  display: block;
+}
+
+.opencode-tps-panel-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px;
+}
+
+.opencode-tps-panel-card {
+  border: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, currentColor 4%, transparent);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.opencode-tps-panel-card-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  opacity: 0.65;
+}
+
+.opencode-tps-panel-card-value {
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.opencode-tps-panel-card-note {
+  margin: 0;
+  font-size: 11px;
+  opacity: 0.65;
+  overflow-wrap: anywhere;
+}
+
+.opencode-tps-panel-pulse {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+  animation: opencode-tps-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes opencode-tps-pulse {
+  0%,
+  100% {
+    opacity: 0.25;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .opencode-tps-panel-pulse {
+    animation: none;
+  }
+}
+
+.opencode-tps-panel-meter {
+  height: 8px;
+  border-radius: 4px;
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  overflow: hidden;
+}
+
+.opencode-tps-panel-meter-fill {
+  display: block;
+  height: 100%;
+  background: currentColor;
+  opacity: 0.7;
+  border-radius: 4px;
+}
+
+.opencode-tps-panel-spark {
+  width: 100%;
+  height: 32px;
+  display: block;
+}
+
+.opencode-tps-panel-donut {
+  width: 44px;
+  height: 44px;
+  display: block;
+}

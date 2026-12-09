@@ -36,7 +36,10 @@ const {
   modelLabel,
   modelRunRows,
   rateOf,
+  ringStroke,
   runtimeWithOpen,
+  sparklinePoints,
+  stepBars,
   stepSeries,
   stepsToCsv,
   totalsOf,
@@ -1700,5 +1703,50 @@ assert.equal(
   "a stale rate never resurrects the live row while idle",
 )
 console.log("overview live-row assertions passed.")
+
+// ---- 12. Overview dashboard derivations: step bars, sparkline, progress ring
+const point = (rate, overrides = {}) => ({
+  id: `id-${rate}`,
+  at: 0,
+  model: "p/m",
+  tokens: 100,
+  genMs: 1_000,
+  waitMs: 0,
+  rate,
+  approx: false,
+  longWait: false,
+  fromHistory: false,
+  invisible: false,
+  ...overrides,
+})
+const barSet = stepBars([point(10), point(20), point(40)], { width: 640, height: 180, maxBars: 240 })
+assert.equal(barSet.maxRate, 40)
+assert.equal(barSet.total, 3)
+assert.equal(barSet.bars.length, 3)
+assert.ok(Math.abs(barSet.bars[2].h - 152) < 1e-9, "the max-rate bar fills the plot height")
+assert.ok(Math.abs(barSet.bars[0].h - 38) < 1e-9, "bar heights scale linearly with rate")
+assert.ok(Math.abs(barSet.average - 70 / 3) < 1e-9)
+assert.ok(Math.abs(barSet.averageY - (162 - (70 / 3 / 40) * 152)) < 1e-9, "average line maps through the same scale")
+assert.equal(barSet.bars[2].last, true, "only the newest bar is flagged last")
+assert.equal(barSet.bars[0].last, false)
+
+const manyPoints = Array.from({ length: 1_000 }, (_, index) => point(index + 1, { at: index }))
+const sampledBars = stepBars(manyPoints, { width: 640, height: 96, maxBars: 240 })
+assert.ok(sampledBars.sampledCount <= 240, "sampling keeps the bar count bounded")
+assert.equal(sampledBars.bars[sampledBars.bars.length - 1].rate, 1_000, "the newest point is always sampled")
+assert.equal(sampledBars.bars[sampledBars.bars.length - 1].last, true)
+
+assert.equal(sparklinePoints([], 100, 32), "", "no values, no polyline")
+assert.equal(sparklinePoints([5], 100, 32), "0.0,2.0 100.0,2.0", "a single value spans the top edge")
+assert.equal(sparklinePoints([0, 10], 100, 32), "0.0,30.0 100.0,2.0", "zero sits at the bottom, max at the top")
+assert.equal(sparklinePoints([3, 3, 3], 100, 32), "0.0,2.0 50.0,2.0 100.0,2.0", "flat values stay flat")
+
+const ringFull = 2 * Math.PI * 16
+assert.ok(Math.abs(ringStroke(0, 16) - ringFull) < 1e-9, "rate 0 leaves the ring empty")
+assert.equal(ringStroke(1, 16), 0, "rate 1 fills the ring")
+assert.equal(ringStroke(1.5, 16), 0, "rates above 1 clamp to full")
+assert.ok(Math.abs(ringStroke(-0.5, 16) - ringFull) < 1e-9, "negative rates clamp to empty")
+assert.ok(Math.abs(ringStroke(0.5, 16) - ringFull / 2) < 1e-9, "half rate leaves half the ring open")
+console.log("overview dashboard derivation assertions passed.")
 
 console.log("\nAll metric replay assertions passed.")

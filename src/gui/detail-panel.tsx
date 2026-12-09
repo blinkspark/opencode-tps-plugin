@@ -19,7 +19,10 @@ import {
   modelLabel,
   modelRunRows,
   rateOf,
+  ringStroke,
   runtimeWithOpen,
+  sparklinePoints,
+  stepBars,
   stepSeries,
   stepsToCsv,
   totalsOf,
@@ -68,10 +71,19 @@ function historyNoteText(history: HistoryStatus): string {
   return "已加载消息之外的历史正在补全…"
 }
 
+type FactViz =
+  | { kind: "share"; modelPct: number; toolPct: number }
+  | { kind: "meter"; pct: number }
+  | { kind: "donut"; rate: number }
+  | { kind: "spark"; points: string }
+
 interface Fact {
   label: string
   value: string
   note?: string
+  /** Live row: shows the pulsing dot while a rate is streaming. */
+  live?: boolean
+  viz?: FactViz
 }
 
 export function TpsDetailsPanel(props: { session: MountedSession; countReasoning: boolean }) {
@@ -133,6 +145,12 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
   const runTotal = createMemo(() => runtimeWithOpen(snapshot().run, Date.now()))
   const runModel = createMemo(() => runtimeWithOpen(trackOf(snapshot().run, "model"), Date.now()))
   const runTool = createMemo(() => runtimeWithOpen(trackOf(snapshot().run, "tool"), Date.now()))
+  const runShare = createMemo(() => {
+    const model = runModel()
+    const tool = runTool()
+    const total = model + tool
+    return total > 0 ? { model: (model / total) * 100, tool: (tool / total) * 100 } : undefined
+  })
 
   const incomplete = createMemo(() => {
     const state = snapshot()
@@ -176,6 +194,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
       facts.push({
         label: "实时 TPS",
         value: `~${formatRate(liveRateValue)} tok/s`,
+        live: true,
         note: [
           `本轮 ≈ ${formatTokens((state.live.stepChars + state.live.toolChars) / state.live.ratio)} tok · ${elapsed.toFixed(1)}s`,
           state.live.model ? `模型：${modelLabel(state.live.model)}` : undefined,
@@ -234,11 +253,24 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
       }
       if (total.approxMs > 0) notes.push("部分 step 为估算值（整步耗时或可见窗口）")
       if (incomplete()) notes.push(historyNoteText(state.history))
-      facts.push({
+      const sessionFact: Fact = {
         label: "会话平均",
         value: `${suffix}${formatRate(rateOf(total.tokens, total.ms))} tok/s`,
         note: notes.join("；"),
-      })
+      }
+      // Cumulative-average trajectory: converges towards the session average.
+      let accTokens = 0
+      let accMs = 0
+      const cumulative: number[] = []
+      for (const step of series()) {
+        accTokens += step.tokens
+        accMs += step.genMs
+        cumulative.push(rateOf(accTokens, accMs))
+      }
+      if (cumulative.length > 1) {
+        sessionFact.viz = { kind: "spark", points: sparklinePoints(cumulative.slice(-24), 100, 32) }
+      }
+      facts.push(sessionFact)
     } else {
       facts.push({ label: "会话平均", value: "—", note: "暂无已完成步数" })
     }
@@ -258,7 +290,14 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
       if (overlap >= 1_000) notes.push(`模型与工具重叠 ${formatDuration(overlap)}`)
       if (state.run.capped > 0) notes.push(`${state.run.capped} 次超长工具按 30 分钟计`)
       if (incomplete()) notes.push(historyNoteText(state.history))
-      facts.push({ label: "运行时间", value: `${bound}${formatDuration(runtime)}`, note: notes.join("；") })
+      const runtimeFact: Fact = {
+        label: "运行时间",
+        value: `${bound}${formatDuration(runtime)}`,
+        note: notes.join("；"),
+      }
+      const shareNow = runShare()
+      if (shareNow) runtimeFact.viz = { kind: "share", modelPct: shareNow.model, toolPct: shareNow.tool }
+      facts.push(runtimeFact)
     } else {
       facts.push({ label: "运行时间", value: "—", note: "暂无运行记录" })
     }
@@ -303,10 +342,12 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
         currentNote,
         averageNote,
       ]
+      const scale = Math.max(doneTtft.ms, ...ttftRows().map((row) => row.avgMs), 1)
       return {
         label: "TTFT",
         value: `${mark}${formatSeconds(doneTtft.ms)}`,
         note: notes.filter((line): line is string => Boolean(line)).join("；"),
+        viz: { kind: "meter", pct: (doneTtft.ms / scale) * 100 },
       }
     })()
     facts.push(ttftFact)
@@ -318,7 +359,12 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
         `read ${formatTokens(cache.read)} · write ${formatTokens(cache.write)} · new ${formatTokens(cache.input)}`,
       ]
       if (grouped().length > 1) notes.push("按会话累计，无法按模型拆分")
-      facts.push({ label: "缓存命中率", value: formatPercent(cache.rate), note: notes.join("；") })
+      facts.push({
+        label: "缓存命中率",
+        value: formatPercent(cache.rate),
+        note: notes.join("；"),
+        viz: { kind: "donut", rate: cache.rate },
+      })
     } else {
       facts.push({ label: "缓存命中率", value: "—", note: "该会话未返回缓存字段，无法统计" })
     }
@@ -361,35 +407,13 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
   const chart = createMemo(() => {
     const points = series()
     if (points.length === 0) return undefined
-    const width = 640
-    const height = 180
-    const bottom = height - 18
-    const top = 10
-    const maxRate = Math.max(...points.map((point) => point.rate), 1)
-    const stride = Math.max(1, Math.ceil(points.length / 240))
-    const sampled = points.filter((_, index) => index % stride === 0 || index === points.length - 1)
-    const barWidth = Math.max(1, (width - 16) / sampled.length)
-    const average = points.reduce((sum, point) => sum + point.rate, 0) / points.length
-    return {
-      width,
-      height,
-      maxRate,
-      average,
-      sampledCount: sampled.length,
-      total: points.length,
-      bars: sampled.map((point, index) => {
-        const barHeight = (point.rate / maxRate) * (bottom - top)
-        return {
-          x: 8 + index * barWidth,
-          y: bottom - barHeight,
-          w: Math.max(1, barWidth - 1),
-          h: Math.max(0, barHeight),
-          approx: point.approx,
-          label: `${formatClock(point.at)} · ${modelLabel(point.model)} · ${point.approx ? "~" : ""}${formatRate(point.rate)} tok/s · ${formatTokens(point.tokens)} tok`,
-        }
-      }),
-      averageY: bottom - (average / maxRate) * (bottom - top),
-    }
+    return stepBars(points, { width: 640, height: 180, maxBars: 240 })
+  })
+
+  const miniChart = createMemo(() => {
+    const points = series().slice(-60)
+    if (points.length === 0) return undefined
+    return stepBars(points, { width: 640, height: 96, maxBars: 60 })
   })
 
   const sessionFileBase = () => props.session.id.replace(/[^\w-]/g, "").slice(0, 24) || "session"
@@ -435,20 +459,120 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
     </For>
   )
 
+  const FactVizView = (props: { viz: FactViz }) => {
+    const viz = props.viz
+    switch (viz.kind) {
+      case "share":
+        return (
+          <div class="opencode-tps-panel-share-bar" role="img" aria-label="运行时间构成">
+            <span class="opencode-tps-panel-share-model" style={{ width: `${viz.modelPct}%` }} />
+            <span class="opencode-tps-panel-share-tool" style={{ width: `${viz.toolPct}%` }} />
+          </div>
+        )
+      case "meter":
+        return (
+          <div class="opencode-tps-panel-meter" role="img" aria-label="TTFT 相对最长模型平均">
+            <span class="opencode-tps-panel-meter-fill" style={{ width: `${viz.pct}%` }} />
+          </div>
+        )
+      case "donut": {
+        const radius = 16
+        return (
+          <svg class="opencode-tps-panel-donut" viewBox="0 0 44 44" role="img" aria-label="缓存命中率环形图">
+            <circle cx="22" cy="22" r={radius} fill="none" stroke="currentColor" stroke-width="5" opacity="0.15" />
+            <circle
+              cx="22"
+              cy="22"
+              r={radius}
+              fill="none"
+              stroke="currentColor"
+              stroke-width="5"
+              stroke-linecap="round"
+              stroke-dasharray={`${2 * Math.PI * radius}`}
+              stroke-dashoffset={ringStroke(viz.rate, radius)}
+              transform="rotate(-90 22 22)"
+              opacity="0.85"
+            />
+          </svg>
+        )
+      }
+      case "spark":
+        return (
+          <svg
+            class="opencode-tps-panel-spark"
+            viewBox="0 0 100 32"
+            preserveAspectRatio="none"
+            role="img"
+            aria-label="累计平均速率趋势"
+          >
+            <polyline points={viz.points} fill="none" stroke="currentColor" stroke-width="1.5" opacity="0.8" />
+          </svg>
+        )
+    }
+  }
+
+  const FactCard = (props: { fact: Fact }) => (
+    <div class="opencode-tps-panel-card">
+      <div class="opencode-tps-panel-card-label">
+        <Show when={props.fact.live}>
+          <span class="opencode-tps-panel-pulse" aria-hidden="true" />
+        </Show>
+        <span>{props.fact.label}</span>
+      </div>
+      <div class="opencode-tps-panel-card-value">{props.fact.value}</div>
+      <Show when={props.fact.viz}>{(viz) => <FactVizView viz={viz()} />}</Show>
+      <Show when={props.fact.note}>
+        <p class="opencode-tps-panel-card-note">{props.fact.note}</p>
+      </Show>
+    </div>
+  )
+
   const OverviewSection = () => (
     <div class="opencode-tps-panel-section">
       <h3>概览</h3>
-      <For each={overviewFacts()}>
-        {(fact) => (
-          <div class="opencode-tps-panel-fact">
-            <span class="opencode-tps-panel-fact-label">{fact.label}</span>
-            <span class="opencode-tps-panel-fact-value">{fact.value}</span>
-            <Show when={fact.note}>
-              <span class="opencode-tps-panel-fact-note">{fact.note}</span>
-            </Show>
+      <Show when={miniChart()}>
+        <div class="opencode-tps-panel-card opencode-tps-panel-hero">
+          <div class="opencode-tps-panel-hero-head">
+            <span>每步 TPS（近 {miniChart()?.total} 步）</span>
+            <span class="opencode-tps-panel-hero-note">max {formatRate(miniChart()?.maxRate ?? 0)} tok/s</span>
           </div>
-        )}
-      </For>
+          <svg
+            class="opencode-tps-panel-hero-chart"
+            viewBox={`0 0 ${miniChart()?.width ?? 0} ${miniChart()?.height ?? 0}`}
+            role="img"
+            aria-label="最近每步 TPS 柱状图"
+          >
+            <For each={miniChart()?.bars ?? EMPTY_BARS}>
+              {(bar) => (
+                <rect
+                  x={bar.x}
+                  y={bar.y}
+                  width={bar.w}
+                  height={bar.h}
+                  fill="currentColor"
+                  opacity={bar.last ? 1 : bar.approx ? 0.35 : 0.7}
+                >
+                  <title>{`${formatClock(bar.at)} · ${modelLabel(bar.model)} · ${bar.approx ? "~" : ""}${formatRate(bar.rate)} tok/s · ${formatTokens(bar.tokens)} tok`}</title>
+                </rect>
+              )}
+            </For>
+            <line
+              x1={8}
+              x2={(miniChart()?.width ?? 0) - 8}
+              y1={miniChart()?.averageY ?? 0}
+              y2={miniChart()?.averageY ?? 0}
+              stroke="currentColor"
+              stroke-dasharray="4 3"
+              opacity={0.5}
+            />
+          </svg>
+        </div>
+      </Show>
+      <div class="opencode-tps-panel-cards">
+        <For each={overviewFacts()}>
+          {(fact) => <FactCard fact={fact} />}
+        </For>
+      </div>
     </div>
   )
 
@@ -560,12 +684,6 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
   )
 
   const ChartsSection = () => {
-    const share = createMemo(() => {
-      const model = runModel()
-      const tool = runTool()
-      const total = model + tool
-      return total > 0 ? { model: (model / total) * 100, tool: (tool / total) * 100 } : undefined
-    })
     const ttftMax = createMemo(() => Math.max(...ttftRows().map((row) => row.avgMs), 0))
     return (
       <div class="opencode-tps-panel-section">
@@ -587,7 +705,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
                   fill="currentColor"
                   opacity={bar.approx ? 0.35 : 0.85}
                 >
-                  <title>{bar.label}</title>
+                  <title>{`${formatClock(bar.at)} · ${modelLabel(bar.model)} · ${bar.approx ? "~" : ""}${formatRate(bar.rate)} tok/s · ${formatTokens(bar.tokens)} tok`}</title>
                 </rect>
               )}
             </For>
@@ -617,11 +735,11 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
         </Show>
 
         <h3>运行时间构成</h3>
-        <Show when={share()} fallback={<p class="opencode-tps-panel-empty">暂无运行时间</p>}>
+        <Show when={runShare()} fallback={<p class="opencode-tps-panel-empty">暂无运行时间</p>}>
           <div class="opencode-tps-panel-share">
             <div class="opencode-tps-panel-share-bar" role="img" aria-label="运行时间构成">
-              <span class="opencode-tps-panel-share-model" style={{ width: `${share()?.model ?? 0}%` }} />
-              <span class="opencode-tps-panel-share-tool" style={{ width: `${share()?.tool ?? 0}%` }} />
+              <span class="opencode-tps-panel-share-model" style={{ width: `${runShare()?.model ?? 0}%` }} />
+              <span class="opencode-tps-panel-share-tool" style={{ width: `${runShare()?.tool ?? 0}%` }} />
             </div>
             <p class="opencode-tps-panel-note">
               模型调用 {formatDuration(runModel())} · 工具调用 {formatDuration(runTool())}（合计按并集计：
