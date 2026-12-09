@@ -16,7 +16,7 @@
 ## 1. 发布前检查
 
 ```bash
-cd /e/dev/opencode-tps-plugin
+cd /e/dev/tps-plugin
 
 git status                     # 应为 clean
 npm run typecheck
@@ -86,7 +86,7 @@ npm publish --otp=123456
 4. 复制 token（`npm_...`），在本机配置：
 
 ```bash
-npm config set //registry.npmjs.org/:_authToken=npm_你的token
+npm config set --location=user //registry.npmjs.org/:_authToken=npm_你的token
 ```
 
 之后 `npm publish` 不再需要 OTP。
@@ -179,6 +179,6 @@ git push --follow-tags
 
 ## 8. 安全检查
 
-- `.npmrc`、`*.token`、`*.pem` 不得提交；当前仓库 `.gitignore` 已忽略 `node_modules/` 和 `*.log`。
+- `.npmrc`、`*.token`、`*.pem` 不得提交；当前仓库 `.gitignore` 已忽略 `node_modules/`、`*.log`、`.verify/`、`*.tgz`、`.npmrc`、`*.token`、`*.pem`、`.env`、`.env.*`（`dist/` 内的构建产物是刻意入库的例外）；token 只写用户级 `~/.npmrc`，不要写项目级 `.npmrc`。
 - 发布前执行 `git diff --cached` 确认没有把 token 或本机绝对路径带进包。
 - token 泄露时立即到 npmjs.com 撤销并重新生成。

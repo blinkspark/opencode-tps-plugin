@@ -11,6 +11,7 @@ import {
 } from "./history"
 import * as tracker from "./tracker"
 import {
+  LONG_WAIT_MS,
   TICK_MS,
   UNKNOWN_MODEL,
   clamp,
@@ -21,6 +22,7 @@ import {
   formatSeconds,
   formatTokens,
   groupTotalsByModel,
+  hasMultipleModels,
   latestStep,
   liveRate,
   rateOf,
@@ -30,6 +32,13 @@ import {
 } from "./metrics"
 
 const MAX_MODEL_ROWS = 6
+
+/**
+ * Failed-backfill retry budget per session, kept for the plugin lifetime:
+ * switching tabs away and back must not re-arm retries for a persistently
+ * failing read. Entries are dropped once a read completes.
+ */
+const retryAttemptsBySession = new Map<string, number>()
 
 function modelLabel(key?: string): string {
   return !key || key === UNKNOWN_MODEL ? "未知模型" : key
@@ -43,6 +52,8 @@ export interface TpsBadgeProps {
 }
 
 type Metric = {
+  /** Segment name for assistive tech; the visible label alone (`42`) says nothing. */
+  name: string
   label: string
   title: string
   live?: boolean
@@ -72,6 +83,7 @@ function MetricItem(props: { metric: Accessor<Metric> }) {
         data-live={props.metric().live ? "true" : undefined}
         data-fallback={props.metric().fallback ? "true" : undefined}
       >
+        <span class="opencode-tps-sr-only">{props.metric().name}：</span>
         {props.metric().label}
       </span>
     </ctx.ui.Tooltip>
@@ -81,7 +93,6 @@ function MetricItem(props: { metric: Accessor<Metric> }) {
 export function TpsBadge(props: TpsBadgeProps) {
   const [tick, setTick] = createSignal(0)
   let retryTimer: ReturnType<typeof setTimeout> | undefined
-  let retryAttempts = 0
   let retrySession = ""
   onCleanup(() => {
     if (retryTimer) clearTimeout(retryTimer)
@@ -97,18 +108,21 @@ export function TpsBadge(props: TpsBadgeProps) {
   // fetched from the server. Observed steps win over these entries when both
   // refer to the same assistantMessageID, and repeated reads are idempotent.
   const seedMessages = (messages: readonly SessionMessageInfo[], serverID: string, sessionID: string) => {
+    // Typed host payloads should always carry these fields, but one malformed
+    // historical message must not abort seeding the whole page.
+    const tokenCount = (value: number) => (Number.isFinite(value) ? Math.max(0, value) : 0)
     for (const message of messages) {
       if (message.type !== "assistant") continue
 
       // Run time counts failed and interrupted work too: the time was spent.
       // The stream end is the model window; `completed` can include tool time.
-      const modelEnd = message.time.streamed ?? message.time.completed
+      const modelEnd = message.time?.streamed ?? message.time?.completed
       if (modelEnd) {
         tracker.seedRun(
           serverID,
           sessionID,
           `step:${message.id}:${modelEnd}`,
-          message.time.created,
+          message.time?.created ?? 0,
           modelEnd,
           false,
           message.model,
@@ -117,8 +131,8 @@ export function TpsBadge(props: TpsBadgeProps) {
 
       // Tool execution is a separate interval. `ran` is the `tool.called`
       // timestamp: it precedes execution and any permission prompt.
-      for (const part of message.content) {
-        if (part.type !== "tool" || !part.time.ran || !part.time.completed) continue
+      for (const part of message.content ?? []) {
+        if (part.type !== "tool" || !part.time?.ran || !part.time?.completed) continue
         // A question form's dialog wait is not run time. History has no form
         // timestamps, so skip the whole question interval instead.
         if (part.name === "question") continue
@@ -137,14 +151,13 @@ export function TpsBadge(props: TpsBadgeProps) {
       // reloaded transcript must not seed them either.
       if (!message.tokens || message.error) continue
 
-      const end = message.time.streamed ?? message.time.completed
+      const end = message.time?.streamed ?? message.time?.completed
       if (!end) continue
 
-      const produced = Math.max(
-        0,
-        message.tokens.output + (props.countReasoning ? message.tokens.reasoning : 0),
-      )
-      tracker.seedStep(serverID, sessionID, message.id, produced, message.time.created, end, message.model)
+      const produced =
+        tokenCount(message.tokens.output) +
+        (props.countReasoning ? tokenCount(message.tokens.reasoning) : 0)
+      tracker.seedStep(serverID, sessionID, message.id, produced, message.time?.created ?? 0, end, message.model)
     }
   }
 
@@ -171,7 +184,6 @@ export function TpsBadge(props: TpsBadgeProps) {
     const sessionKey = tracker.key(serverID, sessionID)
     if (retrySession !== sessionKey) {
       retrySession = sessionKey
-      retryAttempts = 0
       if (retryTimer) {
         clearTimeout(retryTimer)
         retryTimer = undefined
@@ -186,11 +198,12 @@ export function TpsBadge(props: TpsBadgeProps) {
 
     if (status === "failed") {
       // A transient network/server failure should not disable the read for the
-      // rest of the plugin lifetime. Retry a few times with backoff; a remount
-      // starts a fresh attempt budget.
-      if (retryTimer || retryAttempts >= HISTORY_RETRY_MAX) return
-      const delay = historyRetryDelay(retryAttempts)
-      retryAttempts += 1
+      // rest of the plugin lifetime. Retry a few times with backoff; the
+      // per-session budget (module-level) is not re-armed by tab switches.
+      const attempts = retryAttemptsBySession.get(sessionKey) ?? 0
+      if (retryTimer || attempts >= HISTORY_RETRY_MAX) return
+      const delay = historyRetryDelay(attempts)
+      retryAttemptsBySession.set(sessionKey, attempts + 1)
       retryTimer = setTimeout(() => {
         retryTimer = undefined
         tracker.setHistory(serverID, sessionID, "idle")
@@ -200,12 +213,12 @@ export function TpsBadge(props: TpsBadgeProps) {
 
     if (status !== "idle") return
 
-    const client = props.session.server.client
     void backfillOnce(tracker.key(serverID, sessionID), async (signal) => {
       tracker.setHistory(serverID, sessionID, "loading")
       try {
         const result = await fetchHistory(
-          client,
+          // Re-read per page: a server restart swaps clients under this id.
+          () => props.session.server.client,
           sessionID,
           (messages) => tracker.batchSeeds(() => seedMessages(messages, serverID, sessionID)),
           signal,
@@ -214,10 +227,13 @@ export function TpsBadge(props: TpsBadgeProps) {
         // resolved; never overwrite the replacement run's status.
         if (signal.aborted) return "failed"
         tracker.setHistory(serverID, sessionID, result)
-        if (result === "complete") retryAttempts = 0
+        if (result === "complete") retryAttemptsBySession.delete(sessionKey)
         return result
       } catch (error) {
-        if (!signal.aborted) tracker.setHistory(serverID, sessionID, "failed")
+        if (!signal.aborted) {
+          console.warn("[opencode-tps-plugin] history backfill failed", error)
+          tracker.setHistory(serverID, sessionID, "failed")
+        }
         return "failed"
       }
     })
@@ -274,6 +290,7 @@ export function TpsBadge(props: TpsBadgeProps) {
       if (rate !== undefined) {
         const elapsed = state.live.startedAt > 0 ? Math.max(0, Date.now() - state.live.startedAt) / 1_000 : 0
         return {
+          name: "本轮 TPS",
           label: `~${formatRate(rate)}${props.compact ? "" : " tok/s"}`,
           title: [
             `本轮：≈ ${formatTokens((state.live.stepChars + state.live.toolChars) / state.live.ratio)} tok · ${elapsed.toFixed(1)}s`,
@@ -290,6 +307,7 @@ export function TpsBadge(props: TpsBadgeProps) {
       // step dimmed instead of an empty slot or a misleading ~0 tok/s.
       if (done) {
         return {
+          name: "上一轮 TPS",
           label: lastLabel!,
           title: [
             "实时值暂不可用（等待首 token / 工具执行中）",
@@ -312,18 +330,19 @@ export function TpsBadge(props: TpsBadgeProps) {
     // wait.
     if (state.run.open.length > 0) {
       return {
+        name: "上一轮 TPS",
         label: lastLabel!,
         title: ["工具执行中，显示上一轮数值", lastDetail!].join("\n"),
         fallback: true,
       }
     }
 
-    return { label: lastLabel!, title: lastDetail! }
+    return { name: "上一轮 TPS", label: lastLabel!, title: lastDetail! }
   }
 
   const sessionView = (): Metric | undefined => {
+    // No tick(): totals only change on tracker events, never with the clock.
     tracker.version()
-    tick()
 
     const state = tracker.snapshot(props.session.server.id, props.session.id)
     const totals = totalsOf(state.entries.values())
@@ -350,9 +369,13 @@ export function TpsBadge(props: TpsBadgeProps) {
     if (totals.approxMs > 0) lines.push("部分 step 为估算值（整步或可见窗口）")
     if (incomplete) lines.push(historyNote(state.history))
 
-    const grouped = groupTotalsByModel(state.entries.values()).sort(
-      (left, right) => right.totals.tokens - left.totals.tokens,
-    )
+    // Grouping allocates per-model arrays; skip it for the common one-model
+    // session, where the breakdown would be discarded anyway.
+    const grouped = hasMultipleModels(state.entries.values())
+      ? groupTotalsByModel(state.entries.values()).sort(
+          (left, right) => right.totals.tokens - left.totals.tokens,
+        )
+      : []
     if (grouped.length > 1) {
       lines.push("按模型（平均 · token · 步数）：")
       for (const { key, totals: item } of grouped.slice(0, MAX_MODEL_ROWS)) {
@@ -367,6 +390,7 @@ export function TpsBadge(props: TpsBadgeProps) {
     }
 
     return {
+      name: "本会话平均 TPS",
       label: `${suffix}${formatRate(tps)}`,
       title: lines.join("\n"),
     }
@@ -426,6 +450,7 @@ export function TpsBadge(props: TpsBadgeProps) {
     }
 
     return {
+      name: "本会话运行时间",
       label: formatCompactDuration(total),
       title: lines.join("\n"),
     }
@@ -468,8 +493,11 @@ export function TpsBadge(props: TpsBadgeProps) {
     if (state.running) {
       if (state.live.firstTextAt > 0 && state.live.startedAt > 0) {
         const measured = Math.max(0, state.live.firstTextAt - state.live.startedAt)
+        const mark = measured > LONG_WAIT_MS ? "~" : ""
+        const value = `${mark}${formatSeconds(measured)}`
         return {
-          label: `TTFT ${formatSeconds(measured)}`,
+          name: "TTFT",
+          label: props.compact ? value : `TTFT ${value}`,
           title: ["首个 token 延迟（当前步）", ...detailLines].join("\n"),
         }
       }
@@ -481,6 +509,7 @@ export function TpsBadge(props: TpsBadgeProps) {
         const mark = state.ttft.approx || state.ttft.longWait ? "~" : ""
         const value = `${mark}${formatSeconds(state.ttft.ms)}`
         return {
+          name: "TTFT",
           label: props.compact ? value : `TTFT ${value}`,
           title: [
             "当前步只有工具调用，沿用更早一次的值",
@@ -492,8 +521,11 @@ export function TpsBadge(props: TpsBadgeProps) {
 
       if (state.live.startedAt > 0) {
         const elapsed = Math.max(0, Date.now() - state.live.startedAt)
+        const mark = elapsed > LONG_WAIT_MS ? "~" : ""
+        const value = `${mark}${formatSeconds(elapsed)}…`
         return {
-          label: `TTFT ${formatSeconds(elapsed)}…`,
+          name: "TTFT",
+          label: props.compact ? value : `TTFT ${value}`,
           title: ["等待首个 token", ...detailLines].join("\n"),
         }
       }
@@ -518,6 +550,7 @@ export function TpsBadge(props: TpsBadgeProps) {
     ]
 
     return {
+      name: "TTFT",
       label: props.compact ? value : `TTFT ${value}`,
       title: lines.join("\n"),
     }
@@ -531,17 +564,21 @@ export function TpsBadge(props: TpsBadgeProps) {
     const tokens = data.session.get(props.session.id)?.tokens
     if (!tokens?.cache) return undefined
 
-    const read = Math.max(0, tokens.cache.read)
-    const write = Math.max(0, tokens.cache.write)
-    const input = Math.max(0, tokens.input)
+    // Missing fields on older payloads must read as 0 (and hide the segment
+    // below), not NaN: Math.max(0, undefined) is NaN and NaN <= 0 is false.
+    const count = (value: number) => (Number.isFinite(value) ? Math.max(0, value) : 0)
+    const read = count(tokens.cache.read)
+    const write = count(tokens.cache.write)
+    const input = count(tokens.input)
     const total = input + read + write
     if (total <= 0) return undefined
 
     const rate = clamp(read / total, 0, 1)
     const percent = formatPercent(rate)
     const state = tracker.snapshot(props.session.server.id, props.session.id)
-    const multiModel = groupTotalsByModel(state.entries.values()).length > 1
+    const multiModel = hasMultipleModels(state.entries.values())
     return {
+      name: "缓存命中率",
       label: percent,
       title: [
         `会话缓存：${formatTokens(read)} read · ${formatTokens(write)} write · ${formatTokens(input)} new`,

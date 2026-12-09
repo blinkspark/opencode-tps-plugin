@@ -18,7 +18,7 @@ Five segments, one row / 五段，单行：
 
 - Generating / 生成中：`~41 tok/s · 42 · 1m30s · TTFT 0.9s · 87%`
 - After a step / 结束后：`38 avg · 42 · 1m30s · TTFT 0.9s · 87%`
-- Compact / 紧凑：`~41 · 42 · 1m30s · 0.9s · 87%` / `38 · 42 · 0.9s · 87%`
+- Compact / 紧凑：`~41 · 42 · 1m30s · 0.9s · 87%` / `38 · 42 · 1m30s · 0.9s · 87%`
 
 ## Layout / 布局
 
@@ -27,7 +27,7 @@ Five segments, one row / 五段，单行：
 | Segment | Display | Notes |
 | --- | --- | --- |
 | Live / previous (merged) | `~41 tok/s` while generating, `38 avg` after | The two share one slot and never show at once. While generating with no new output for 2 seconds (waiting for the first token), or while tools run between steps, it falls back to the previous step and is dimmed. |
-| Session average | `42` | Always shown; estimates carry a `~` prefix. |
+| Session average | `42` | Shown once the session has completed steps; estimates carry a `~` prefix. |
 | Run time | `1m30s` | Actual busy time of this session; keeps ticking while generating or executing tools. |
 | TTFT | `TTFT 0.9s` | Time to first token; counts up live while waiting (`TTFT 1.2s…`). |
 | Cache | `87%` | Cumulative input cache hit rate of the current session. |
@@ -42,7 +42,7 @@ Five segments, one row / 五段，单行：
 | 段 | 显示 | 说明 |
 | --- | --- | --- |
 | 实时 / 上一轮（合并） | 生成中 `~41 tok/s`，结束后 `38 avg` | 两段共用一个位置，互斥显示。生成中但 2 秒窗口没有新增量（等首 token）或两步之间工具执行时，回退显示上一轮并置灰 |
-| 本会话平均 | `42` | 始终显示；估算值带 `~` |
+| 本会话平均 | `42` | 有已完成 step 后显示；估算值带 `~` |
 | 运行时间 | `1m30s` | 本会话实际忙碌时长；生成或工具执行时持续累加 |
 | TTFT | `TTFT 0.9s` | 首 token 延迟；等待首 token 时实时累加（`TTFT 1.2s…`） |
 | 缓存 | `87%` | 当前会话累计的输入缓存命中率 |
@@ -123,7 +123,7 @@ Point the config at the plugin directory itself; no publish is needed:
 }
 ```
 
-Requires Node.js (≥ 22.6, `verify` relies on type stripping) and npm:
+Requires Node.js (≥ 22.12 — Vite 7's floor; `verify` relies on type stripping, stable from 22.6) and npm:
 
 ```bash
 npm install
@@ -135,7 +135,7 @@ npm run watch      # watch build; GUI hot reload is unreliable, restart Desktop 
 
 **中文**
 
-把插件目录本身配置进 `opencode.jsonc` 即可，无需发布（示例见上）。需要 Node.js（≥ 22.6，`verify` 依赖类型剥离）与 npm；各脚本的含义见上方注释，`watch` 监听到的改动通常需要重启 Desktop 才能生效。
+把插件目录本身配置进 `opencode.jsonc` 即可，无需发布（示例见上）。需要 Node.js（≥ 22.12，Vite 7 的下限；`verify` 依赖的类型剥离自 22.6 起稳定）与 npm；各脚本的含义见上方注释，`watch` 监听到的改动通常需要重启 Desktop 才能生效。
 
 ## Publishing / 发布
 
@@ -146,11 +146,11 @@ npm login --registry=https://registry.npmjs.org/
 npm publish        # publishConfig already targets the official registry and public access
 ```
 
-`prepublishOnly` runs the build, type check and offline verify first. See [docs/PUBLISH.md](docs/PUBLISH.md) for the full release flow, 2FA handling, verification and common errors.
+`prepublishOnly` runs the build, type check and offline verify first. See [docs/PUBLISH.md](https://github.com/blinkspark/opencode-tps-plugin/blob/main/docs/PUBLISH.md) for the full release flow, 2FA handling, verification and common errors.
 
 **中文**
 
-命令见上。`prepublishOnly` 会先执行构建、类型检查和离线回归（`verify`）。完整的发布流程、2FA 处理、验证与常见错误见 [docs/PUBLISH.md](docs/PUBLISH.md)。
+命令见上。`prepublishOnly` 会先执行构建、类型检查和离线回归（`verify`）。完整的发布流程、2FA 处理、验证与常见错误见 [docs/PUBLISH.md](https://github.com/blinkspark/opencode-tps-plugin/blob/main/docs/PUBLISH.md)。
 
 ## Structure / 结构
 
@@ -200,7 +200,7 @@ The server batches deltas at roughly 100 ms, and some providers flush whole chun
 
 A step with **no visible output at all** (reasoning tokens reported but nothing streamed) has no window to split. It keeps the full step duration, and the tooltip reports that count and its wait as **included** in the denominator, instead of pretending the wait was removed.
 
-The session average and run time are backfilled from the full assistant transcript: the messages already loaded in the client (about the last 20/40 on Desktop) are seeded immediately, and the older ones are then read page by page through `session.message.list` on the server's raw client — **without loading them into the chat view**. The read is limited to 10 pages of 200 messages; while older messages may still be missing (the read is in flight, truncated or failed), the run-time tooltip keeps a `≥` bound and the session-average tooltip says so, dropping both once complete. A failed read is retried up to three times with backoff; after that the bound stays until the session is remounted or its state is rebuilt. When more than half of the accumulated time is estimated, the session average is marked `~` too.
+The session average and run time are backfilled from the full assistant transcript: the messages already loaded in the client (about the last 20/40 on Desktop) are seeded immediately, and the older ones are then read page by page through `session.message.list` on the server's raw client — **without loading them into the chat view**. The read is limited to 10 pages of 200 messages; while older messages may still be missing (the read is in flight, truncated or failed), the run-time tooltip keeps a `≥` bound and the session-average tooltip says so, dropping both once complete. A failed read is retried up to three times with backoff (per session, for the rest of the plugin lifetime — switching tabs away and back does not re-arm the budget); after that the bound stays until the plugin is reloaded. When more than half of the accumulated time is estimated, the session average is marked `~` too.
 
 A committed revert (`session.revert.committed`) discards the locally accumulated steps, run time and TTFT for that session and starts a fresh backfill: the removed messages no longer describe the transcript.
 
@@ -238,7 +238,7 @@ The session average (the second number) likewise counts only successfully comple
 
 **完全无可见输出**（服务端报告了 reasoning token，但没有流式输出）的 step 没有可拆分的窗口：它保留整步耗时，tooltip 会注明这类 step 的数量，并说明其等待时间**包含在分母中**，不会假装已经剔除。
 
-会话平均和运行时间会从完整的 assistant 历史回填：先立即统计客户端已加载的消息（桌面端约最近 20/40 条），再通过服务端的原始 client 分页读取更早的消息（`session.message.list`），**不会把历史加载进聊天窗口**。读取上限为 10 页、每页 200 条；当更早的消息可能仍缺失时（正在补全、被截断或读取失败），运行时间会保留 `≥`，会话平均的悬停说明也会注明，补全完成后两者都去掉。失败后会自动退避重试，最多 3 次；之后需重新挂载会话或重建状态才会再次读取。累计耗时中超过一半来自估算时，会话平均也会标 `~`。
+会话平均和运行时间会从完整的 assistant 历史回填：先立即统计客户端已加载的消息（桌面端约最近 20/40 条），再通过服务端的原始 client 分页读取更早的消息（`session.message.list`），**不会把历史加载进聊天窗口**。读取上限为 10 页、每页 200 条；当更早的消息可能仍缺失时（正在补全、被截断或读取失败），运行时间会保留 `≥`，会话平均的悬停说明也会注明，补全完成后两者都去掉。失败后会自动退避重试，最多 3 次（按会话计算、插件存续期内有效，切走再切回不会重新计数）；之后只有重新加载插件才会再次读取。累计耗时中超过一半来自估算时，会话平均也会标 `~`。
 
 提交回退（`session.revert.committed`）会使被移除消息对应的统计失效：该会话本地累计的 step、运行时间与 TTFT 会被清空，并重新读取历史回填。
 
@@ -265,11 +265,12 @@ TTFT 主显示**上一轮**（最近一个**成功完成**且产出 text / reaso
 - Failed attempts (including failures before an automatic retry) do not count toward the session average; errored / aborted assistant messages are skipped when reloading. If a step ultimately fails and never succeeds, it contributes nothing.
 - The tool part of run time caps a single tool at 30 minutes; background shells (`session.shell.*`) and compaction are not counted. Question-form waits are excluded live, and history skips `question` tool parts whole because form timestamps are not persisted. Permission prompts still count toward tool time (up to the cap): they happen after `tool.called` and there are no persisted timestamps to split them out.
 - Run-time history backfill can only see the `time.created` retained on the assistant message: retries overwrite the start time of the same message, so after a reload, failed attempts may be undercounted compared with live observation. If the plugin loads mid-step, the tooltip omits the first half until the step completes and is then filled in from the transcript. The rare old message without `time.streamed` falls back to `time.completed`, in which case model time includes tool execution.
-- The plugin keeps stats for at most 32 sessions in memory (LRU eviction); older sessions are rebuilt from the transcript, including a fresh full-history read, when you switch back.
+- The plugin keeps stats for about 32 sessions in memory (LRU eviction of idle sessions; busy sessions are never evicted, so the count can temporarily exceed 32 while many sessions run at once); older sessions are rebuilt from the transcript, including a fresh full-history read, when you switch back.
+- Tooltip text is Chinese only; the visible labels are language-neutral numbers and units.
 - Per-model breakdown depends on the model field on events and messages; steps without it are grouped as unknown. Tool events have no model, so their time is attributed to the requesting step — an approximation if models switch during a long tool call. Sessions using only one model show no breakdown.
 - Cache hit rate depends on server-reported cumulative session tokens; the segment is hidden when the model or platform does not return cache fields, and it cannot be attributed to individual models.
 - Only works in OpenCode Desktop; the TUI does not load the GUI part.
-- The GUI plugin API is experimental (`gui-experimental`); the plugin targets the Desktop `2.2.5` API (dependency `^2.2.5`) and may need updates after a major OpenCode upgrade.
+- The GUI plugin API is experimental (`gui-experimental`); the plugin targets the Desktop `2.2.5` API (dependency pinned to `2.2.5`) and may need updates after a major OpenCode upgrade.
 - With a remote server, clock skew between client and server affects live estimates (final values are unaffected).
 
 **中文**
@@ -283,11 +284,12 @@ TTFT 主显示**上一轮**（最近一个**成功完成**且产出 text / reaso
 - 失败的 attempt（含自动重试前的失败）不计入会话平均；重新加载消息时出错 / 中止的 assistant message 也会跳过。若最终失败且从未成功，该 step 不贡献统计。
 - 运行时间的工具部分对单次工具封顶 30 分钟；后台 shell（`session.shell.*`）和 compaction 不计入。提问表单等待在实时路径上剔除；历史没有表单时间戳，回填时整段跳过 `question` 工具。权限确认发生在 `tool.called` 之后，仍计入工具时间（最多 30 分钟），且没有持久化时间戳可供拆分。
 - 运行时间的历史回填只能看到 assistant message 最终保留的 `time.created`：重试会覆盖同一 message 的起始时间，所以重新加载后可能比实时观测少算失败 attempt；插件在 step 中途加载时，该 step 完成前悬停不会包含前半段，完成后会由历史消息补齐。极少数没有 `time.streamed` 的旧消息会退回 `time.completed`，此时模型调用时间会包含工具执行时间。
-- 插件在内存中最多保留 32 个会话的统计（LRU 淘汰）；更早的会话切回来后会从历史消息重新补齐，包括一次新的完整历史读取。
+- 插件在内存中保留约 32 个会话的统计（只淘汰空闲会话；忙碌会话不会被淘汰，所以大量会话同时运行时数量可能暂时超过 32）；更早的会话切回来后会从历史消息重新补齐，包括一次新的完整历史读取。
+- 悬停说明只有中文；可见标签是语言无关的数字与单位。
 - 分模型统计依赖事件与消息里的 model 字段，缺失时归入“未知模型”；工具事件不带模型，其耗时归属发起调用的 step——长时间工具调用期间切换模型时会是近似值。只用一个模型的会话不显示分模型明细。
 - 缓存命中率依赖服务端上报的会话累计 token；模型或平台不返回 cache 字段时该段不显示，且无法按模型拆分。
 - 只作用于 OpenCode Desktop；TUI 不加载 GUI 部分。
-- GUI 插件 API 目前是实验性的（`gui-experimental`），插件按 Desktop `2.2.5` 的 API 开发（依赖声明 `^2.2.5`），OpenCode 大版本升级后可能需要适配。
+- GUI 插件 API 目前是实验性的（`gui-experimental`），插件按 Desktop `2.2.5` 的 API 开发（依赖锁定 `2.2.5`），OpenCode 大版本升级后可能需要适配。
 - 远程 server 场景下，客户端与服务器时钟偏差会影响实时估算（最终值不受影响）。
 
 ## License

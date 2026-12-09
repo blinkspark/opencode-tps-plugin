@@ -6,7 +6,14 @@ import * as tracker from "./gui/tracker"
 
 export default Plugin.define({
   setup(ctx) {
-    const countReasoning = ctx.options.countReasoning !== false
+    const option = ctx.options.countReasoning
+    if (option !== undefined && typeof option !== "boolean") {
+      // `"false"` (string) or `0` would otherwise silently mean true.
+      console.warn(
+        "[opencode-tps-plugin] countReasoning must be a boolean; using the default (true)",
+      )
+    }
+    const countReasoning = option !== false
     tracker.configure(countReasoning)
 
     ctx.add(Style, styles)

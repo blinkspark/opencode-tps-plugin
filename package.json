@@ -40,12 +40,13 @@
     "watch": "vite build --watch",
     "typecheck": "tsc --noEmit",
     "verify": "node --experimental-strip-types scripts/verify-metrics.mjs",
-    "prepublishOnly": "npm run build && npm run typecheck && npm run verify"
+    "prepublishOnly": "npm run build && npm run typecheck && npm run verify && git diff --exit-code -- dist/gui-experimental.cjs"
   },
   "dependencies": {
-    "@opencode/plugin": "^2.2.5"
+    "@opencode/plugin": "2.2.5"
   },
   "devDependencies": {
+    "@opencode/client": "2.2.5",
     "@types/node": "^24.12.0",
     "solid-js": "^1.9.18",
     "typescript": "^5.9.3",

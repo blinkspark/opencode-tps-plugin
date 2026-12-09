@@ -128,12 +128,15 @@ export function clamp(value: number, min: number, max: number): number {
 export function formatRate(value: number): string {
   if (!Number.isFinite(value) || value <= 0) return "0"
   if (value >= 10) return String(Math.round(value))
+  // 9.95 rounds to 10 at one decimal; show the integer form like larger rates.
+  if (value >= 9.95) return String(Math.round(value))
   return value.toFixed(1)
 }
 
 export function formatTokens(value: number): string {
   if (!Number.isFinite(value) || value <= 0) return "0"
-  if (value >= 10_000) return `${Math.round(value / 1_000)}k`
+  // Decide on the rounded value so 9999.6 becomes 10k, not a bare 10000.
+  if (Math.round(value) >= 10_000) return `${Math.round(value / 1_000)}k`
   return String(Math.round(value))
 }
 
@@ -147,9 +150,12 @@ export function formatPercent(value: number): string {
 
 export function formatSeconds(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return "0s"
-  if (ms < 1_000) return `${Math.round(ms)}ms`
-  if (ms < 10_000) return `${(ms / 1_000).toFixed(1)}s`
-  return `${Math.round(ms / 1_000)}s`
+  // Decide on the rounded value: 999.6ms is 1.0s (not 1000ms) and 9999ms is
+  // 10s (not 10.0s).
+  const rounded = Math.round(ms)
+  if (rounded < 1_000) return `${rounded}ms`
+  if (rounded < 9_950) return `${(rounded / 1_000).toFixed(1)}s`
+  return `${Math.round(rounded / 1_000)}s`
 }
 
 export function formatDuration(ms: number): string {
@@ -416,6 +422,17 @@ export function groupTotalsByModel(
   }
 
   return Array.from(groups, ([key, steps]) => ({ key, totals: totalsOf(steps) }))
+}
+
+/** Whether entries cover more than one model key, stopping at the second. */
+export function hasMultipleModels(entries: Iterable<StepEntry>): boolean {
+  let first: string | undefined
+  for (const step of entries) {
+    const key = step.model ?? UNKNOWN_MODEL
+    if (first === undefined) first = key
+    else if (key !== first) return true
+  }
+  return false
 }
 
 export function latestStep(entries: Iterable<StepEntry>): StepEntry | undefined {

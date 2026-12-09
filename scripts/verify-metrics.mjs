@@ -20,7 +20,11 @@ const {
   TOOL_RUN_CAP_MS,
   formatCompactDuration,
   formatDuration,
+  formatRate,
+  formatSeconds,
+  formatTokens,
   groupTotalsByModel,
+  hasMultipleModels,
   insertSpan,
   measureStep,
   modelKey,
@@ -264,6 +268,18 @@ assert.equal(formatCompactDuration(59_600), "1m", "rounding to 60s becomes a min
 assert.equal(formatCompactDuration(90_000), "1m30s")
 assert.equal(formatCompactDuration(3_600_000), "1h")
 assert.equal(formatCompactDuration(3_723_000), "1h2m")
+
+// Rounding boundaries decide on the rounded value, not the raw one.
+assert.equal(formatRate(9.94), "9.9")
+assert.equal(formatRate(9.96), "10", "9.96 must not render as 10.0")
+assert.equal(formatTokens(9_999.4), "9999")
+assert.equal(formatTokens(9_999.6), "10k", "9999.6 must not render as a bare 10000")
+assert.equal(formatSeconds(999), "999ms")
+assert.equal(formatSeconds(999.6), "1.0s", "999.6ms must not render as 1000ms")
+assert.equal(formatSeconds(9_949), "9.9s")
+assert.equal(formatSeconds(9_950), "10s", "values rounding to 10s drop the decimal")
+assert.equal(formatSeconds(9_999), "10s", "9.999s must not render as 10.0s")
+assert.equal(formatDuration(9_999), "10s")
 
 // ---- 7. Tracker: TTFT and run-time event simulation ------------------------
 // Node refuses type stripping under node_modules, so the copies live in a
@@ -610,6 +626,269 @@ assert.equal(cancelRun.toolMs, 200, "cancel→failure is tool time, the wait is 
 assert.equal(cancelRun.totalMs, 500)
 assert.equal(cancelRun.open.length, 0)
 
+// Two forms for one tool call: the interval stays paused until the last
+// form settles, and a duplicate `form.created` for the same form does not
+// need a second reply to resume.
+const multiSES = { sessionID: "ses_question_multi" }
+const multiAt = 2_300_000
+const multiSnap = () => tracker.snapshot("srv", multiSES.sessionID)
+emit("session.step.started", multiAt, { ...multiSES, started: multiAt })
+emit("session.step.streamed", multiAt + 300, { ...multiSES, assistantMessageID: "msg_multi" })
+emit("session.tool.called", multiAt + 400, {
+  ...multiSES,
+  assistantMessageID: "msg_multi",
+  id: "call_multi",
+  input: {},
+  executed: false,
+})
+const multiForm = (id) => ({
+  form: {
+    id,
+    sessionID: multiSES.sessionID,
+    title: "Questions",
+    metadata: { kind: "question", tool: { messageID: "msg_multi", id: "call_multi" } },
+    fields: [],
+  },
+})
+emit("form.created", multiAt + 500, multiForm("form_multi_a"))
+emit("form.created", multiAt + 600, multiForm("form_multi_a"))
+emit("form.created", multiAt + 700, multiForm("form_multi_b"))
+assert.equal(runtimeWithOpen(multiSnap().run, multiAt + 10_000), 400, "both forms pause the tool clock")
+emit("form.replied", multiAt + 10_500, { id: "form_multi_a", sessionID: multiSES.sessionID, answer: {} })
+assert.equal(
+  runtimeWithOpen(multiSnap().run, multiAt + 20_000),
+  400,
+  "answering one of two forms must not resume the tool clock",
+)
+emit("form.replied", multiAt + 20_600, { id: "form_multi_b", sessionID: multiSES.sessionID, answer: {} })
+emit("session.tool.success", multiAt + 20_800, {
+  ...multiSES,
+  assistantMessageID: "msg_multi",
+  id: "call_multi",
+  content: [],
+  executed: false,
+})
+emit("session.step.ended", multiAt + 20_900, {
+  ...multiSES,
+  assistantMessageID: "msg_multi",
+  tokens: tokens(10),
+})
+const multiRun = multiSnap().run
+assert.equal(multiRun.modelMs, 300)
+assert.equal(multiRun.toolMs, 300, "call→first form plus last reply→success are tool time")
+assert.equal(multiRun.totalMs, 600)
+assert.equal(multiRun.open.length, 0)
+
+// A missed `tool.called` must not lose the reply→success segment: the paused
+// entry itself proves the tool had not settled when the form was answered.
+const lateSES = { sessionID: "ses_question_late" }
+const lateAt = 2_400_000
+emit("session.step.started", lateAt, { ...lateSES, started: lateAt })
+emit("session.step.streamed", lateAt + 300, { ...lateSES, assistantMessageID: "msg_late" })
+emit("form.created", lateAt + 400, {
+  form: {
+    id: "form_late",
+    sessionID: lateSES.sessionID,
+    title: "Questions",
+    metadata: { kind: "question", tool: { messageID: "msg_late", id: "call_late" } },
+    fields: [],
+  },
+})
+emit("form.replied", lateAt + 10_000, { id: "form_late", sessionID: lateSES.sessionID, answer: {} })
+emit("session.tool.success", lateAt + 10_200, {
+  ...lateSES,
+  assistantMessageID: "msg_late",
+  id: "call_late",
+  content: [],
+  executed: false,
+})
+emit("session.step.ended", lateAt + 10_300, {
+  ...lateSES,
+  assistantMessageID: "msg_late",
+  tokens: tokens(10),
+})
+const lateRun = tracker.snapshot("srv", lateSES.sessionID).run
+assert.equal(lateRun.modelMs, 300)
+assert.equal(lateRun.toolMs, 200, "reply→success counts even when tool.called was missed")
+assert.equal(lateRun.totalMs, 500)
+
+// A redelivered `form.created` after settlement must not pause the resumed
+// tool span again at the original created timestamp.
+const dupFormSES = { sessionID: "ses_question_dup" }
+const dupFormAt = 2_500_000
+emit("session.step.started", dupFormAt, { ...dupFormSES, started: dupFormAt })
+emit("session.step.streamed", dupFormAt + 300, { ...dupFormSES, assistantMessageID: "msg_dupform" })
+emit("session.tool.called", dupFormAt + 400, {
+  ...dupFormSES,
+  assistantMessageID: "msg_dupform",
+  id: "call_dupform",
+  input: {},
+  executed: false,
+})
+const dupFormPayload = {
+  form: {
+    id: "form_dup",
+    sessionID: dupFormSES.sessionID,
+    title: "Questions",
+    metadata: { kind: "question", tool: { messageID: "msg_dupform", id: "call_dupform" } },
+    fields: [],
+  },
+}
+emit("form.created", dupFormAt + 500, dupFormPayload)
+emit("form.replied", dupFormAt + 10_000, { id: "form_dup", sessionID: dupFormSES.sessionID, answer: {} })
+emit("form.created", dupFormAt + 500, dupFormPayload)
+emit("session.tool.success", dupFormAt + 10_200, {
+  ...dupFormSES,
+  assistantMessageID: "msg_dupform",
+  id: "call_dupform",
+  content: [],
+  executed: false,
+})
+emit("session.step.ended", dupFormAt + 10_300, {
+  ...dupFormSES,
+  assistantMessageID: "msg_dupform",
+  tokens: tokens(10),
+})
+const dupFormRun = tracker.snapshot("srv", dupFormSES.sessionID).run
+assert.equal(dupFormRun.modelMs, 300)
+assert.equal(dupFormRun.toolMs, 300, "redelivered form.created must not lose reply→success")
+assert.equal(dupFormRun.totalMs, 600)
+
+// An ended event for a different step than the tracked one (its started was
+// missed, its deltas landed in the previous live state) must not create an
+// entry or a TTFT sample; the transcript seed fills it correctly instead.
+const mismatchSES = { sessionID: "ses_mismatch" }
+const mismatchAt = 2_600_000
+emit("session.step.started", mismatchAt, {
+  ...mismatchSES,
+  started: mismatchAt,
+  assistantMessageID: "msg_mm_a",
+})
+emit("session.text.delta", mismatchAt + 500, { ...mismatchSES, delta: "aaaa" })
+emit("session.text.delta", mismatchAt + 1_000, { ...mismatchSES, delta: "bbbb" })
+emit("session.step.ended", mismatchAt + 1_500, {
+  ...mismatchSES,
+  assistantMessageID: "msg_mm_b",
+  tokens: tokens(20),
+})
+assert.equal(tracker.snapshot("srv", mismatchSES.sessionID).entries.size, 0, "mismatched ended creates no entry")
+assert.equal(tracker.snapshot("srv", mismatchSES.sessionID).ttft, undefined, "mismatched ended sets no TTFT")
+tracker.seedStep("srv", mismatchSES.sessionID, "msg_mm_b", 20, mismatchAt, mismatchAt + 1_500)
+assert.equal(
+  tracker.snapshot("srv", mismatchSES.sessionID).entries.size,
+  1,
+  "transcript seed fills the mismatched step",
+)
+
+// A stale streamed event from the previous step must not discard the next
+// step's open span when its own streamed event is missed.
+const staleSES = { sessionID: "ses_stale_stream" }
+const staleAt = 2_700_000
+emit("session.step.started", staleAt, { ...staleSES, started: staleAt, assistantMessageID: "msg_st_a" })
+emit("session.text.delta", staleAt + 500, { ...staleSES, delta: "aa" })
+emit("session.step.streamed", staleAt + 1_000, { ...staleSES })
+emit("session.step.ended", staleAt + 1_500, {
+  ...staleSES,
+  assistantMessageID: "msg_st_a",
+  tokens: tokens(10),
+})
+emit("session.step.started", staleAt + 2_000, {
+  ...staleSES,
+  started: staleAt + 2_000,
+  assistantMessageID: "msg_st_b",
+})
+emit("session.step.streamed", staleAt + 1_200, { ...staleSES })
+emit("session.text.delta", staleAt + 2_500, { ...staleSES, delta: "bb" })
+emit("session.step.ended", staleAt + 3_000, {
+  ...staleSES,
+  assistantMessageID: "msg_st_b",
+  tokens: tokens(10),
+})
+const staleSnap = tracker.snapshot("srv", staleSES.sessionID)
+assert.equal(staleSnap.entries.size, 2)
+assert.equal(staleSnap.run.modelMs, 2_000, "stale streamed must not discard the second model span")
+
+// A next step whose predecessor never ended closes that predecessor at its
+// last activity, not at the new start hours later.
+const gapSES = { sessionID: "ses_begin_gap" }
+const gapAt = 2_800_000
+emit("session.step.started", gapAt, { ...gapSES, started: gapAt, assistantMessageID: "msg_gap_a" })
+emit("session.text.delta", gapAt + 500, { ...gapSES, delta: "aa" })
+emit("session.step.started", gapAt + 3_600_000, {
+  ...gapSES,
+  started: gapAt + 3_600_000,
+  assistantMessageID: "msg_gap_b",
+})
+assert.equal(
+  tracker.snapshot("srv", gapSES.sessionID).run.modelMs,
+  500,
+  "begin closes the previous step at last activity",
+)
+
+// A tool success with no earlier tool events still proves visible output.
+const toolEndSES = { sessionID: "ses_tool_end_output" }
+const toolEndAt = 2_900_000
+emit("session.step.started", toolEndAt, { ...toolEndSES, started: toolEndAt })
+emit("session.tool.success", toolEndAt + 2_000, {
+  ...toolEndSES,
+  assistantMessageID: "msg_te",
+  id: "call_te",
+  content: [],
+  executed: true,
+})
+emit("session.step.ended", toolEndAt + 2_100, {
+  ...toolEndSES,
+  assistantMessageID: "msg_te",
+  tokens: tokens(10),
+})
+assert.equal(
+  tracker.snapshot("srv", toolEndSES.sessionID).entries.get("msg_te")?.invisible,
+  false,
+  "tool success alone is visible output, not an invisible step",
+)
+
+// Tool-argument generation preceding text belongs in the generation
+// window: the window starts at tool input, not at the first text delta.
+const toolFirstSES = { sessionID: "ses_tool_first" }
+const toolFirstAt = 3_000_000
+emit("session.step.started", toolFirstAt, { ...toolFirstSES, started: toolFirstAt })
+emit("session.tool.input.started", toolFirstAt + 1_000, { ...toolFirstSES })
+emit("session.tool.input.ended", toolFirstAt + 2_000, { ...toolFirstSES, text: '{"x":1}' })
+emit("session.text.delta", toolFirstAt + 3_000, { ...toolFirstSES, delta: "aaa" })
+emit("session.text.delta", toolFirstAt + 3_100, { ...toolFirstSES, delta: "bbb" })
+emit("session.text.delta", toolFirstAt + 3_200, { ...toolFirstSES, delta: "ccc" })
+emit("session.step.streamed", toolFirstAt + 4_000, { ...toolFirstSES })
+emit("session.step.ended", toolFirstAt + 4_100, {
+  ...toolFirstSES,
+  assistantMessageID: "msg_tf",
+  tokens: tokens(30),
+})
+assert.equal(
+  tracker.snapshot("srv", toolFirstSES.sessionID).entries.get("msg_tf")?.genMs,
+  3_000,
+  "generation window starts at tool input, not first text",
+)
+
+// A tool seen before any step.started lands in the unknown-model bucket.
+const toolUnknownSES = { sessionID: "ses_tool_unknown" }
+emit("session.tool.called", 3_100_000, {
+  ...toolUnknownSES,
+  assistantMessageID: "msg_tu",
+  id: "call_tu",
+  input: {},
+  executed: true,
+})
+emit("session.tool.success", 3_101_000, {
+  ...toolUnknownSES,
+  assistantMessageID: "msg_tu",
+  id: "call_tu",
+  content: [],
+  executed: true,
+})
+const unknownRun = tracker.snapshot("srv", toolUnknownSES.sessionID).models.find((row) => row.key === modelKey())?.run
+assert.ok(unknownRun, "tool-only session has an unknown bucket")
+assert.equal(runtimeWithOpen(trackOf(unknownRun, "tool"), 3_200_000), 1_000)
+
 // Transcript seeding unions step/tool intervals and is idempotent.
 const seedSES = { sessionID: "ses_seed" }
 const seedSnap = () => tracker.snapshot("srv", seedSES.sessionID)
@@ -772,6 +1051,26 @@ assert.equal(
   1_000,
 )
 assert.equal(groupTotalsByModel(seeded.entries.values()).length, 2)
+assert.equal(hasMultipleModels([]), false)
+assert.equal(hasMultipleModels([{ model: "a/b" }, { model: "a/b" }]), false)
+assert.equal(hasMultipleModels([{ model: "a/b" }, { model: "c/d" }]), true)
+assert.equal(hasMultipleModels([{}, {}]), false, "entries without a model share the unknown bucket")
+assert.equal(hasMultipleModels([{}, { model: "a/b" }]), true)
+
+// A transcript interval already covered session-wide can still add per-model
+// time (live attribution was unknown); seeding it must notify the UI.
+const notifySES = { sessionID: "ses_seed_notify" }
+tracker.seedRun("srv", notifySES.sessionID, "tool:notify:unknown", 8_000_000, 8_001_000, true)
+const beforeNotifySeed = tracker.version()
+tracker.seedRun("srv", notifySES.sessionID, "tool:notify:model", 8_000_000, 8_001_000, true, MODEL_A)
+assert.equal(tracker.version(), beforeNotifySeed + 1, "per-model-only seeding still notifies")
+assert.equal(
+  runtimeWithOpen(
+    trackOf(tracker.snapshot("srv", notifySES.sessionID).models.find((row) => row.key === modelKey(MODEL_A)).run, "tool"),
+    9_000_000,
+  ),
+  1_000,
+)
 
 // A committed revert removes the reverted messages: every accumulated number
 // derived from them must go, and the transcript is read again.
@@ -887,6 +1186,13 @@ assert.equal(sameMs.entries.size, 1, "zero-length steps are kept with a floor")
 assert.equal(sameMs.entries.get("same_ms")?.genMs, 1)
 tracker.seedStep("srv", badTimeSES.sessionID, "good_time", 100, 5_000, 6_000)
 assert.equal(tracker.snapshot("srv", badTimeSES.sessionID).entries.size, 2)
+tracker.seedStep("srv", badTimeSES.sessionID, "bad_tokens_nan", Number.NaN, 5_000, 6_000)
+tracker.seedStep("srv", badTimeSES.sessionID, "bad_tokens_inf", Number.POSITIVE_INFINITY, 5_000, 6_000)
+assert.equal(
+  tracker.snapshot("srv", badTimeSES.sessionID).entries.size,
+  2,
+  "non-finite token counts cannot poison the totals",
+)
 assert.equal(rateOf(100, 1_000), 100)
 
 // ---- 9. Full-history backfill ---------------------------------------------
@@ -1059,6 +1365,39 @@ await assert.rejects(
 )
 assert.equal(midAbortSeeds, 0, "a page resolved after an abort is discarded")
 
+// A client getter is re-read per page, so a server restart mid-backfill
+// does not strand the remaining pages on the dead client.
+assert.equal(history.HISTORY_PAGE_TIMEOUT_MS, 30_000)
+const getterCalls = []
+const getterClientA = {
+  message: {
+    async list(input) {
+      getterCalls.push(`A:${input.cursor ?? "first"}`)
+      if (input.cursor !== undefined) throw new Error("A is gone after restart")
+      return { data: [assistant("g1", 1_000, 2_000, 10, false, MODEL_A)], cursor: { next: "gc1" } }
+    },
+  },
+}
+const getterClientB = {
+  message: {
+    async list(input) {
+      getterCalls.push(`B:${input.cursor ?? "first"}`)
+      return { data: [assistant("g2", 3_000, 4_000, 10, false, MODEL_A)], cursor: { next: null } }
+    },
+  },
+}
+let getterReads = 0
+const getterResult = await history.fetchHistory(
+  () => {
+    getterReads += 1
+    return getterReads === 1 ? getterClientA : getterClientB
+  },
+  "ses_getter_client",
+  () => {},
+)
+assert.equal(getterResult, "complete")
+assert.deepEqual(getterCalls, ["A:first", "B:gc1"], "each page uses the current client")
+
 // The bound only reflects messages that may actually be missing.
 assert.equal(history.historyIncomplete("idle", true), true)
 assert.equal(history.historyIncomplete("idle", false), false)
@@ -1103,6 +1442,18 @@ assert.equal(
   "an in-flight backfill survives eviction",
 )
 
+// When every session is busy the cap is exceeded temporarily instead of
+// evicting a running session's live state.
+for (let index = 0; index < 40; index++) {
+  emit("session.step.started", 6_100_000 + index * 1_000, {
+    sessionID: `ses_many_${index}`,
+    started: 6_100_000 + index * 1_000,
+    model: MODEL_A,
+  })
+}
+assert.equal(tracker.snapshot("srv", "ses_many_0").running, true, "busy sessions are never evicted")
+assert.equal(tracker.snapshot("srv", "ses_many_39").running, true)
+
 let onceRuns = 0
 const first = history.backfillOnce("srv:ses_once", async () => {
   onceRuns += 1
@@ -1118,12 +1469,66 @@ await first
 assert.equal(onceRuns, 1)
 history.disposeBackfills()
 
+// Changing the setting aborts in-flight reads, whose seeding closure captured
+// the old setting; they must not repopulate the cleared sessions.
+let configureAborts = 0
+const configureBackfill = history.backfillOnce("srv:ses_configure", async (signal) => {
+  await new Promise((_, reject) => {
+    signal.addEventListener(
+      "abort",
+      () => {
+        configureAborts += 1
+        reject(new Error("aborted"))
+      },
+      { once: true },
+    )
+  })
+  return "complete"
+})
+tracker.configure(false)
+await configureBackfill.catch(() => {})
+assert.equal(configureAborts, 1, "configure aborts backfills captured under the old setting")
+tracker.configure(true)
+
+// Dispose alone (without the gui cleanup calling disposeBackfills) must also
+// abort in-flight reads so they cannot resurrect cleared sessions.
+let disposeAborts = 0
+const disposeBackfill = history.backfillOnce("srv:ses_dispose", async (signal) => {
+  await new Promise((_, reject) => {
+    signal.addEventListener(
+      "abort",
+      () => {
+        disposeAborts += 1
+        reject(new Error("aborted"))
+      },
+      { once: true },
+    )
+  })
+  return "complete"
+})
 tracker.dispose()
+await disposeBackfill.catch(() => {})
+assert.equal(disposeAborts, 1, "dispose aborts in-flight backfills")
+assert.equal(tracker.version(), 0, "version reads stay safe after dispose")
 assert.equal(handlers.size, 0, "dispose withdraws every event subscription")
 tracker.attach(data, "srv")
 assert.ok(handlers.size > 0, "the same data can be attached again after dispose")
+
+// A second data object for the same server (reconnect) withdraws the first
+// object's handlers instead of double-counting every event.
+const handlers2 = new Map()
+const data2 = {
+  on(type, handler) {
+    handlers2.set(type, handler)
+    return () => handlers2.delete(type)
+  },
+}
+tracker.attach(data2, "srv")
+assert.equal(handlers.size, 0, "reconnect data object withdraws the old handlers")
+assert.ok(handlers2.size > 0, "reconnect data object registers its handlers")
 tracker.dispose()
 assert.equal(handlers.size, 0)
+assert.equal(handlers2.size, 0)
 rmSync(trackerDir, { recursive: true, force: true })
 console.log("tracker TTFT, run-time, per-model and history assertions passed.")
 

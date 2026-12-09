@@ -2,5 +2,6 @@ import { defineConfig } from "vite"
 import { gui } from "@opencode/plugin/gui/vite"
 
 export default defineConfig({
-  plugins: [gui()],
+  // Explicit paths: the SDK defaults must keep matching package.json exports.
+  plugins: [gui({ entry: "src/gui.tsx", outFile: "dist/gui-experimental.cjs" })],
 })

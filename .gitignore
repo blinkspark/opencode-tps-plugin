@@ -1,3 +1,9 @@
 node_modules/
 *.log
 .verify/
+*.tgz
+.npmrc
+*.token
+*.pem
+.env
+.env.*

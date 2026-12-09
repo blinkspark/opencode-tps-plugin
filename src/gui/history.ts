@@ -9,6 +9,8 @@ export const HISTORY_PAGE_LIMIT = 200
 export const MAX_HISTORY_PAGES = 10
 /** Failed reads retry a few times before the tooltip keeps the bound for good. */
 export const HISTORY_RETRY_MAX = 3
+/** One page read may legitimately be slow, but never hang the backfill forever. */
+export const HISTORY_PAGE_TIMEOUT_MS = 30_000
 const RETRY_BASE_MS = 30_000
 const RETRY_CAP_MS = 300_000
 
@@ -43,7 +45,10 @@ export function historyIncomplete(history: HistoryStatus, more: boolean): boolea
  * one per message.
  */
 export async function fetchHistory(
-  client: OpenCodeClient,
+  // A getter lets callers re-read the current client per page: a server
+  // restart swaps client controllers under the same server identity, and a
+  // multi-page read must not burn its remaining pages on the dead one.
+  client: OpenCodeClient | (() => OpenCodeClient),
   sessionID: string,
   seed: (messages: readonly SessionMessageAssistant[]) => void,
   signal?: AbortSignal,
@@ -53,7 +58,11 @@ export async function fetchHistory(
   for (let page = 0; page < MAX_HISTORY_PAGES; page++) {
     if (signal?.aborted) throw new Error("aborted")
 
-    const response = await client.message.list(
+    const current = typeof client === "function" ? client() : client
+    const requestSignal = signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(HISTORY_PAGE_TIMEOUT_MS)])
+      : AbortSignal.timeout(HISTORY_PAGE_TIMEOUT_MS)
+    const response = await current.message.list(
       {
         sessionID,
         type: "assistant",
@@ -61,12 +70,12 @@ export async function fetchHistory(
         ...(page === 0 ? { order: "desc" as const } : {}),
         ...(cursor ? { cursor } : {}),
       },
-      { signal },
+      { signal: requestSignal },
     )
 
     // Some clients resolve an already-started request even after an abort;
     // never seed a page that belongs to a transcript we no longer show.
-    if (signal?.aborted) throw new Error("aborted")
+    if (requestSignal.aborted) throw new Error("aborted")
 
     const assistants = response.data.filter(
       (message): message is SessionMessageAssistant => message.type === "assistant",

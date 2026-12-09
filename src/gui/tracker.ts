@@ -1,12 +1,13 @@
 import { createRoot, createSignal, getOwner, runWithOwner, type Owner } from "solid-js"
 import type { MountedSession } from "@opencode/plugin/gui"
-import { abortBackfill, type HistoryStatus } from "./history"
+import { abortBackfill, disposeBackfills, type HistoryStatus } from "./history"
 import {
   DEFAULT_CHARS_PER_TOKEN,
   LONG_WAIT_MS,
   RATIO_MAX,
   RATIO_MIN,
   TOOL_RUN_CAP_MS,
+  UNKNOWN_MODEL,
   WINDOW_MS,
   clamp,
   insertSpan,
@@ -35,6 +36,8 @@ export interface TtftInfo {
 export interface LiveState {
   /** Model key of the current step, inherited by its tool executions. */
   model?: string
+  /** Assistant message ID from `session.step.started`; empty when unknown. */
+  stepID: string
   startedAt: number
   /** First output of any kind: drives the generation window and averages. */
   firstOutputAt: number
@@ -116,10 +119,15 @@ interface SessionState {
   history: HistoryStatus
   /** Question forms waiting for the user: form ID → tool call ID. */
   forms: Map<string, string>
+  /**
+   * Form IDs already settled in this session. A redelivered `form.created`
+   * for one of these must not pause the tool again (see `pauseToolRun`).
+   */
+  settledForms: Set<string>
   /** Tool calls that started but have not settled yet. */
   runningTools: Set<string>
-  /** Tool calls paused at a question form; the dialog wait is not run time. */
-  pausedTools: Set<string>
+  /** Tool calls paused at question forms (call ID → open form IDs). */
+  pausedTools: Map<string, Set<string>>
 }
 
 type DeltaKind = "text" | "reasoning"
@@ -127,8 +135,14 @@ type DeltaKind = "text" | "reasoning"
 const MAX_SESSIONS = 32
 
 const sessions = new Map<string, SessionState>()
-const subscriptions: Array<() => void> = []
-let attached = new WeakSet<Data>()
+
+interface Attachment {
+  data: Data
+  unsubscribes: Array<() => void>
+}
+
+/** One live subscription set per server; see `attach`. */
+const attachments = new Map<string, Attachment>()
 let configured = true
 /** Defer notifications while a page of history is seeded (see batchSeeds). */
 let batchDepth = 0
@@ -162,13 +176,38 @@ export function version(): number {
   return readVersion()
 }
 
+function detach(serverID: string) {
+  const attachment = attachments.get(serverID)
+  if (!attachment) return
+  attachments.delete(serverID)
+  for (const unsubscribe of attachment.unsubscribes.splice(0)) {
+    try {
+      unsubscribe()
+    } catch {
+      // A broken host subscription must not block the rest of teardown.
+    }
+  }
+}
+
 /** Withdraw the global subscriptions when the plugin goes away (hot reload). */
 export function dispose() {
-  for (const unsubscribe of subscriptions.splice(0)) unsubscribe()
-  attached = new WeakSet<Data>()
+  // Abort in-flight reads first: their seed callbacks would otherwise
+  // `ensure()` sessions back into existence after the clear below.
+  disposeBackfills()
+  for (const serverID of Array.from(attachments.keys())) detach(serverID)
   sessions.clear()
   owner = null
-  disposeRoot()
+  // Drop the disposed signal accessors so version()/bump() stay safe no-ops
+  // until the next attach/configure recreates the root.
+  readVersion = () => 0
+  bump = () => {}
+  const dispose = disposeRoot
+  disposeRoot = () => {}
+  try {
+    dispose()
+  } catch {
+    // Teardown already reset every field the next root depends on.
+  }
   rootAlive = false
 }
 
@@ -188,9 +227,10 @@ export function setHistory(serverID: string, sessionID: string, status: HistoryS
   notify(state)
 }
 
-function freshLive(ratio = DEFAULT_CHARS_PER_TOKEN, model?: string): LiveState {
+function freshLive(ratio = DEFAULT_CHARS_PER_TOKEN, model?: string, stepID = ""): LiveState {
   return {
     model,
+    stepID,
     startedAt: 0,
     firstOutputAt: 0,
     firstTextAt: 0,
@@ -256,26 +296,23 @@ function ensure(id: string): SessionState {
       },
       history: "idle",
       forms: new Map(),
+      settledForms: new Set(),
       runningTools: new Set(),
-      pausedTools: new Set(),
+      pausedTools: new Map(),
     }
     sessions.set(id, state)
 
-    if (sessions.size > MAX_SESSIONS) {
+    // Evict least-recently-touched *idle* sessions until back under the cap.
+    // A running step or an in-flight history read cannot be rebuilt from the
+    // transcript without losing live data, and a tool paused at a question
+    // form has no open span either but is not idle. Busy sessions are never
+    // evicted: when every session is busy the map temporarily exceeds the
+    // cap and shrinks again on a later creation once something goes idle.
+    while (sessions.size > MAX_SESSIONS) {
       let idle: string | undefined
       let idleTouch = Infinity
-      let fallback: string | undefined
-      let fallbackTouch = Infinity
       for (const [candidate, value] of sessions) {
         if (candidate === id) continue
-        if (value.touched < fallbackTouch) {
-          fallbackTouch = value.touched
-          fallback = candidate
-        }
-        // A running step or an in-flight history read cannot be rebuilt from
-        // the transcript without losing the current live data. A tool paused
-        // at a question form has no open span either, but its session is not
-        // idle. Evict an idle session when one exists; fall back otherwise.
         const busy =
           value.running ||
           value.runtime.open.size > 0 ||
@@ -287,13 +324,11 @@ function ensure(id: string): SessionState {
           idle = candidate
         }
       }
-      const victim = idle ?? fallback
-      if (victim !== undefined) {
-        sessions.delete(victim)
-        // Let mounted headers notice that their state was dropped: they can
-        // then seed and backfill the transcript again.
-        scheduleBump()
-      }
+      if (idle === undefined) break
+      sessions.delete(idle)
+      // Let mounted headers notice that their state was dropped: they can
+      // then seed and backfill the transcript again.
+      scheduleBump()
     }
   }
 
@@ -355,6 +390,9 @@ export function configure(countReasoning: boolean) {
   initRoot()
   if (configured === countReasoning) return
   configured = countReasoning
+  // In-flight reads captured the old setting in their seeding closure; abort
+  // them so they cannot repopulate the cleared sessions with stale entries.
+  disposeBackfills()
   sessions.clear()
   bump()
 }
@@ -392,6 +430,11 @@ function recordTtft(state: SessionState, model: string | undefined, ms: number, 
 export function snapshot(serverID: string, sessionID: string): Snapshot {
   const state = sessions.get(key(serverID, sessionID))
   if (!state) return EMPTY
+
+  // Reading a session counts as touching it for LRU purposes: the session on
+  // screen must not become the eviction candidate just because it is quiet.
+  // Plain field update, no bump, so this cannot loop a render.
+  state.touched = Date.now()
 
   // A fresh object so a memo reading `version()` always propagates.
   return {
@@ -443,8 +486,10 @@ export function seedStep(
 ) {
   // A message without a usable start cannot contribute a rate. Millisecond
   // timestamps can legitimately be equal for a very fast step; keep it with a
-  // 1 ms floor instead of dropping its tokens.
-  if (tokens <= 0 || !Number.isFinite(created) || !Number.isFinite(end)) return
+  // 1 ms floor instead of dropping its tokens. Non-finite token counts are
+  // rejected too: NaN comparisons are false, so they would otherwise slip
+  // through and poison every total.
+  if (!Number.isFinite(tokens) || tokens <= 0 || !Number.isFinite(created) || !Number.isFinite(end)) return
   if (!(created > 0) || end < created) return
 
   const state = ensure(key(serverID, sessionID))
@@ -533,15 +578,30 @@ function closeAllRuns(state: SessionState, end: number) {
  * question tool is executing, and `form.replied` / `form.cancelled` fires
  * when the user is done; only the time between them is idle.
  */
-function pauseToolRun(state: SessionState, callID: string, at: number) {
-  state.pausedTools.add(callID)
-  closeRun(state, `tool:${callID}`, at)
+function pauseToolRun(state: SessionState, formID: string, callID: string, at: number) {
+  let forms = state.pausedTools.get(callID)
+  if (!forms) {
+    forms = new Set()
+    state.pausedTools.set(callID, forms)
+  }
+  if (forms.has(formID)) return
+  const first = forms.size === 0
+  forms.add(formID)
+  // Only the first open form cuts the interval; a second form for the same
+  // call (or a duplicate created event) must not resume it early.
+  if (first) closeRun(state, `tool:${callID}`, at)
 }
 
-function resumeToolRun(state: SessionState, callID: string, at: number) {
-  if (!state.pausedTools.delete(callID)) return
-  if (!state.runningTools.has(callID)) return
-  openRun(state, `tool:${callID}`, at, true, state.live.model)
+function resumeToolRun(state: SessionState, formID: string, callID: string, at: number) {
+  const forms = state.pausedTools.get(callID)
+  if (!forms?.delete(formID)) return
+  if (forms.size > 0) return
+  state.pausedTools.delete(callID)
+  // The paused entry proves the tool had not settled (toolEnd deletes it), so
+  // resume even when `tool.called` was missed: reply→success is timeline we
+  // can still count. Mark the tool running again for LRU/idle protection.
+  state.runningTools.add(callID)
+  openRun(state, `tool:${callID}`, at, true, state.live.model ?? UNKNOWN_MODEL)
 }
 
 function forgetToolForms(state: SessionState, callID: string) {
@@ -590,39 +650,57 @@ export function seedRun(
   const capped = tool && finish - start > TOOL_RUN_CAP_MS
   if (capped) finish = start + TOOL_RUN_CAP_MS
 
-  state.runtime.totalMs += insertSpan(state.runtime.spans, start, finish)
+  const totalAdded = insertSpan(state.runtime.spans, start, finish)
+  state.runtime.totalMs += totalAdded
 
   const track = tool ? state.runtime.tool : state.runtime.model
   const trackAdded = insertSpan(track, start, finish)
   if (tool) state.runtime.toolMs += trackAdded
   else state.runtime.modelMs += trackAdded
 
+  let perModelAdded = 0
   const modelKeyValue = modelKey(model)
   if (modelKeyValue) {
     const runtime = modelRuntime(state, modelKeyValue)
     runtime.totalMs += insertSpan(runtime.spans, start, finish)
     const perModel = tool ? runtime.tool : runtime.model
-    const perModelAdded = insertSpan(perModel, start, finish)
+    perModelAdded = insertSpan(perModel, start, finish)
     if (tool) runtime.toolMs += perModelAdded
     else runtime.modelMs += perModelAdded
   }
 
-  if (trackAdded <= 0) return
-  if (capped) state.runtime.capped += 1
-  notify(state)
+  // The session cap counts each long tool once (trackAdded), but a transcript
+  // copy can still add per-model time after live observation attributed the
+  // interval to unknown; that change must reach the UI too.
+  if (capped && trackAdded > 0) state.runtime.capped += 1
+  if (totalAdded > 0 || trackAdded > 0 || perModelAdded > 0) notify(state)
 }
 
-function begin(serverID: string, sessionID: string, started: number, model?: ModelRef) {
+function begin(
+  serverID: string,
+  sessionID: string,
+  started: number,
+  model?: ModelRef,
+  assistantMessageID?: string,
+) {
   const state = ensure(key(serverID, sessionID))
   const start = started > 0 ? started : Date.now()
   const modelValue = modelKey(model)
 
   // A retry reuses the step slot. The provider stream (if it started) ended at
-  // `streamedAt`; closing there keeps retry backoff out of model time.
+  // `streamedAt`; closing there keeps retry backoff out of model time. When
+  // the stream boundary was missed, the last observed activity is the best
+  // end estimate — closing at the new start would count the whole idle gap
+  // (a missed step end, then hours until the next prompt) as model time.
+  const lastActivity = Math.max(state.live.lastDeltaAt, state.live.lastActivityAt)
   const previousEnd =
-    state.live.streamedAt > 0 ? Math.min(start, state.live.streamedAt) : start
+    state.live.streamedAt > 0
+      ? Math.min(start, state.live.streamedAt)
+      : lastActivity > 0
+        ? Math.min(start, lastActivity)
+        : start
   closeRun(state, "step", previousEnd)
-  state.live = freshLive(state.live.ratio, modelValue)
+  state.live = freshLive(state.live.ratio, modelValue, assistantMessageID ?? "")
   state.live.startedAt = start
   state.running = true
   openRun(state, "step", start, false, modelValue)
@@ -636,7 +714,7 @@ function push(
   at: number,
   kind: DeltaKind,
 ) {
-  if (delta.length === 0) return
+  if (typeof delta !== "string" || delta.length === 0) return
 
   const state = ensure(key(serverID, sessionID))
   const live = state.live
@@ -673,7 +751,13 @@ function push(
 /** Tool-call arguments are model output, so they belong to the step window. */
 function toolInputStart(serverID: string, sessionID: string, at: number) {
   const state = ensure(key(serverID, sessionID))
-  markFirstOutput(state.live, at > 0 ? at : Date.now())
+  const time = at > 0 ? at : Date.now()
+  markFirstOutput(state.live, time)
+  // Tool-argument tokens count in `produced`, so the generation window starts
+  // here when it precedes any text/reasoning delta. Without this, a step
+  // that emits a tool call before text would exclude the tool-argument
+  // generation time from the denominator and inflate its TPS.
+  if (state.live.firstCountedAt === 0) state.live.firstCountedAt = time
   notify(state)
 }
 
@@ -681,8 +765,9 @@ function toolInputEnd(serverID: string, sessionID: string, text: string, at: num
   const state = ensure(key(serverID, sessionID))
   const time = at > 0 ? at : Date.now()
   markFirstOutput(state.live, time)
+  if (state.live.firstCountedAt === 0) state.live.firstCountedAt = time
   state.live.lastActivityAt = Math.max(state.live.lastActivityAt, time)
-  state.live.toolChars += text.length
+  state.live.toolChars += typeof text === "string" ? text.length : 0
   notify(state)
 }
 
@@ -696,7 +781,9 @@ function toolStart(serverID: string, sessionID: string, id: string, at: number) 
   // stays inside the interval until it is cut out explicitly. Tool events
   // carry no model, so inherit the step that requested it.
   if (!state.pausedTools.has(id)) {
-    openRun(state, `tool:${id}`, time, true, state.live.model)
+    // Fall back to the unknown bucket like steps/seeds do: a tool seen before
+    // any `step.started` in this lifetime still belongs in a per-model row.
+    openRun(state, `tool:${id}`, time, true, state.live.model ?? UNKNOWN_MODEL)
   }
   notify(state)
 }
@@ -704,6 +791,9 @@ function toolStart(serverID: string, sessionID: string, id: string, at: number) 
 function toolEnd(serverID: string, sessionID: string, id: string, at: number) {
   const state = ensure(key(serverID, sessionID))
   const time = at > 0 ? at : Date.now()
+  // A success seen without any earlier tool event still proves the step
+  // produced output; without this it would be misclassified as invisible.
+  markFirstOutput(state.live, time)
   state.live.lastActivityAt = Math.max(state.live.lastActivityAt, time)
   state.runningTools.delete(id)
   state.pausedTools.delete(id)
@@ -715,6 +805,10 @@ function toolEnd(serverID: string, sessionID: string, id: string, at: number) {
 function streamed(serverID: string, sessionID: string, at: number) {
   const state = ensure(key(serverID, sessionID))
   const time = at > 0 ? at : Date.now()
+  // A stale/replayed streamed event from the previous step must not poison
+  // this step's boundary: recording a pre-start timestamp would later make
+  // `finish` close (and discard) the open span at a time before it began.
+  if (state.live.startedAt > 0 && time < state.live.startedAt) return
   state.live.streamedAt = Math.max(state.live.streamedAt, time)
   state.live.lastActivityAt = Math.max(state.live.lastActivityAt, time)
   // The provider stream is over; tools may still run, but model time ends here.
@@ -741,21 +835,36 @@ function finish(
   serverID: string,
   sessionID: string,
   assistantMessageID: string,
-  tokens: { output: number; reasoning: number },
+  tokens: { output: number; reasoning: number } | null | undefined,
   at: number,
   failed: boolean,
 ) {
   const state = ensure(key(serverID, sessionID))
   const live = state.live
-  const produced = Math.max(0, tokens.output + (configured ? tokens.reasoning : 0))
+  // Host payloads are typed, but a missing usage object should close the step
+  // instead of throwing out of the event handler or poisoning totals.
+  const outputTokens =
+    tokens && Number.isFinite(tokens.output) ? Math.max(0, tokens.output) : 0
+  const reasoningTokens =
+    tokens && Number.isFinite(tokens.reasoning) ? Math.max(0, tokens.reasoning) : 0
+  const produced = outputTokens + (configured ? reasoningTokens : 0)
   const end = at > 0 ? at : Date.now()
+  // Only a stream boundary after this step started is usable; anything else
+  // is a stale event and must not truncate (and discard) the open span.
+  const streamedEnd = live.streamedAt > live.startedAt ? live.streamedAt : 0
   // `step.ended` follows tool settlement. Prefer the provider stream boundary;
   // fall back to the settlement only when the streamed event was missed.
-  const stepEnd = live.streamedAt > 0 ? Math.min(end, live.streamedAt) : end
+  const stepEnd = streamedEnd > 0 ? Math.min(end, streamedEnd) : end
   closeRun(state, "step", stepEnd)
   // A step whose `step.started` was missed has no usable baseline. Leave it to
-  // the transcript seed instead of dividing by epoch-sized nonsense.
-  const valid = live.startedAt > 0 && live.startedAt <= end
+  // the transcript seed instead of dividing by epoch-sized nonsense. The same
+  // applies when the ended message is not the step being tracked (its started
+  // event was missed and its deltas landed in the previous step's live state):
+  // recording it would block the correct transcript entry forever.
+  const valid =
+    live.startedAt > 0 &&
+    live.startedAt <= end &&
+    (!live.stepID || !assistantMessageID || live.stepID === assistantMessageID)
 
   let ratio = live.ratio
 
@@ -763,7 +872,7 @@ function finish(
     // Reasoning tokens can be hidden: the provider reports them but streams no
     // reasoning output. Measuring from the first visible delta would then
     // inflate the rate, so the whole step is marked approximate.
-    const hiddenReasoning = tokens.reasoning > 0 && !live.sawReasoningOutput
+    const hiddenReasoning = reasoningTokens > 0 && !live.sawReasoningOutput
     const ignoredReasoning = configured && hiddenReasoning
 
     const measured = measureStep({
@@ -772,7 +881,7 @@ function finish(
       firstCountedAt: live.firstCountedAt,
       lastDeltaAt: live.lastDeltaAt,
       lastActivityAt: live.lastActivityAt,
-      streamedAt: live.streamedAt,
+      streamedAt: streamedEnd,
       countedDeltas: live.countedDeltas,
       ignoredReasoning,
       end,
@@ -891,7 +1000,10 @@ function stop(serverID: string, sessionID: string, at?: number) {
   // never reported an end, or a tool whose completion was lost. If the stream
   // boundary is known, the model span ends there, not at teardown.
   const end = at && at > 0 ? at : Date.now()
-  if (state.live.streamedAt > 0 && state.live.streamedAt <= end) {
+  if (
+    state.live.streamedAt > state.live.startedAt &&
+    state.live.streamedAt <= end
+  ) {
     closeRun(state, "step", state.live.streamedAt)
   }
   closeAllRuns(state, end)
@@ -916,10 +1028,13 @@ function formCreated(
 ) {
   const callID = questionCallID(form)
   if (!callID) return
+  // A redelivered created event for an already-settled form would pause the
+  // resumed tool span at its original timestamp and lose reply→success.
+  if (sessions.get(key(serverID, sessionID))?.settledForms.has(form.id)) return
 
   const state = ensure(key(serverID, sessionID))
   state.forms.set(form.id, callID)
-  pauseToolRun(state, callID, at > 0 ? at : Date.now())
+  pauseToolRun(state, form.id, callID, at > 0 ? at : Date.now())
   notify(state)
 }
 
@@ -930,13 +1045,14 @@ function formSettled(serverID: string, sessionID: string, formID: string, at: nu
   const callID = state.forms.get(formID)
   if (!callID) return
 
+  state.settledForms.add(formID)
   state.forms.delete(formID)
-  resumeToolRun(state, callID, at > 0 ? at : Date.now())
+  resumeToolRun(state, formID, callID, at > 0 ? at : Date.now())
   notify(state)
 }
 
 /**
- * Attach one subscription per server data object. Handlers route by
+ * Attach one subscription set per server. Handlers route by
  * `event.data.sessionID` instead of the currently displayed session, so steps
  * running in a background tab are still recorded.
  *
@@ -947,22 +1063,36 @@ function formSettled(serverID: string, sessionID: string, formID: string, at: nu
  */
 export function attach(data: Data, serverID: string) {
   initRoot()
-  if (attached.has(data)) return
-  attached.add(data)
+  // One subscription set per server: a reconnect presenting a new data object
+  // for the same server must withdraw the old object's handlers, or events
+  // both objects emit would be counted twice.
+  if (attachments.get(serverID)?.data === data) return
+  for (const [id, entry] of Array.from(attachments)) {
+    if (entry.data === data) detach(id)
+  }
+  detach(serverID)
 
+  const attachment: Attachment = { data, unsubscribes: [] }
+  attachments.set(serverID, attachment)
   const on = ((type: string, handler: (event: never) => void) => {
     const subscribe = data.on as unknown as (
       type: string,
       handler: (event: never) => void,
     ) => () => void
     const unsubscribe = subscribe(type, handler)
-    subscriptions.push(unsubscribe)
+    attachment.unsubscribes.push(unsubscribe)
     return unsubscribe
   }) as typeof data.on
 
   const register = () => {
     on("session.step.started", (event) => {
-      begin(serverID, event.data.sessionID, event.data.started, event.data.model)
+      begin(
+        serverID,
+        event.data.sessionID,
+        event.data.started,
+        event.data.model,
+        event.data.assistantMessageID,
+      )
     })
     on("session.text.started", (event) => {
       const state = ensure(key(serverID, event.data.sessionID))
@@ -1041,6 +1171,13 @@ export function attach(data: Data, serverID: string) {
     })
   }
 
-  if (owner) runWithOwner(owner, register)
-  else register()
+  try {
+    if (owner) runWithOwner(owner, register)
+    else register()
+  } catch (error) {
+    // Never leave a half-registered server attached: a retry must be able to
+    // register every handler, not just the ones after the failure point.
+    detach(serverID)
+    throw error
+  }
 }
