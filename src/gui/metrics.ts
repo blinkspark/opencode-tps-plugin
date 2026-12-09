@@ -136,8 +136,11 @@ export function formatRate(value: number): string {
 export function formatTokens(value: number): string {
   if (!Number.isFinite(value) || value <= 0) return "0"
   // Decide on the rounded value so 9999.6 becomes 10k, not a bare 10000.
-  if (Math.round(value) >= 10_000) return `${Math.round(value / 1_000)}k`
-  return String(Math.round(value))
+  const rounded = Math.round(value)
+  if (rounded >= 1_000_000_000) return `${Math.round(rounded / 1_000_000_000)}B`
+  if (rounded >= 1_000_000) return `${Math.round(rounded / 1_000_000)}M`
+  if (rounded >= 10_000) return `${Math.round(rounded / 1_000)}k`
+  return String(rounded)
 }
 
 export function formatPercent(value: number): string {
