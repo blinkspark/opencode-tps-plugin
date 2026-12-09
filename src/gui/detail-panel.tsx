@@ -2,7 +2,6 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "so
 import { usePanel, usePlugin, type MountedSession } from "@opencode/plugin/gui"
 import { historyIncomplete, type HistoryStatus } from "./history"
 import {
-  LONG_WAIT_MS,
   TICK_MS,
   clamp,
   formatDuration,
@@ -15,6 +14,7 @@ import {
   groupTtftByModel,
   latestStep,
   liveRate,
+  liveRowStatus,
   mergeModelDetails,
   modelLabel,
   modelRunRows,
@@ -159,30 +159,43 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
     const state = snapshot()
     const facts: Fact[] = []
 
-    // Live / previous step, mirroring the header's merged segment.
+    // Live rate and previous step are separate rows that always stay visible:
+    // when the live window is empty the live row reports its status instead
+    // of substituting the previous step's rate.
     const done = latestStep(state.entries.values())
-    if (state.running) {
-      const rate = liveRate(state.live.samples, state.live.firstCountedAt, state.live.ratio, Date.now())
-      if (rate !== undefined) {
-        const elapsed = state.live.startedAt > 0 ? Math.max(0, Date.now() - state.live.startedAt) / 1_000 : 0
-        facts.push({
-          label: "实时 TPS",
-          value: `~${formatRate(rate)} tok/s`,
-          note: [
-            `本轮 ≈ ${formatTokens((state.live.stepChars + state.live.toolChars) / state.live.ratio)} tok · ${elapsed.toFixed(1)}s`,
-            state.live.model ? `模型：${modelLabel(state.live.model)}` : undefined,
-          ]
-            .filter((line): line is string => Boolean(line))
-            .join("；"),
-        })
-      } else {
-        facts.push({
-          label: "实时 TPS",
-          value: done ? `${done.approx ? "~" : ""}${formatRate(rateOf(done.tokens, done.genMs))} tok/s` : "—",
-          note: "实时值暂不可用（等待首 token / 工具执行中），显示上一轮数值",
-        })
-      }
-    } else if (done) {
+    const liveRateValue = state.running
+      ? liveRate(state.live.samples, state.live.firstCountedAt, state.live.ratio, Date.now())
+      : undefined
+    const liveStatus = liveRowStatus({
+      running: state.running,
+      rate: liveRateValue,
+      firstOutputAt: state.live.firstOutputAt,
+    })
+    if (liveStatus === "live" && liveRateValue !== undefined) {
+      const elapsed = state.live.startedAt > 0 ? Math.max(0, Date.now() - state.live.startedAt) / 1_000 : 0
+      facts.push({
+        label: "实时 TPS",
+        value: `~${formatRate(liveRateValue)} tok/s`,
+        note: [
+          `本轮 ≈ ${formatTokens((state.live.stepChars + state.live.toolChars) / state.live.ratio)} tok · ${elapsed.toFixed(1)}s`,
+          state.live.model ? `模型：${modelLabel(state.live.model)}` : undefined,
+        ]
+          .filter((line): line is string => Boolean(line))
+          .join("；"),
+      })
+    } else if (liveStatus === "waiting-first-token") {
+      const elapsed = state.live.startedAt > 0 ? Math.max(0, Date.now() - state.live.startedAt) / 1_000 : 0
+      facts.push({
+        label: "实时 TPS",
+        value: "—",
+        note: state.live.startedAt > 0 ? `等待首个 token（已用时 ${elapsed.toFixed(1)}s）` : "等待首个 token",
+      })
+    } else if (liveStatus === "paused") {
+      facts.push({ label: "实时 TPS", value: "—", note: "暂无新输出（工具执行中或长暂停），实时值不可用" })
+    } else {
+      facts.push({ label: "实时 TPS", value: "—", note: "当前无进行中的步数" })
+    }
+    if (done) {
       facts.push({
         label: "上一轮平均",
         value: `${done.approx ? "~" : ""}${formatRate(rateOf(done.tokens, done.genMs))} tok/s`,
@@ -200,7 +213,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
           .join("；"),
       })
     } else {
-      facts.push({ label: "实时 TPS", value: "—", note: "暂无已完成步数" })
+      facts.push({ label: "上一轮平均", value: "—", note: "暂无已完成步数" })
     }
 
     // Session average.
@@ -250,7 +263,9 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
       facts.push({ label: "运行时间", value: "—", note: "暂无运行记录" })
     }
 
-    // TTFT.
+    // TTFT. The value always comes from the most recent measurable step; the
+    // current step's state only annotates the note, so the row never swaps
+    // sources while a step is in flight.
     const ttftFact = ((): Fact => {
       const average = state.ttftAverage
       const averageNote =
@@ -260,55 +275,38 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
             }）`
           : undefined
 
-      if (state.running) {
-        if (state.live.firstTextAt > 0 && state.live.startedAt > 0) {
-          const measured = Math.max(0, state.live.firstTextAt - state.live.startedAt)
-          return {
-            label: "TTFT",
-            value: `${measured > LONG_WAIT_MS ? "~" : ""}${formatSeconds(measured)}`,
-            note: ["首个 token 延迟（当前步）", averageNote].filter(Boolean).join("；"),
-          }
-        }
-        if (state.live.firstOutputAt > 0 && state.live.firstTextAt === 0) {
-          if (!state.ttft) return { label: "TTFT", value: "—", note: "当前步只有工具调用，暂无可沿用的值" }
-          const mark = state.ttft.approx || state.ttft.longWait ? "~" : ""
-          return {
-            label: "TTFT",
-            value: `${mark}${formatSeconds(state.ttft.ms)}`,
-            note: [
-              "当前步只有工具调用，沿用更早一次的值",
-              state.ttft.model ? `沿用模型：${modelLabel(state.ttft.model)}` : undefined,
-              averageNote,
-            ]
-              .filter((line): line is string => Boolean(line))
-              .join("；"),
-          }
-        }
-        if (state.live.startedAt > 0) {
-          const elapsed = Math.max(0, Date.now() - state.live.startedAt)
-          return {
-            label: "TTFT",
-            value: `${elapsed > LONG_WAIT_MS ? "~" : ""}${formatSeconds(elapsed)}…`,
-            note: ["等待首个 token", averageNote].filter(Boolean).join("；"),
-          }
-        }
-        return { label: "TTFT", value: "—", note: "暂无样本" }
-      }
+      const live = state.live
+      const currentNote = !state.running
+        ? undefined
+        : live.firstTextAt > 0 && live.startedAt > 0
+          ? `当前步首个 token 已输出（本步 TTFT ${formatSeconds(Math.max(0, live.firstTextAt - live.startedAt))}）`
+          : live.firstOutputAt > 0
+            ? "当前步只有工具调用，暂无首个 token"
+            : live.startedAt > 0
+              ? `当前步等待首个 token（已 ${formatSeconds(Math.max(0, Date.now() - live.startedAt))}）`
+              : undefined
 
       const doneTtft = state.ttft
-      if (!doneTtft) return { label: "TTFT", value: "—", note: "仅统计插件已观测到的成功步，历史无法回填" }
+      if (!doneTtft) {
+        return {
+          label: "TTFT",
+          value: "—",
+          note: currentNote ?? "仅统计插件已观测到的成功步，历史无法回填",
+        }
+      }
       const mark = doneTtft.approx || doneTtft.longWait ? "~" : ""
       const notes = [
         ...(doneTtft.stale ? ["上一步只有工具调用，沿用更早一次的值"] : []),
         ...(doneTtft.longWait ? ["含排队/等待，非纯生成延迟"] : []),
         ...(doneTtft.approx ? ["reasoning 未流式输出，实际可能更早"] : []),
         ...(doneTtft.model ? [`模型：${modelLabel(doneTtft.model)}`] : []),
+        currentNote,
         averageNote,
       ]
       return {
         label: "TTFT",
         value: `${mark}${formatSeconds(doneTtft.ms)}`,
-        note: notes.filter(Boolean).join("；"),
+        note: notes.filter((line): line is string => Boolean(line)).join("；"),
       }
     })()
     facts.push(ttftFact)

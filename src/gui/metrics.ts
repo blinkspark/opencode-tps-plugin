@@ -319,6 +319,23 @@ export function liveRate(
   return chars / ratio / span
 }
 
+export type LiveRowStatus = "live" | "waiting-first-token" | "paused" | "idle"
+
+/**
+ * What the details overview's live TPS row shows. The live value is never
+ * replaced by the previous step's rate: with an empty window the row reports
+ * its status instead, and the previous step keeps its own row.
+ */
+export function liveRowStatus(input: {
+  running: boolean
+  rate: number | undefined
+  firstOutputAt: number
+}): LiveRowStatus {
+  if (!input.running) return "idle"
+  if (input.rate !== undefined) return "live"
+  return input.firstOutputAt > 0 ? "paused" : "waiting-first-token"
+}
+
 /**
  * Splits a step into the generation window and the silent wait before the first
  * visible token. The wait (provider queueing, rate limits, hidden reasoning)

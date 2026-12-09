@@ -29,6 +29,7 @@ const {
   groupTtftByModel,
   hasMultipleModels,
   insertSpan,
+  liveRowStatus,
   measureStep,
   mergeModelDetails,
   modelKey,
@@ -1671,5 +1672,33 @@ assert.ok(summaryText.includes("缓存命中率：87%"), "cache rate uses read /
 assert.ok(summaryText.includes("未知模型：~10 tok/s"), "per-model rows use the display label")
 assert.ok(summaryText.endsWith("历史补全失败，部分历史未计入\n"))
 console.log("details-panel derivation assertions passed.")
+
+// ---- 11. Overview live row reports status instead of substituting the previous step
+assert.equal(
+  liveRowStatus({ running: true, rate: 42, firstOutputAt: 100 }),
+  "live",
+  "a fresh live rate shows as the live value",
+)
+assert.equal(
+  liveRowStatus({ running: true, rate: undefined, firstOutputAt: 100 }),
+  "paused",
+  "tool execution / long pause reports status; the previous step keeps its own row",
+)
+assert.equal(
+  liveRowStatus({ running: true, rate: undefined, firstOutputAt: 0 }),
+  "waiting-first-token",
+  "no output yet means the row is waiting for the first token",
+)
+assert.equal(
+  liveRowStatus({ running: false, rate: undefined, firstOutputAt: 100 }),
+  "idle",
+  "no step in flight means the live row is idle",
+)
+assert.equal(
+  liveRowStatus({ running: false, rate: 42, firstOutputAt: 100 }),
+  "idle",
+  "a stale rate never resurrects the live row while idle",
+)
+console.log("overview live-row assertions passed.")
 
 console.log("\nAll metric replay assertions passed.")
