@@ -444,3 +444,216 @@ export function latestStep(entries: Iterable<StepEntry>): StepEntry | undefined 
 
   return latest
 }
+
+/** Display label for a model bucket key. */
+export function modelLabel(key?: string): string {
+  return !key || key === UNKNOWN_MODEL ? "未知模型" : key
+}
+
+export interface StepPoint {
+  id: string
+  at: number
+  model: string
+  tokens: number
+  genMs: number
+  waitMs: number
+  rate: number
+  approx: boolean
+  longWait: boolean
+  fromHistory: boolean
+  invisible: boolean
+}
+
+/** Every counted step as a list/chart point, oldest first. */
+export function stepSeries(entries: Iterable<StepEntry>): StepPoint[] {
+  const points = Array.from(entries, (step): StepPoint => ({
+    id: step.id,
+    at: step.at,
+    model: step.model ?? UNKNOWN_MODEL,
+    tokens: step.tokens,
+    genMs: step.genMs,
+    waitMs: step.waitMs,
+    rate: rateOf(step.tokens, step.genMs),
+    approx: step.approx,
+    longWait: step.longWait,
+    fromHistory: step.fromHistory,
+    invisible: step.invisible ?? false,
+  }))
+  points.sort(
+    (left, right) => left.at - right.at || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
+  )
+  return points
+}
+
+export interface ModelRunRow {
+  key: string
+  modelMs: number
+  toolMs: number
+  unionMs: number
+}
+
+/** Per-model run time including still-open intervals, longest union first. */
+export function modelRunRows(
+  models: readonly { key: string; run: RunInfo }[],
+  now: number,
+): ModelRunRow[] {
+  return models
+    .map((entry) => ({
+      key: entry.key,
+      modelMs: runtimeWithOpen(trackOf(entry.run, "model"), now),
+      toolMs: runtimeWithOpen(trackOf(entry.run, "tool"), now),
+      unionMs: runtimeWithOpen(entry.run, now),
+    }))
+    .filter((row) => row.unionMs > 0)
+    .sort((left, right) => right.unionMs - left.unionMs)
+}
+
+/** Structural stand-in for the tracker's per-model TTFT accumulator. */
+export interface TtftBucketLike {
+  totalMs: number
+  steps: number
+  longWaitSteps: number
+}
+
+export interface ModelTtftRow {
+  key: string
+  avgMs: number
+  steps: number
+  longWaitSteps: number
+}
+
+/** Per-model TTFT averages, most sampled first. */
+export function groupTtftByModel(
+  buckets: Iterable<readonly [string, TtftBucketLike]>,
+): ModelTtftRow[] {
+  const rows: ModelTtftRow[] = []
+  for (const [key, info] of buckets) {
+    if (info.steps <= 0) continue
+    rows.push({
+      key,
+      avgMs: info.totalMs / info.steps,
+      steps: info.steps,
+      longWaitSteps: info.longWaitSteps,
+    })
+  }
+  rows.sort((left, right) => right.steps - left.steps || right.avgMs - left.avgMs)
+  return rows
+}
+
+export interface ModelDetailRow {
+  key: string
+  totals?: Totals
+  run?: ModelRunRow
+  ttft?: ModelTtftRow
+}
+
+/** Merge the three per-model views into one row per model, busiest first. */
+export function mergeModelDetails(
+  totals: ReadonlyArray<{ key: string; totals: Totals }>,
+  runs: readonly ModelRunRow[],
+  ttfts: readonly ModelTtftRow[],
+): ModelDetailRow[] {
+  const byKey = new Map<string, ModelDetailRow>()
+  const row = (key: string) => {
+    let found = byKey.get(key)
+    if (!found) {
+      found = { key }
+      byKey.set(key, found)
+    }
+    return found
+  }
+  for (const item of totals) row(item.key).totals = item.totals
+  for (const run of runs) row(run.key).run = run
+  for (const ttft of ttfts) row(ttft.key).ttft = ttft
+  return Array.from(byKey.values()).sort(
+    (left, right) =>
+      (right.totals?.tokens ?? 0) - (left.totals?.tokens ?? 0) ||
+      (right.run?.unionMs ?? 0) - (left.run?.unionMs ?? 0),
+  )
+}
+
+function csvField(value: string | number): string {
+  const text = String(value)
+  return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text
+}
+
+/** Step-by-step export rows, oldest first, one line per counted step. */
+export function stepsToCsv(points: readonly StepPoint[]): string {
+  const lines = ["at,model,tokens,gen_ms,wait_ms,rate_tps,approx,long_wait,from_history,invisible"]
+  for (const point of points) {
+    lines.push(
+      [
+        new Date(point.at).toISOString(),
+        csvField(point.model),
+        point.tokens,
+        Math.round(point.genMs),
+        Math.round(point.waitMs),
+        (Math.round(point.rate * 100) / 100).toString(),
+        point.approx ? "~" : "",
+        point.longWait ? "long-wait" : "",
+        point.fromHistory ? "history" : "",
+        point.invisible ? "invisible" : "",
+      ].join(","),
+    )
+  }
+  return lines.join("\n") + "\n"
+}
+
+export interface SessionSummary {
+  avgSuffix: string
+  avgRate: number
+  tokens: number
+  ms: number
+  steps: number
+  runBound: boolean
+  runTotalMs: number
+  runModelMs: number
+  runToolMs: number
+  ttftMs?: number
+  ttftApprox?: boolean
+  ttftAvgMs?: number
+  ttftAvgSteps?: number
+  cacheRead?: number
+  cacheWrite?: number
+  cacheInput?: number
+  models: ReadonlyArray<{ key: string; rate: number; suffix: string; tokens: number; steps: number }>
+  note?: string
+}
+
+/** Plain-text summary for the clipboard / a saved .md file. */
+export function formatSessionSummary(summary: SessionSummary): string {
+  const bound = summary.runBound ? "≥" : ""
+  const lines = [
+    "# TPS 会话统计",
+    "",
+    `- 会话平均：${summary.avgSuffix}${formatRate(summary.avgRate)} tok/s`,
+    `- 已统计：${formatTokens(summary.tokens)} tok / ${formatDuration(summary.ms)} · ${summary.steps} 步`,
+    `- 本会话运行：${bound}${formatDuration(summary.runTotalMs)}（模型调用 ${bound}${formatDuration(summary.runModelMs)}，工具调用 ${bound}${formatDuration(summary.runToolMs)}）`,
+  ]
+  if (summary.ttftMs !== undefined) {
+    lines.push(`- 上一轮 TTFT：${summary.ttftApprox ? "~" : ""}${formatSeconds(summary.ttftMs)}`)
+  }
+  if (summary.ttftAvgMs !== undefined && summary.ttftAvgSteps) {
+    lines.push(`- TTFT 平均：${formatSeconds(summary.ttftAvgMs)}（${summary.ttftAvgSteps} 步）`)
+  }
+  if (
+    summary.cacheRead !== undefined &&
+    summary.cacheWrite !== undefined &&
+    summary.cacheInput !== undefined
+  ) {
+    const total = summary.cacheRead + summary.cacheWrite + summary.cacheInput
+    lines.push(
+      `- 缓存命中率：${total > 0 ? formatPercent(clamp(summary.cacheRead / total, 0, 1)) : "0%"}（read ${formatTokens(summary.cacheRead)} · write ${formatTokens(summary.cacheWrite)} · new ${formatTokens(summary.cacheInput)}）`,
+    )
+  }
+  if (summary.models.length > 1) {
+    lines.push("", "按模型（平均 · token · 步数）：")
+    for (const item of summary.models) {
+      lines.push(
+        `- ${modelLabel(item.key)}：${item.suffix}${formatRate(item.rate)} tok/s · ${formatTokens(item.tokens)} tok · ${item.steps} 步`,
+      )
+    }
+  }
+  if (summary.note) lines.push("", summary.note)
+  return lines.join("\n") + "\n"
+}
