@@ -10,6 +10,20 @@
   user-select: none;
 }
 
+/* The host tooltip wraps its trigger in a div. Keep each metric inline and
+   preserve the compact header layout. */
+.opencode-tps-badge > [data-component="tooltip-v2-trigger"] {
+  display: inline-flex;
+  align-items: baseline;
+}
+
+.opencode-tps-tooltip-value {
+  display: block;
+  max-width: min(520px, calc(100vw - 32px));
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
 .opencode-tps-item {
   opacity: 0.5;
 }
@@ -23,7 +37,9 @@
   opacity: 0.3;
 }
 
-.opencode-tps-item + .opencode-tps-item::before {
+.opencode-tps-badge
+  > [data-component="tooltip-v2-trigger"]
+  + [data-component="tooltip-v2-trigger"]::before {
   content: "·";
   margin: 0 6px;
   opacity: 0.35;

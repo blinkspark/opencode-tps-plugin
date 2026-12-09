@@ -1,5 +1,5 @@
-import { Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
-import type { MountedSession } from "@opencode/plugin/gui"
+import { Show, createEffect, createMemo, createSignal, onCleanup, type Accessor } from "solid-js"
+import { usePlugin, type MountedSession } from "@opencode/plugin/gui"
 import type { SessionMessageInfo } from "@opencode/client/promise"
 import {
   HISTORY_RETRY_MAX,
@@ -53,6 +53,29 @@ const historyNote = (history: HistoryStatus) => {
   if (history === "failed") return "历史补全失败，部分历史未计入"
   if (history === "partial") return "历史过长，仅补全了部分历史"
   return "已加载消息之外的历史正在补全…"
+}
+
+function MetricItem(props: { metric: Accessor<Metric> }) {
+  const ctx = usePlugin()
+
+  return (
+    <ctx.ui.Tooltip
+      placement="top"
+      value={
+        <span class="opencode-tps-tooltip-value">
+          {props.metric().title}
+        </span>
+      }
+    >
+      <span
+        class="opencode-tps-item"
+        data-live={props.metric().live ? "true" : undefined}
+        data-fallback={props.metric().fallback ? "true" : undefined}
+      >
+        {props.metric().label}
+      </span>
+    </ctx.ui.Tooltip>
+  )
 }
 
 export function TpsBadge(props: TpsBadgeProps) {
@@ -537,48 +560,13 @@ export function TpsBadge(props: TpsBadgeProps) {
 
   return (
     <Show when={hasAny()}>
-      <span class="opencode-tps-badge">
-        <Show when={mergeMetric()}>
-          {(metric) => (
-            <span
-              class="opencode-tps-item"
-              data-live={metric().live ? "true" : undefined}
-              data-fallback={metric().fallback ? "true" : undefined}
-              title={metric().title}
-            >
-              {metric().label}
-            </span>
-          )}
-        </Show>
-        <Show when={sessionMetric()}>
-          {(metric) => (
-            <span class="opencode-tps-item" title={metric().title}>
-              {metric().label}
-            </span>
-          )}
-        </Show>
-        <Show when={runMetric()}>
-          {(metric) => (
-            <span class="opencode-tps-item" title={metric().title}>
-              {metric().label}
-            </span>
-          )}
-        </Show>
-        <Show when={ttftMetric()}>
-          {(metric) => (
-            <span class="opencode-tps-item" title={metric().title}>
-              {metric().label}
-            </span>
-          )}
-        </Show>
-        <Show when={cacheMetric()}>
-          {(metric) => (
-            <span class="opencode-tps-item" title={metric().title}>
-              {metric().label}
-            </span>
-          )}
-        </Show>
-      </span>
+      <div class="opencode-tps-badge">
+        <Show when={mergeMetric()}>{(metric) => <MetricItem metric={metric} />}</Show>
+        <Show when={sessionMetric()}>{(metric) => <MetricItem metric={metric} />}</Show>
+        <Show when={runMetric()}>{(metric) => <MetricItem metric={metric} />}</Show>
+        <Show when={ttftMetric()}>{(metric) => <MetricItem metric={metric} />}</Show>
+        <Show when={cacheMetric()}>{(metric) => <MetricItem metric={metric} />}</Show>
+      </div>
     </Show>
   )
 }
