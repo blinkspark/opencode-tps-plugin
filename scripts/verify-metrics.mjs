@@ -18,14 +18,22 @@ const metricsPath = join(repoRoot, "src/gui/metrics.ts")
 const {
   LONG_WAIT_MS,
   TOOL_RUN_CAP_MS,
+  UNKNOWN_MODEL,
   formatCompactDuration,
   formatDuration,
+  formatSessionSummary,
   groupTotalsByModel,
+  groupTtftByModel,
   insertSpan,
   measureStep,
+  mergeModelDetails,
   modelKey,
+  modelLabel,
+  modelRunRows,
   rateOf,
   runtimeWithOpen,
+  stepSeries,
+  stepsToCsv,
   totalsOf,
   trackOf,
 } = await import(pathToFileURL(metricsPath).href)
@@ -1126,5 +1134,137 @@ tracker.dispose()
 assert.equal(handlers.size, 0)
 rmSync(trackerDir, { recursive: true, force: true })
 console.log("tracker TTFT, run-time, per-model and history assertions passed.")
+
+// ---- 10. Details-panel derivations: series, model rows, CSV, summary -------
+assert.equal(modelLabel(undefined), "未知模型")
+assert.equal(modelLabel(UNKNOWN_MODEL), "未知模型")
+assert.equal(modelLabel("anthropic/claude-sonnet-4"), "anthropic/claude-sonnet-4")
+
+const unordered = [
+  { id: "b", tokens: 200, genMs: 2_000, waitMs: 0, approx: false, longWait: false, fromHistory: false, at: 2_000, model: "p/b" },
+  { id: "a", tokens: 100, genMs: 1_000, waitMs: 500, approx: true, longWait: false, fromHistory: true, at: 1_000 },
+]
+const series = stepSeries(unordered)
+assert.deepEqual(series.map((point) => point.id), ["a", "b"], "the step series is chronological")
+assert.equal(series[0].rate, 100)
+assert.equal(series[0].model, UNKNOWN_MODEL, "a step without a model joins the unknown bucket")
+assert.equal(series[0].approx, true)
+assert.equal(series[0].invisible, false, "invisible defaults to false")
+assert.equal(series[1].model, "p/b")
+
+const runRowA = {
+  spans: [{ start: 0, end: 3_000 }],
+  totalMs: 3_000,
+  modelSpans: [{ start: 0, end: 2_000 }],
+  modelMs: 2_000,
+  toolSpans: [{ start: 2_000, end: 3_000 }],
+  toolMs: 1_000,
+  open: [{ start: 3_000, tool: false }],
+  capped: 0,
+}
+const runRowB = {
+  spans: [{ start: 0, end: 1_000 }],
+  totalMs: 1_000,
+  modelSpans: [],
+  modelMs: 0,
+  toolSpans: [{ start: 0, end: 1_000 }],
+  toolMs: 1_000,
+  open: [],
+  capped: 0,
+}
+const runRowEmpty = {
+  spans: [],
+  totalMs: 0,
+  modelSpans: [],
+  modelMs: 0,
+  toolSpans: [],
+  toolMs: 0,
+  open: [],
+  capped: 0,
+}
+const runRows = modelRunRows(
+  [
+    { key: "p/b", run: runRowB },
+    { key: "p/empty", run: runRowEmpty },
+    { key: "p/a", run: runRowA },
+  ],
+  4_000,
+)
+assert.deepEqual(runRows.map((row) => row.key), ["p/a", "p/b"], "longest union first, empty buckets dropped")
+assert.equal(runRows[0].modelMs, 3_000, "the open step keeps counting model time")
+assert.equal(runRows[0].toolMs, 1_000)
+assert.equal(runRows[0].unionMs, 4_000)
+
+const ttftRows = groupTtftByModel([
+  ["p/a", { totalMs: 2_000, steps: 2, longWaitSteps: 1 }],
+  ["p/b", { totalMs: 500, steps: 1, longWaitSteps: 0 }],
+  ["p/c", { totalMs: 0, steps: 0, longWaitSteps: 0 }],
+])
+assert.deepEqual(ttftRows.map((row) => row.key), ["p/a", "p/b"], "most sampled first, empty buckets dropped")
+assert.equal(ttftRows[0].avgMs, 1_000)
+assert.equal(ttftRows[0].longWaitSteps, 1)
+
+const merged = mergeModelDetails(
+  [{ key: "p/a", totals: totalsOf(unordered) }],
+  runRows,
+  ttftRows,
+)
+assert.deepEqual(merged.map((row) => row.key), ["p/a", "p/b"], "the busiest model (by tokens) sorts first")
+assert.equal(merged[0].ttft?.avgMs, 1_000, "totals and TTFT merge onto one row")
+assert.equal(merged[0].run?.unionMs, 4_000)
+assert.equal(merged[1].totals, undefined, "a model with only run time has no totals")
+assert.equal(merged[1].run?.toolMs, 1_000)
+
+const csv = stepsToCsv(
+  stepSeries([
+    {
+      id: "s1",
+      tokens: 100,
+      genMs: 1_000,
+      waitMs: 0,
+      approx: true,
+      longWait: true,
+      fromHistory: false,
+      at: 0,
+      model: 'p/m,"x"',
+    },
+  ]),
+)
+assert.ok(csv.startsWith("at,model,tokens,gen_ms,wait_ms,rate_tps,approx,long_wait,from_history,invisible\n"))
+assert.ok(csv.includes('"p/m,""x"""'), "commas and quotes in model keys are CSV-escaped")
+assert.ok(csv.includes("1970-01-01T00:00:00.000Z"), "timestamps are ISO instants")
+assert.ok(csv.endsWith("100,1000,0,100,~,long-wait,,\n"), "flags ride in their own columns")
+assert.equal(stepsToCsv([]), "at,model,tokens,gen_ms,wait_ms,rate_tps,approx,long_wait,from_history,invisible\n")
+
+const summaryText = formatSessionSummary({
+  avgSuffix: "~",
+  avgRate: 42.4,
+  tokens: 12_345,
+  ms: 300_000,
+  steps: 12,
+  runBound: true,
+  runTotalMs: 400_000,
+  runModelMs: 300_000,
+  runToolMs: 150_000,
+  ttftMs: 900,
+  ttftApprox: true,
+  ttftAvgMs: 1_100,
+  ttftAvgSteps: 12,
+  cacheRead: 8_700,
+  cacheWrite: 0,
+  cacheInput: 1_300,
+  models: [
+    { key: "p/a", rate: 50, suffix: "", tokens: 10_000, steps: 10 },
+    { key: UNKNOWN_MODEL, rate: 10, suffix: "~", tokens: 2_345, steps: 2 },
+  ],
+  note: "历史补全失败，部分历史未计入",
+})
+assert.ok(summaryText.includes("# TPS 会话统计"))
+assert.ok(summaryText.includes("会话平均：~42 tok/s"), "the estimate suffix and rounded rate survive")
+assert.ok(summaryText.includes("本会话运行：≥"), "an incomplete history keeps the lower-bound marker")
+assert.ok(summaryText.includes("缓存命中率：87%"), "cache rate uses read / (input + read + write)")
+assert.ok(summaryText.includes("未知模型：~10 tok/s"), "per-model rows use the display label")
+assert.ok(summaryText.endsWith("历史补全失败，部分历史未计入\n"))
+console.log("details-panel derivation assertions passed.")
 
 console.log("\nAll metric replay assertions passed.")

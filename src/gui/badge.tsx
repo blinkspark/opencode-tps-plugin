@@ -1,6 +1,6 @@
 import { Show, createEffect, createMemo, createSignal, onCleanup, type Accessor } from "solid-js"
 import { usePlugin, type MountedSession } from "@opencode/plugin/gui"
-import type { SessionMessageInfo } from "@opencode/client/promise"
+import { tpsPanelKey } from "./detail-panel"
 import {
   HISTORY_RETRY_MAX,
   backfillOnce,
@@ -9,10 +9,10 @@ import {
   historyRetryDelay,
   type HistoryStatus,
 } from "./history"
+import { seedTranscript } from "./seed"
 import * as tracker from "./tracker"
 import {
   TICK_MS,
-  UNKNOWN_MODEL,
   clamp,
   formatCompactDuration,
   formatDuration,
@@ -23,6 +23,7 @@ import {
   groupTotalsByModel,
   latestStep,
   liveRate,
+  modelLabel,
   rateOf,
   runtimeWithOpen,
   totalsOf,
@@ -30,10 +31,6 @@ import {
 } from "./metrics"
 
 const MAX_MODEL_ROWS = 6
-
-function modelLabel(key?: string): string {
-  return !key || key === UNKNOWN_MODEL ? "未知模型" : key
-}
 
 export interface TpsBadgeProps {
   session: MountedSession
@@ -79,6 +76,7 @@ function MetricItem(props: { metric: Accessor<Metric> }) {
 }
 
 export function TpsBadge(props: TpsBadgeProps) {
+  const ctx = usePlugin()
   const [tick, setTick] = createSignal(0)
   let retryTimer: ReturnType<typeof setTimeout> | undefined
   let retryAttempts = 0
@@ -93,68 +91,14 @@ export function TpsBadge(props: TpsBadgeProps) {
     tracker.attach(props.session.server.data, props.session.server.id)
   })
 
-  // One seeding routine for both the loaded transcript and the older history
-  // fetched from the server. Observed steps win over these entries when both
-  // refer to the same assistantMessageID, and repeated reads are idempotent.
-  const seedMessages = (messages: readonly SessionMessageInfo[], serverID: string, sessionID: string) => {
-    for (const message of messages) {
-      if (message.type !== "assistant") continue
-
-      // Run time counts failed and interrupted work too: the time was spent.
-      // The stream end is the model window; `completed` can include tool time.
-      const modelEnd = message.time.streamed ?? message.time.completed
-      if (modelEnd) {
-        tracker.seedRun(
-          serverID,
-          sessionID,
-          `step:${message.id}:${modelEnd}`,
-          message.time.created,
-          modelEnd,
-          false,
-          message.model,
-        )
-      }
-
-      // Tool execution is a separate interval. `ran` is the `tool.called`
-      // timestamp: it precedes execution and any permission prompt.
-      for (const part of message.content) {
-        if (part.type !== "tool" || !part.time.ran || !part.time.completed) continue
-        // A question form's dialog wait is not run time. History has no form
-        // timestamps, so skip the whole question interval instead.
-        if (part.name === "question") continue
-        tracker.seedRun(
-          serverID,
-          sessionID,
-          `tool:${message.id}:${part.id}:${part.time.completed}`,
-          part.time.ran,
-          part.time.completed,
-          true,
-          message.model,
-        )
-      }
-
-      // Failed/aborted attempts never count toward the session average, so a
-      // reloaded transcript must not seed them either.
-      if (!message.tokens || message.error) continue
-
-      const end = message.time.streamed ?? message.time.completed
-      if (!end) continue
-
-      const produced = Math.max(
-        0,
-        message.tokens.output + (props.countReasoning ? message.tokens.reasoning : 0),
-      )
-      tracker.seedStep(serverID, sessionID, message.id, produced, message.time.created, end, message.model)
-    }
-  }
-
-  // Seed from the transcript already loaded in the client.
+  // Seed from the transcript already loaded in the client. Older history is
+  // fetched below; both go through the shared seeding routine.
   createEffect(() => {
     const data = props.session.server.data
     const serverID = props.session.server.id
     const sessionID = props.session.id
     const messages = data.session.message.list(sessionID)
-    tracker.batchSeeds(() => seedMessages(messages, serverID, sessionID))
+    tracker.batchSeeds(() => seedTranscript(messages, serverID, sessionID, props.countReasoning))
   })
 
   // Ask the server for the older assistant messages as well. This uses the raw
@@ -207,7 +151,8 @@ export function TpsBadge(props: TpsBadgeProps) {
         const result = await fetchHistory(
           client,
           sessionID,
-          (messages) => tracker.batchSeeds(() => seedMessages(messages, serverID, sessionID)),
+          (messages) =>
+            tracker.batchSeeds(() => seedTranscript(messages, serverID, sessionID, props.countReasoning)),
           signal,
         )
         // A revert or teardown may have aborted this read after the last page
@@ -560,7 +505,13 @@ export function TpsBadge(props: TpsBadgeProps) {
 
   return (
     <Show when={hasAny()}>
-      <div class="opencode-tps-badge">
+      <div
+        class="opencode-tps-badge"
+        role="button"
+        aria-label="TPS 详情"
+        title="点击打开 TPS 详情"
+        onClick={() => ctx.layout.toggle(tpsPanelKey(ctx.id), props.session)}
+      >
         <Show when={mergeMetric()}>{(metric) => <MetricItem metric={metric} />}</Show>
         <Show when={sessionMetric()}>{(metric) => <MetricItem metric={metric} />}</Show>
         <Show when={runMetric()}>{(metric) => <MetricItem metric={metric} />}</Show>
