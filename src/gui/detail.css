@@ -282,6 +282,10 @@
   margin-bottom: 10px;
 }
 
+.opencode-tps-panel-below {
+  margin-top: 10px;
+}
+
 .opencode-tps-panel-hero-head {
   display: flex;
   align-items: baseline;
