@@ -462,9 +462,18 @@ export function latestStep(entries: Iterable<StepEntry>): StepEntry | undefined 
   return latest
 }
 
+/** UI languages the plugin ships copy for; anything else falls back to English. */
+export type UiLang = "zh" | "en"
+
+/** Picks the plugin language for a BCP 47 locale tag (host locale or browser). */
+export function uiLangFromLocale(locale: string | undefined): UiLang {
+  return locale?.toLowerCase().startsWith("zh") ? "zh" : "en"
+}
+
 /** Display label for a model bucket key. */
-export function modelLabel(key?: string): string {
-  return !key || key === UNKNOWN_MODEL ? "未知模型" : key
+export function modelLabel(key?: string, lang: UiLang = "zh"): string {
+  if (key && key !== UNKNOWN_MODEL) return key
+  return lang === "en" ? "Unknown model" : "未知模型"
 }
 
 export interface StepPoint {
@@ -722,20 +731,38 @@ export interface SessionSummary {
 }
 
 /** Plain-text summary for the clipboard / a saved .md file. */
-export function formatSessionSummary(summary: SessionSummary): string {
+export function formatSessionSummary(summary: SessionSummary, lang: UiLang = "zh"): string {
   const bound = summary.runBound ? "≥" : ""
-  const lines = [
-    "# TPS 会话统计",
-    "",
-    `- 会话平均：${summary.avgSuffix}${formatRate(summary.avgRate)} tok/s`,
-    `- 已统计：${formatTokens(summary.tokens)} tok / ${formatDuration(summary.ms)} · ${summary.steps} 步`,
-    `- 本会话运行：${bound}${formatDuration(summary.runTotalMs)}（模型调用 ${bound}${formatDuration(summary.runModelMs)}，工具调用 ${bound}${formatDuration(summary.runToolMs)}）`,
-  ]
+  const stepWord = (count: number) => (lang === "en" ? (count === 1 ? "step" : "steps") : "步")
+  const lines =
+    lang === "en"
+      ? [
+          "# TPS session summary",
+          "",
+          `- Session average: ${summary.avgSuffix}${formatRate(summary.avgRate)} tok/s`,
+          `- Counted: ${formatTokens(summary.tokens)} tok / ${formatDuration(summary.ms)} · ${summary.steps} ${stepWord(summary.steps)}`,
+          `- Session run: ${bound}${formatDuration(summary.runTotalMs)} (model calls ${bound}${formatDuration(summary.runModelMs)}, tool calls ${bound}${formatDuration(summary.runToolMs)})`,
+        ]
+      : [
+          "# TPS 会话统计",
+          "",
+          `- 会话平均：${summary.avgSuffix}${formatRate(summary.avgRate)} tok/s`,
+          `- 已统计：${formatTokens(summary.tokens)} tok / ${formatDuration(summary.ms)} · ${summary.steps} 步`,
+          `- 本会话运行：${bound}${formatDuration(summary.runTotalMs)}（模型调用 ${bound}${formatDuration(summary.runModelMs)}，工具调用 ${bound}${formatDuration(summary.runToolMs)}）`,
+        ]
   if (summary.ttftMs !== undefined) {
-    lines.push(`- 上一轮 TTFT：${summary.ttftApprox ? "~" : ""}${formatSeconds(summary.ttftMs)}`)
+    lines.push(
+      lang === "en"
+        ? `- Previous TTFT: ${summary.ttftApprox ? "~" : ""}${formatSeconds(summary.ttftMs)}`
+        : `- 上一轮 TTFT：${summary.ttftApprox ? "~" : ""}${formatSeconds(summary.ttftMs)}`,
+    )
   }
   if (summary.ttftAvgMs !== undefined && summary.ttftAvgSteps) {
-    lines.push(`- TTFT 平均：${formatSeconds(summary.ttftAvgMs)}（${summary.ttftAvgSteps} 步）`)
+    lines.push(
+      lang === "en"
+        ? `- TTFT average: ${formatSeconds(summary.ttftAvgMs)} (${summary.ttftAvgSteps} ${stepWord(summary.ttftAvgSteps)})`
+        : `- TTFT 平均：${formatSeconds(summary.ttftAvgMs)}（${summary.ttftAvgSteps} 步）`,
+    )
   }
   if (
     summary.cacheRead !== undefined &&
@@ -743,15 +770,17 @@ export function formatSessionSummary(summary: SessionSummary): string {
     summary.cacheInput !== undefined
   ) {
     const total = summary.cacheRead + summary.cacheWrite + summary.cacheInput
-    lines.push(
-      `- 缓存命中率：${total > 0 ? formatPercent(clamp(summary.cacheRead / total, 0, 1)) : "0%"}（read ${formatTokens(summary.cacheRead)} · write ${formatTokens(summary.cacheWrite)} · new ${formatTokens(summary.cacheInput)}）`,
-    )
+    const percent = total > 0 ? formatPercent(clamp(summary.cacheRead / total, 0, 1)) : "0%"
+    const counts = `read ${formatTokens(summary.cacheRead)} · write ${formatTokens(summary.cacheWrite)} · new ${formatTokens(summary.cacheInput)}`
+    lines.push(lang === "en" ? `- Cache hit rate: ${percent} (${counts})` : `- 缓存命中率：${percent}（${counts}）`)
   }
   if (summary.models.length > 1) {
-    lines.push("", "按模型（平均 · token · 步数）：")
+    lines.push("", lang === "en" ? "By model (avg · tokens · steps):" : "按模型（平均 · token · 步数）：")
     for (const item of summary.models) {
       lines.push(
-        `- ${modelLabel(item.key)}：${item.suffix}${formatRate(item.rate)} tok/s · ${formatTokens(item.tokens)} tok · ${item.steps} 步`,
+        lang === "en"
+          ? `- ${modelLabel(item.key, lang)}: ${item.suffix}${formatRate(item.rate)} tok/s · ${formatTokens(item.tokens)} tok · ${item.steps} ${stepWord(item.steps)}`
+          : `- ${modelLabel(item.key, lang)}：${item.suffix}${formatRate(item.rate)} tok/s · ${formatTokens(item.tokens)} tok · ${item.steps} 步`,
       )
     }
   }

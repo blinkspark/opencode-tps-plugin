@@ -27,7 +27,9 @@ import {
   stepsToCsv,
   totalsOf,
   trackOf,
+  uiLangFromLocale,
   type SessionSummary,
+  type UiLang,
 } from "./metrics"
 import { seedTranscript } from "./seed"
 import * as tracker from "./tracker"
@@ -46,30 +48,13 @@ const EMPTY_BARS: never[] = []
 
 type Section = "overview" | "models" | "steps" | "charts" | "notes"
 
-const SECTIONS: ReadonlyArray<{ id: Section; label: string }> = [
-  { id: "overview", label: "概览" },
-  { id: "models", label: "分模型" },
-  { id: "steps", label: "步历史" },
-  { id: "charts", label: "图表" },
-  { id: "notes", label: "口径说明" },
+const SECTIONS: ReadonlyArray<{ id: Section; key: string }> = [
+  { id: "overview", key: "sections.overview" },
+  { id: "models", key: "sections.models" },
+  { id: "steps", key: "sections.steps" },
+  { id: "charts", key: "sections.charts" },
+  { id: "notes", key: "sections.notes" },
 ]
-
-function formatClock(at: number): string {
-  return new Date(at).toLocaleString("zh-CN", {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-  })
-}
-
-function historyNoteText(history: HistoryStatus): string {
-  if (history === "failed") return "历史补全失败，部分历史未计入"
-  if (history === "partial") return "历史过长，仅补全了部分历史"
-  return "已加载消息之外的历史正在补全…"
-}
 
 type FactViz =
   | { kind: "share"; modelPct: number; toolPct: number }
@@ -89,6 +74,23 @@ interface Fact {
 export function TpsDetailsPanel(props: { session: MountedSession; countReasoning: boolean }) {
   const ctx = usePlugin()
   const frame = usePanel()
+  const lang = (): UiLang => uiLangFromLocale(ctx.locale.locale())
+  const noteJoin = () => (lang() === "zh" ? "；" : "; ")
+  const historyNoteText = (history: HistoryStatus) =>
+    history === "failed"
+      ? ctx.t("history.failed")
+      : history === "partial"
+        ? ctx.t("history.partial")
+        : ctx.t("history.loading")
+  const formatClock = (at: number): string =>
+    new Date(at).toLocaleString(ctx.locale.locale(), {
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    })
   const [section, setSection] = createSignal<Section>("overview")
   const [stepLimit, setStepLimit] = createSignal(STEP_PAGE)
   const [tick, setTick] = createSignal(0)
@@ -192,47 +194,57 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
     if (liveStatus === "live" && liveRateValue !== undefined) {
       const elapsed = state.live.startedAt > 0 ? Math.max(0, Date.now() - state.live.startedAt) / 1_000 : 0
       facts.push({
-        label: "实时 TPS",
+        label: ctx.t("fact.liveLabel"),
         value: `~${formatRate(liveRateValue)} tok/s`,
         live: true,
         note: [
-          `本轮 ≈ ${formatTokens((state.live.stepChars + state.live.toolChars) / state.live.ratio)} tok · ${elapsed.toFixed(1)}s`,
-          state.live.model ? `模型：${modelLabel(state.live.model)}` : undefined,
+          ctx.t("fact.liveLine", {
+            tokens: formatTokens((state.live.stepChars + state.live.toolChars) / state.live.ratio),
+            elapsed: elapsed.toFixed(1),
+          }),
+          state.live.model ? ctx.t("metric.model", { model: modelLabel(state.live.model, lang()) }) : undefined,
         ]
           .filter((line): line is string => Boolean(line))
-          .join("；"),
+          .join(noteJoin()),
       })
     } else if (liveStatus === "waiting-first-token") {
       const elapsed = state.live.startedAt > 0 ? Math.max(0, Date.now() - state.live.startedAt) / 1_000 : 0
       facts.push({
-        label: "实时 TPS",
+        label: ctx.t("fact.liveLabel"),
         value: "—",
-        note: state.live.startedAt > 0 ? `等待首个 token（已用时 ${elapsed.toFixed(1)}s）` : "等待首个 token",
+        note:
+          state.live.startedAt > 0
+            ? ctx.t("fact.waitingElapsed", { elapsed: elapsed.toFixed(1) })
+            : ctx.t("fact.waitingFirst"),
       })
     } else if (liveStatus === "paused") {
-      facts.push({ label: "实时 TPS", value: "—", note: "暂无新输出（工具执行中或长暂停），实时值不可用" })
+      facts.push({ label: ctx.t("fact.liveLabel"), value: "—", note: ctx.t("fact.paused") })
     } else {
-      facts.push({ label: "实时 TPS", value: "—", note: "当前无进行中的步数" })
+      facts.push({ label: ctx.t("fact.liveLabel"), value: "—", note: ctx.t("fact.idle") })
     }
     if (done) {
       facts.push({
-        label: "上一轮平均",
+        label: ctx.t("fact.prevLabel"),
         value: `${done.approx ? "~" : ""}${formatRate(rateOf(done.tokens, done.genMs))} tok/s`,
         note: [
-          `${formatTokens(done.tokens)} tok / ${formatSeconds(done.genMs)}${
-            done.approx
-              ? done.fromHistory
-                ? "，按整步耗时估算"
-                : "，按可见窗口估算"
-              : "，不含 TTFT 与长等待"
-          }`,
-          done.model ? `模型：${modelLabel(done.model)}` : undefined,
+          ctx.t("fact.prevLine", {
+            tokens: formatTokens(done.tokens),
+            gen: formatSeconds(done.genMs),
+            note: ctx.t(
+              done.approx
+                ? done.fromHistory
+                  ? "metric.estFullStep"
+                  : "metric.estWindow"
+                : "metric.estExclWait",
+            ),
+          }),
+          done.model ? ctx.t("metric.model", { model: modelLabel(done.model, lang()) }) : undefined,
         ]
           .filter((line): line is string => Boolean(line))
-          .join("；"),
+          .join(noteJoin()),
       })
     } else {
-      facts.push({ label: "上一轮平均", value: "—", note: "暂无已完成步数" })
+      facts.push({ label: ctx.t("fact.prevLabel"), value: "—", note: ctx.t("fact.noSteps") })
     }
 
     // Session average.
@@ -240,23 +252,30 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
     if (total.steps > 0) {
       const suffix = total.approxMs > total.ms / 2 ? "~" : ""
       const notes = [
-        `已统计 ${formatTokens(total.tokens)} tok / ${formatDuration(total.ms)} · ${total.steps} 步`,
+        ctx.plural("fact.countedSteps", total.steps, {
+          tokens: formatTokens(total.tokens),
+          duration: formatDuration(total.ms),
+        }),
       ]
       const excludedWait = Math.max(0, total.waitMs - total.invisibleWaitMs)
       if (total.longWaitSteps > 0 && excludedWait > 0) {
-        notes.push(`${total.longWaitSteps} 步含长等待（可拆分等待 ${formatDuration(excludedWait)} 未计入分母）`)
+        notes.push(
+          ctx.plural("fact.longWaitExcluded", total.longWaitSteps, { wait: formatDuration(excludedWait) }),
+        )
       }
       if (total.invisibleSteps > 0) {
         notes.push(
-          `${total.invisibleSteps} 步无可见输出，按整步耗时估算（等待 ${formatDuration(total.invisibleWaitMs)} 含在分母内）`,
+          ctx.plural("fact.invisibleSteps", total.invisibleSteps, {
+            wait: formatDuration(total.invisibleWaitMs),
+          }),
         )
       }
-      if (total.approxMs > 0) notes.push("部分 step 为估算值（整步耗时或可见窗口）")
+      if (total.approxMs > 0) notes.push(ctx.t("fact.partialApprox"))
       if (incomplete()) notes.push(historyNoteText(state.history))
       const sessionFact: Fact = {
-        label: "会话平均",
+        label: ctx.t("fact.sessionLabel"),
         value: `${suffix}${formatRate(rateOf(total.tokens, total.ms))} tok/s`,
-        note: notes.join("；"),
+        note: notes.join(noteJoin()),
       }
       // Cumulative-average trajectory: converges towards the session average.
       let accTokens = 0
@@ -272,7 +291,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
       }
       facts.push(sessionFact)
     } else {
-      facts.push({ label: "会话平均", value: "—", note: "暂无已完成步数" })
+      facts.push({ label: ctx.t("fact.sessionLabel"), value: "—", note: ctx.t("fact.noSteps") })
     }
 
     // Run time.
@@ -282,24 +301,24 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
       const model = runModel()
       const tool = runTool()
       const notes = [
-        `模型调用 ${bound}${formatDuration(model)}`,
-        `工具调用 ${bound}${formatDuration(tool)}`,
-        "不含空闲与提问等待，模型与工具重叠按并集计",
+        ctx.t("fact.modelCalls", { bound, duration: formatDuration(model) }),
+        ctx.t("fact.toolCalls", { bound, duration: formatDuration(tool) }),
+        ctx.t("fact.runtimeNote"),
       ]
       const overlap = model + tool - runtime
-      if (overlap >= 1_000) notes.push(`模型与工具重叠 ${formatDuration(overlap)}`)
-      if (state.run.capped > 0) notes.push(`${state.run.capped} 次超长工具按 30 分钟计`)
+      if (overlap >= 1_000) notes.push(ctx.t("fact.overlap", { duration: formatDuration(overlap) }))
+      if (state.run.capped > 0) notes.push(ctx.plural("metric.cappedTools", state.run.capped))
       if (incomplete()) notes.push(historyNoteText(state.history))
       const runtimeFact: Fact = {
-        label: "运行时间",
+        label: ctx.t("fact.runtimeLabel"),
         value: `${bound}${formatDuration(runtime)}`,
-        note: notes.join("；"),
+        note: notes.join(noteJoin()),
       }
       const shareNow = runShare()
       if (shareNow) runtimeFact.viz = { kind: "share", modelPct: shareNow.model, toolPct: shareNow.tool }
       facts.push(runtimeFact)
     } else {
-      facts.push({ label: "运行时间", value: "—", note: "暂无运行记录" })
+      facts.push({ label: ctx.t("fact.runtimeLabel"), value: "—", note: ctx.t("fact.noRuntime") })
     }
 
     // TTFT. The value always comes from the most recent measurable step; the
@@ -309,44 +328,54 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
       const average = state.ttftAverage
       const averageNote =
         average.steps > 0
-          ? `平均 ${formatSeconds(average.totalMs / average.steps)}（${average.steps} 步${
-              average.longWaitSteps > 0 ? `，含 ${average.longWaitSteps} 步长等待` : ""
-            }）`
+          ? ctx.plural("fact.ttftAvg", average.steps, {
+              avg: formatSeconds(average.totalMs / average.steps),
+              longWait:
+                average.longWaitSteps > 0
+                  ? ctx.plural("fact.ttftAvgLongWait", average.longWaitSteps)
+                  : "",
+            })
           : undefined
 
       const live = state.live
       const currentNote = !state.running
         ? undefined
         : live.firstTextAt > 0 && live.startedAt > 0
-          ? `当前步首个 token 已输出（本步 TTFT ${formatSeconds(Math.max(0, live.firstTextAt - live.startedAt))}）`
+          ? ctx.t("fact.ttftCurrentArrived", {
+              value: formatSeconds(Math.max(0, live.firstTextAt - live.startedAt)),
+            })
           : live.firstOutputAt > 0
-            ? "当前步只有工具调用，暂无首个 token"
+            ? ctx.t("fact.ttftToolOnly")
             : live.startedAt > 0
-              ? `当前步等待首个 token（已 ${formatSeconds(Math.max(0, Date.now() - live.startedAt))}）`
+              ? ctx.t("fact.ttftWaitingElapsed", {
+                  elapsed: formatSeconds(Math.max(0, Date.now() - live.startedAt)),
+                })
               : undefined
 
       const doneTtft = state.ttft
       if (!doneTtft) {
         return {
-          label: "TTFT",
+          label: ctx.t("fact.ttftLabel"),
           value: "—",
-          note: currentNote ?? "仅统计插件已观测到的成功步，历史无法回填",
+          note: currentNote ?? ctx.t("fact.ttftNone"),
         }
       }
       const mark = doneTtft.approx || doneTtft.longWait ? "~" : ""
       const notes = [
-        ...(doneTtft.stale ? ["上一步只有工具调用，沿用更早一次的值"] : []),
-        ...(doneTtft.longWait ? ["含排队/等待，非纯生成延迟"] : []),
-        ...(doneTtft.approx ? ["reasoning 未流式输出，实际可能更早"] : []),
-        ...(doneTtft.model ? [`模型：${modelLabel(doneTtft.model)}`] : []),
+        ...(doneTtft.stale ? [ctx.t("note.stale")] : []),
+        ...(doneTtft.longWait ? [ctx.t("note.longWait")] : []),
+        ...(doneTtft.approx ? [ctx.t("note.approx")] : []),
+        ...(doneTtft.model
+          ? [ctx.t("metric.model", { model: modelLabel(doneTtft.model, lang()) })]
+          : []),
         currentNote,
         averageNote,
       ]
       const scale = Math.max(doneTtft.ms, ...ttftRows().map((row) => row.avgMs), 1)
       return {
-        label: "TTFT",
+        label: ctx.t("fact.ttftLabel"),
         value: `${mark}${formatSeconds(doneTtft.ms)}`,
-        note: notes.filter((line): line is string => Boolean(line)).join("；"),
+        note: notes.filter((line): line is string => Boolean(line)).join(noteJoin()),
         viz: { kind: "meter", pct: (doneTtft.ms / scale) * 100 },
       }
     })()
@@ -356,17 +385,21 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
     const cache = cacheInfo()
     if (cache) {
       const notes = [
-        `read ${formatTokens(cache.read)} · write ${formatTokens(cache.write)} · new ${formatTokens(cache.input)}`,
+        ctx.t("fact.cacheCounts", {
+          read: formatTokens(cache.read),
+          write: formatTokens(cache.write),
+          new: formatTokens(cache.input),
+        }),
       ]
-      if (grouped().length > 1) notes.push("按会话累计，无法按模型拆分")
+      if (grouped().length > 1) notes.push(ctx.t("cache.sessionOnly"))
       facts.push({
-        label: "缓存命中率",
+        label: ctx.t("fact.cacheLabel"),
         value: formatPercent(cache.rate),
-        note: notes.join("；"),
+        note: notes.join(noteJoin()),
         viz: { kind: "donut", rate: cache.rate },
       })
     } else {
-      facts.push({ label: "缓存命中率", value: "—", note: "该会话未返回缓存字段，无法统计" })
+      facts.push({ label: ctx.t("fact.cacheLabel"), value: "—", note: ctx.t("fact.cacheNone") })
     }
 
     return facts
@@ -426,17 +459,17 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
       await ctx.system.copy(text)
       notify(doneMessage, "success")
     } catch {
-      notify("复制失败", "error")
+      notify(ctx.t("toast.copyFailed"), "error")
     }
   }
 
   const saveText = async (name: string, content: string) => {
     try {
       const saved = await ctx.system.save({ name, content })
-      if (saved) notify("已保存", "success")
-      else notify("已取消保存")
+      if (saved) notify(ctx.t("toast.saved"), "success")
+      else notify(ctx.t("toast.saveCancelled"))
     } catch {
-      notify("保存失败", "error")
+      notify(ctx.t("toast.saveFailed"), "error")
     }
   }
 
@@ -453,7 +486,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
           aria-current={section() === item.id ? "true" : undefined}
           onClick={() => setSection(item.id)}
         >
-          {item.label}
+          {ctx.t(item.key)}
         </button>
       )}
     </For>
@@ -464,21 +497,21 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
     switch (viz.kind) {
       case "share":
         return (
-          <div class="opencode-tps-panel-share-bar" role="img" aria-label="运行时间构成">
+          <div class="opencode-tps-panel-share-bar" role="img" aria-label={ctx.t("viz.share")}>
             <span class="opencode-tps-panel-share-model" style={{ width: `${viz.modelPct}%` }} />
             <span class="opencode-tps-panel-share-tool" style={{ width: `${viz.toolPct}%` }} />
           </div>
         )
       case "meter":
         return (
-          <div class="opencode-tps-panel-meter" role="img" aria-label="TTFT 相对最长模型平均">
+          <div class="opencode-tps-panel-meter" role="img" aria-label={ctx.t("viz.meter")}>
             <span class="opencode-tps-panel-meter-fill" style={{ width: `${viz.pct}%` }} />
           </div>
         )
       case "donut": {
         const radius = 16
         return (
-          <svg class="opencode-tps-panel-donut" viewBox="0 0 44 44" role="img" aria-label="缓存命中率环形图">
+          <svg class="opencode-tps-panel-donut" viewBox="0 0 44 44" role="img" aria-label={ctx.t("viz.donut")}>
             <circle cx="22" cy="22" r={radius} fill="none" stroke="currentColor" stroke-width="5" opacity="0.15" />
             <circle
               cx="22"
@@ -503,7 +536,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
             viewBox="0 0 100 32"
             preserveAspectRatio="none"
             role="img"
-            aria-label="累计平均速率趋势"
+            aria-label={ctx.t("viz.spark")}
           >
             <polyline points={viz.points} fill="none" stroke="currentColor" stroke-width="1.5" opacity="0.8" />
           </svg>
@@ -529,18 +562,18 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
 
   const OverviewSection = () => (
     <div class="opencode-tps-panel-section">
-      <h3>概览</h3>
+      <h3>{ctx.t("sections.overview")}</h3>
       <Show when={miniChart()}>
         <div class="opencode-tps-panel-card opencode-tps-panel-hero">
           <div class="opencode-tps-panel-hero-head">
-            <span>每步 TPS（近 {miniChart()?.total} 步）</span>
+            <span>{ctx.t("hero.recentTitle", { count: miniChart()?.total ?? 0 })}</span>
             <span class="opencode-tps-panel-hero-note">max {formatRate(miniChart()?.maxRate ?? 0)} tok/s</span>
           </div>
           <svg
             class="opencode-tps-panel-hero-chart"
             viewBox={`0 0 ${miniChart()?.width ?? 0} ${miniChart()?.height ?? 0}`}
             role="img"
-            aria-label="最近每步 TPS 柱状图"
+            aria-label={ctx.t("viz.recentChart")}
           >
             <For each={miniChart()?.bars ?? EMPTY_BARS}>
               {(bar) => (
@@ -552,7 +585,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
                   fill="currentColor"
                   opacity={bar.last ? 1 : bar.approx ? 0.35 : 0.7}
                 >
-                  <title>{`${formatClock(bar.at)} · ${modelLabel(bar.model)} · ${bar.approx ? "~" : ""}${formatRate(bar.rate)} tok/s · ${formatTokens(bar.tokens)} tok`}</title>
+                  <title>{ctx.t("chart.barTitle", { clock: formatClock(bar.at), model: modelLabel(bar.model, lang()), prefix: bar.approx ? "~" : "", rate: formatRate(bar.rate), tokens: formatTokens(bar.tokens) })}</title>
                 </rect>
               )}
             </For>
@@ -578,22 +611,22 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
 
   const ModelsSection = () => (
     <div class="opencode-tps-panel-section">
-      <h3>分模型</h3>
+      <h3>{ctx.t("models.title")}</h3>
       <Show
         when={detailRows().length > 0}
-        fallback={<p class="opencode-tps-panel-empty">暂无分模型数据</p>}
+        fallback={<p class="opencode-tps-panel-empty">{ctx.t("models.empty")}</p>}
       >
         <table class="opencode-tps-panel-table">
           <thead>
             <tr>
-              <th>模型</th>
-              <th>平均 tok/s</th>
-              <th>tokens</th>
-              <th>步数</th>
-              <th>模型调用</th>
-              <th>工具调用</th>
-              <th>合计</th>
-              <th>TTFT 均值</th>
+              <th>{ctx.t("col.model")}</th>
+              <th>{ctx.t("col.avgRate")}</th>
+              <th>{ctx.t("col.tokens")}</th>
+              <th>{ctx.t("col.steps")}</th>
+              <th>{ctx.t("col.modelCalls")}</th>
+              <th>{ctx.t("col.toolCalls")}</th>
+              <th>{ctx.t("col.total")}</th>
+              <th>{ctx.t("col.ttftAvg")}</th>
             </tr>
           </thead>
           <tbody>
@@ -602,7 +635,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
                 const bound = incomplete() ? "≥" : ""
                 return (
                   <tr>
-                    <td class="opencode-tps-panel-model">{modelLabel(row.key)}</td>
+                    <td class="opencode-tps-panel-model">{modelLabel(row.key, lang())}</td>
                     <td>
                       {row.totals
                         ? `${row.totals.approxMs > row.totals.ms / 2 ? "~" : ""}${formatRate(rateOf(row.totals.tokens, row.totals.ms))}`
@@ -615,7 +648,14 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
                     <td>{row.run ? `${bound}${formatDuration(row.run.unionMs)}` : "—"}</td>
                     <td>
                       {row.ttft
-                        ? `${formatSeconds(row.ttft.avgMs)}（${row.ttft.steps} 步${row.ttft.longWaitSteps > 0 ? `，含 ${row.ttft.longWaitSteps} 步长等待` : ""}）`
+                        ? ctx.t("models.ttftCell", {
+                            value: formatSeconds(row.ttft.avgMs),
+                            steps: row.ttft.steps,
+                            note:
+                              row.ttft.longWaitSteps > 0
+                                ? ctx.plural("fact.ttftAvgLongWait", row.ttft.longWaitSteps)
+                                : "",
+                          })
                         : "—"}
                     </td>
                   </tr>
@@ -625,7 +665,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
           </tbody>
         </table>
         <Show when={grouped().length === 1}>
-          <p class="opencode-tps-panel-note">本会话只用过一个模型。</p>
+          <p class="opencode-tps-panel-note">{ctx.t("models.singleModel")}</p>
         </Show>
       </Show>
     </div>
@@ -634,37 +674,37 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
   const StepsSection = () => (
     <div class="opencode-tps-panel-section">
       <div class="opencode-tps-panel-section-head">
-        <h3>步历史（{series().length} 步）</h3>
+        <h3>{ctx.plural("steps.title", series().length)}</h3>
         <ctx.ui.Button
           size="small"
           variant="ghost"
-          onClick={() => void copyText(stepsToCsv(series()), "已复制 CSV")}
+          onClick={() => void copyText(stepsToCsv(series()), ctx.t("toast.csvCopied"))}
         >
-          复制 CSV
+          {ctx.t("steps.copyCsv")}
         </ctx.ui.Button>
       </div>
-      <Show when={series().length > 0} fallback={<p class="opencode-tps-panel-empty">暂无已统计步数</p>}>
+      <Show when={series().length > 0} fallback={<p class="opencode-tps-panel-empty">{ctx.t("steps.empty")}</p>}>
         <For each={visibleSteps()}>
           {(point) => (
             <div class="opencode-tps-panel-step">
               <span class="opencode-tps-panel-step-time">{formatClock(point.at)}</span>
-              <span class="opencode-tps-panel-step-model">{modelLabel(point.model)}</span>
+              <span class="opencode-tps-panel-step-model">{modelLabel(point.model, lang())}</span>
               <span class="opencode-tps-panel-step-main">
                 {point.approx ? "~" : ""}
                 {formatRate(point.rate)} tok/s · {formatTokens(point.tokens)} tok · {formatSeconds(point.genMs)}
                 <Show when={point.waitMs > 0}>
-                  <span class="opencode-tps-panel-step-wait"> · 等待 {formatSeconds(point.waitMs)}</span>
+                  <span class="opencode-tps-panel-step-wait">{ctx.t("steps.wait", { wait: formatSeconds(point.waitMs) })}</span>
                 </Show>
               </span>
               <span class="opencode-tps-panel-step-flags">
                 <Show when={point.fromHistory}>
-                  <span class="opencode-tps-panel-flag">历史回填</span>
+                  <span class="opencode-tps-panel-flag">{ctx.t("steps.flagHistory")}</span>
                 </Show>
                 <Show when={point.longWait}>
-                  <span class="opencode-tps-panel-flag">长等待</span>
+                  <span class="opencode-tps-panel-flag">{ctx.t("steps.flagLongWait")}</span>
                 </Show>
                 <Show when={point.invisible}>
-                  <span class="opencode-tps-panel-flag">无可见输出</span>
+                  <span class="opencode-tps-panel-flag">{ctx.t("steps.flagInvisible")}</span>
                 </Show>
               </span>
             </div>
@@ -676,7 +716,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
             class="opencode-tps-panel-more"
             onClick={() => setStepLimit((value) => value + STEP_PAGE)}
           >
-            显示更多（还剩 {series().length - stepLimit()} 步）
+            {ctx.t("steps.showMore", { count: series().length - stepLimit() })}
           </button>
         </Show>
       </Show>
@@ -687,13 +727,13 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
     const ttftMax = createMemo(() => Math.max(...ttftRows().map((row) => row.avgMs), 0))
     return (
       <div class="opencode-tps-panel-section">
-        <h3>每步 TPS</h3>
-        <Show when={chart()} fallback={<p class="opencode-tps-panel-empty">暂无步数数据</p>}>
+        <h3>{ctx.t("charts.title")}</h3>
+        <Show when={chart()} fallback={<p class="opencode-tps-panel-empty">{ctx.t("charts.empty")}</p>}>
           <svg
             class="opencode-tps-panel-chart"
             viewBox={`0 0 ${chart()?.width ?? 0} ${chart()?.height ?? 0}`}
             role="img"
-            aria-label="每步 TPS 图表"
+            aria-label={ctx.t("viz.stepChart")}
           >
             <For each={chart()?.bars ?? EMPTY_BARS}>
               {(bar) => (
@@ -705,7 +745,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
                   fill="currentColor"
                   opacity={bar.approx ? 0.35 : 0.85}
                 >
-                  <title>{`${formatClock(bar.at)} · ${modelLabel(bar.model)} · ${bar.approx ? "~" : ""}${formatRate(bar.rate)} tok/s · ${formatTokens(bar.tokens)} tok`}</title>
+                  <title>{ctx.t("chart.barTitle", { clock: formatClock(bar.at), model: modelLabel(bar.model, lang()), prefix: bar.approx ? "~" : "", rate: formatRate(bar.rate), tokens: formatTokens(bar.tokens) })}</title>
                 </rect>
               )}
             </For>
@@ -722,38 +762,41 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
               max {formatRate(chart()?.maxRate ?? 0)} tok/s
             </text>
             <text x={8} y={(chart()?.height ?? 0) - 4} fill="currentColor" font-size="10" opacity={0.7}>
-              平均 {formatRate(chart()?.average ?? 0)} tok/s（虚线）
+              {ctx.t("charts.avgLine", { avg: formatRate(chart()?.average ?? 0) })}
             </text>
           </svg>
           <p class="opencode-tps-panel-note">
-            共 {chart()?.total ?? 0} 步
+            {ctx.t("charts.noteTotal", { total: chart()?.total ?? 0 })}
             <Show when={(chart()?.sampledCount ?? 0) < (chart()?.total ?? 0)}>
-              <span>，图中抽样显示 {chart()?.sampledCount ?? 0} 步</span>
+              <span>{ctx.plural("charts.noteSampled", chart()?.sampledCount ?? 0)}</span>
             </Show>
-            ；半透明柱为估算步（~）。
+            {ctx.t("charts.noteApprox")}
           </p>
         </Show>
 
-        <h3>运行时间构成</h3>
-        <Show when={runShare()} fallback={<p class="opencode-tps-panel-empty">暂无运行时间</p>}>
+        <h3>{ctx.t("charts.runTitle")}</h3>
+        <Show when={runShare()} fallback={<p class="opencode-tps-panel-empty">{ctx.t("charts.noRuntime")}</p>}>
           <div class="opencode-tps-panel-share">
-            <div class="opencode-tps-panel-share-bar" role="img" aria-label="运行时间构成">
+            <div class="opencode-tps-panel-share-bar" role="img" aria-label={ctx.t("viz.share")}>
               <span class="opencode-tps-panel-share-model" style={{ width: `${runShare()?.model ?? 0}%` }} />
               <span class="opencode-tps-panel-share-tool" style={{ width: `${runShare()?.tool ?? 0}%` }} />
             </div>
             <p class="opencode-tps-panel-note">
-              模型调用 {formatDuration(runModel())} · 工具调用 {formatDuration(runTool())}（合计按并集计：
-              {formatDuration(runTotal())}）
+              {ctx.t("charts.runNote", {
+                m: formatDuration(runModel()),
+                t: formatDuration(runTool()),
+                total: formatDuration(runTotal()),
+              })}
             </p>
           </div>
         </Show>
 
-        <h3>TTFT（按模型平均）</h3>
-        <Show when={ttftRows().length > 0} fallback={<p class="opencode-tps-panel-empty">暂无 TTFT 样本</p>}>
+        <h3>{ctx.t("charts.ttftTitle")}</h3>
+        <Show when={ttftRows().length > 0} fallback={<p class="opencode-tps-panel-empty">{ctx.t("charts.ttftEmpty")}</p>}>
           <For each={ttftRows()}>
             {(row) => (
               <div class="opencode-tps-panel-ttft-row">
-                <span class="opencode-tps-panel-ttft-label">{modelLabel(row.key)}</span>
+                <span class="opencode-tps-panel-ttft-label">{modelLabel(row.key, lang())}</span>
                 <span class="opencode-tps-panel-ttft-bar-track">
                   <span
                     class="opencode-tps-panel-ttft-bar"
@@ -761,7 +804,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
                   />
                 </span>
                 <span class="opencode-tps-panel-ttft-value">
-                  {formatSeconds(row.avgMs)}（{row.steps} 步）
+                  {ctx.t("charts.ttftValue", { value: formatSeconds(row.avgMs), steps: row.steps })}
                 </span>
               </div>
             )}
@@ -773,49 +816,33 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
 
   const NotesSection = () => (
     <div class="opencode-tps-panel-section">
-      <h3>当前会话状态</h3>
+      <h3>{ctx.t("notes.stateTitle")}</h3>
       <div class="opencode-tps-panel-fact">
-        <span class="opencode-tps-panel-fact-label">历史补全</span>
-        <span class="opencode-tps-panel-fact-value">{incomplete() ? "未完成" : "已完成"}</span>
+        <span class="opencode-tps-panel-fact-label">{ctx.t("notes.historyLabel")}</span>
+        <span class="opencode-tps-panel-fact-value">
+          {incomplete() ? ctx.t("notes.incomplete") : ctx.t("notes.complete")}
+        </span>
         <Show when={incomplete()}>
           <span class="opencode-tps-panel-fact-note">{historyNoteText(snapshot().history)}</span>
         </Show>
       </div>
       <div class="opencode-tps-panel-fact">
-        <span class="opencode-tps-panel-fact-label">reasoning 计入</span>
-        <span class="opencode-tps-panel-fact-value">{props.countReasoning ? "是" : "否"}</span>
-        <span class="opencode-tps-panel-fact-note">countReasoning 配置，TTFT 仍认 reasoning 首事件</span>
+        <span class="opencode-tps-panel-fact-label">{ctx.t("notes.reasoningLabel")}</span>
+        <span class="opencode-tps-panel-fact-value">
+          {props.countReasoning ? ctx.t("notes.yes") : ctx.t("notes.no")}
+        </span>
+        <span class="opencode-tps-panel-fact-note">{ctx.t("notes.reasoningNote")}</span>
       </div>
 
-      <h3>口径说明</h3>
+      <h3>{ctx.t("notes.glossaryTitle")}</h3>
       <ul class="opencode-tps-panel-notes">
-        <li>
-          <strong>实时 TPS：</strong>生成中按 2 秒滑动窗口的字符增量估算（字符/token 比率从上一完成步自适应学习），
-          带 ~ 前缀；等待首 token 或工具执行时窗口为空，标题栏回退显示上一轮值。
-        </li>
-        <li>
-          <strong>上一轮 / 会话平均：</strong>(output + reasoning) / 生成窗口。请求开始到首个可见 token 超过 10 秒记为长等待，
-          从分母剔除；完全无可见输出的步无法拆分，按整步耗时计入分母并单独标注。失败 / 重试的 attempt 不计入，成功后按成功那次计一次。
-        </li>
-        <li>
-          <strong>估算标记 ~：</strong>观察窗口过短、增量过少、reasoning 未流式输出、或历史回填只有整步耗时（无首 token
-          时间戳）时按可见窗口或整步耗时估算。
-        </li>
-        <li>
-          <strong>运行时间：</strong>模型调用（step 开始 → 流结束）与工具调用（called → 成功/失败）分别累计，合计取并集，
-          两行相加可略大于合计；不含空闲、提问表单等待与重试退避；权限确认计入，单次工具封顶 30 分钟；失败轮次实际跑过的时间计入。
-        </li>
-        <li>
-          <strong>TTFT：</strong>只认 text / reasoning 的首个事件；纯工具步沿用上一次成功步的值并标注。平均仅含插件实时观测到且成功完成的步，
-          历史消息无首 token 时间戳，无法回填。
-        </li>
-        <li>
-          <strong>缓存命中率：</strong>会话累计 cache.read / (input + cache.read + cache.write)；模型或平台不返回缓存字段时不可用，且无法按模型拆分。
-        </li>
-        <li>
-          <strong>分模型：</strong>按 provider/model/variant 分桶；缺少模型字段的步归入“未知模型”；工具事件不带模型，耗时归属发起它的步。
-          缓存命中率始终是会话累计值。
-        </li>
+        <li>{ctx.t("notes.live")}</li>
+        <li>{ctx.t("notes.avg")}</li>
+        <li>{ctx.t("notes.approx")}</li>
+        <li>{ctx.t("notes.runtime")}</li>
+        <li>{ctx.t("notes.ttft")}</li>
+        <li>{ctx.t("notes.cache")}</li>
+        <li>{ctx.t("notes.models")}</li>
       </ul>
     </div>
   )
@@ -826,49 +853,51 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
         <Show when={isSide()}>
           <ctx.ui.IconButton
             icon="sidebar"
-            label="切换侧栏"
+            label={ctx.t("panel.toggleSidebar")}
             pressed={frame.sidebar.opened()}
             onClick={() => frame.sidebar.toggle()}
           />
         </Show>
-        <span class="opencode-tps-panel-title">TPS 详情</span>
+        <span class="opencode-tps-panel-title">{ctx.t("panel.title")}</span>
         <span class="opencode-tps-panel-spacer" />
         <ctx.ui.Button
           size="small"
           variant="ghost"
-          onClick={() => void copyText(formatSessionSummary(summary()), "摘要已复制")}
+          onClick={() => void copyText(formatSessionSummary(summary(), lang()), ctx.t("toast.summaryCopied"))}
         >
-          复制摘要
+          {ctx.t("panel.copySummary")}
         </ctx.ui.Button>
         <ctx.ui.Button
           size="small"
           variant="ghost"
-          onClick={() => void saveText(`tps-summary-${sessionFileBase()}.md`, formatSessionSummary(summary()))}
+          onClick={() =>
+            void saveText(`tps-summary-${sessionFileBase()}.md`, formatSessionSummary(summary(), lang()))
+          }
         >
-          保存摘要
+          {ctx.t("panel.saveSummary")}
         </ctx.ui.Button>
         <ctx.ui.Button
           size="small"
           variant="ghost"
           onClick={() => void saveText(`tps-steps-${sessionFileBase()}.csv`, stepsToCsv(series()))}
         >
-          导出步明细
+          {ctx.t("panel.exportSteps")}
         </ctx.ui.Button>
       </div>
       <div class="opencode-tps-panel-body">
         <Show when={isSide() && frame.sidebar.opened()}>
-          <nav class="opencode-tps-panel-nav" style={{ width: `${sidebarWidth()}px` }} aria-label="TPS 详情章节">
+          <nav class="opencode-tps-panel-nav" style={{ width: `${sidebarWidth()}px` }} aria-label={ctx.t("panel.sections")}>
             {navButtons()}
           </nav>
         </Show>
         <div class="opencode-tps-panel-main">
           <Show when={!isSide()}>
-            <div class="opencode-tps-panel-chips" role="tablist" aria-label="TPS 详情章节">
+            <div class="opencode-tps-panel-chips" role="tablist" aria-label={ctx.t("panel.sections")}>
               {navButtons()}
             </div>
           </Show>
           <Show when={props.session.pending} fallback={<span />}>
-            <p class="opencode-tps-panel-empty">会话正在创建…</p>
+            <p class="opencode-tps-panel-empty">{ctx.t("panel.sessionCreating")}</p>
           </Show>
           <Show when={!props.session.pending}>
             <Show when={section() === "overview"}>

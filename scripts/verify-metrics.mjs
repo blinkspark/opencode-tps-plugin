@@ -44,7 +44,9 @@ const {
   stepsToCsv,
   totalsOf,
   trackOf,
+  uiLangFromLocale,
 } = await import(pathToFileURL(metricsPath).href)
+const { guiCatalog } = await import(pathToFileURL(join(repoRoot, "src/gui/i18n.ts")).href)
 
 // ---- 1. A real 108s step from ses_e36ed12f9ffdpQuH27... -------------------
 // step.started.data.started = 1794375032216
@@ -1748,5 +1750,59 @@ assert.equal(ringStroke(1.5, 16), 0, "rates above 1 clamp to full")
 assert.ok(Math.abs(ringStroke(-0.5, 16) - ringFull) < 1e-9, "negative rates clamp to empty")
 assert.ok(Math.abs(ringStroke(0.5, 16) - ringFull / 2) < 1e-9, "half rate leaves half the ring open")
 console.log("overview dashboard derivation assertions passed.")
+
+// ---- 13. Bilingual copy: catalog parity, locale picking, English summary ----
+const baseKey = (key) => key.replace(/\.(one|other)$/, "")
+const enKeys = new Set(Object.keys(guiCatalog.en).map(baseKey))
+const zhKeys = new Set(Object.keys(guiCatalog["zh-CN"]).map(baseKey))
+assert.deepEqual([...zhKeys].sort(), [...enKeys].sort(), "zh catalog mirrors every en key (plurals share a base)")
+for (const [key, value] of Object.entries(guiCatalog.en)) {
+  assert.ok(!/[\u4e00-\u9fff]/.test(value), `en catalog value has no Chinese remnants: ${key}`)
+}
+for (const [key, value] of Object.entries(guiCatalog.en)) {
+  if (key.endsWith(".one")) {
+    assert.ok(`zh-CN has the .other sibling for ${key}`, guiCatalog["zh-CN"][`${baseKey(key)}.other`])
+  }
+}
+assert.equal(uiLangFromLocale("zh-CN"), "zh")
+assert.equal(uiLangFromLocale("zh"), "zh")
+assert.equal(uiLangFromLocale("en-US"), "en")
+assert.equal(uiLangFromLocale(undefined), "en", "unknown locales fall back to English")
+assert.equal(modelLabel(undefined, "en"), "Unknown model")
+assert.equal(modelLabel("p/m", "en"), "p/m", "real model keys pass through in both languages")
+
+const enSummary = formatSessionSummary(
+  {
+    avgSuffix: "~",
+    avgRate: 42.4,
+    tokens: 12_345,
+    ms: 300_000,
+    steps: 12,
+    runBound: true,
+    runTotalMs: 400_000,
+    runModelMs: 300_000,
+    runToolMs: 150_000,
+    ttftMs: 900,
+    ttftApprox: true,
+    ttftAvgMs: 1_100,
+    ttftAvgSteps: 12,
+    cacheRead: 8_700,
+    cacheWrite: 0,
+    cacheInput: 1_300,
+    models: [
+      { key: "p/a", rate: 50, suffix: "", tokens: 10_000, steps: 10 },
+      { key: UNKNOWN_MODEL, rate: 10, suffix: "~", tokens: 2_345, steps: 2 },
+    ],
+    note: "history incomplete",
+  },
+  "en",
+)
+assert.ok(enSummary.includes("# TPS session summary"), "English summary heading")
+assert.ok(enSummary.includes("Session average: ~42 tok/s"))
+assert.ok(enSummary.includes("Session run: ≥"), "the lower-bound marker survives")
+assert.ok(enSummary.includes("Cache hit rate: 87%"))
+assert.ok(enSummary.includes("Unknown model: ~10 tok/s"), "per-model rows use the English label")
+assert.ok(!/[\u4e00-\u9fff]/.test(enSummary), "English summary has no Chinese remnants")
+console.log("bilingual copy assertions passed.")
 
 console.log("\nAll metric replay assertions passed.")
