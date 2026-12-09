@@ -36,7 +36,7 @@ Five segments, one row / 五段，单行：
 - Per model: once a session uses more than one model, the session-average, run-time and TTFT tooltips add a breakdown by `provider/model` (up to 6 rows, sorted by tokens, steps or run time). Cache hit rate is session-cumulative and cannot be split per model.
 - End of each step: the live value switches to the previous-step average and **stays** until the next generation, dimmed; the session average keeps accumulating.
 - Stats survive session or tab switches: the global tracker buckets events by `sessionID` and keeps its state inside the plugin.
-- Click the badge to open the **TPS details panel** in the side region: full five-metric values with their notes, an untruncated per-model table, the per-step history (tokens, generation window, wait, estimate flags), and an overview dashboard (recent/all-steps per-step TPS charts, run-time share, TTFT by model, cache ring), plus copy/export (session summary and per-step CSV) actions. The panel has its own collapsible inner sidebar for these sections and follows session switches.
+- Click the badge to open the **TPS details panel** in the side region: full five-metric values with their notes, an untruncated per-model table, the per-step history (tokens, generation window, wait, estimate flags), charts (per-step TPS, run-time share, TTFT by model), and copy/export (session summary and per-step CSV) actions. The panel has its own collapsible inner sidebar for these sections and follows session switches.
 
 **中文**
 
@@ -52,7 +52,7 @@ Five segments, one row / 五段，单行：
 - 分模型：一个会话用过多个模型后，会话平均、运行时间与 TTFT 的 tooltip 会按 `provider/model` 列出各自数值（最多 6 行，按 token、步数或运行时间排序）；缓存命中率是会话累计值，无法按模型拆分。
 - 每步结束：实时值切回上一轮平均值，并**一直保留**到下一次生成，颜色变淡；会话平均同时累计。
 - 切换会话或 tab 后统计不会丢失：事件由全局 tracker 按 `sessionID` 分桶记录，状态保存在插件内。
-- 点击徽标在侧区打开 **TPS 详情面板**：五项指标的完整数值与注记、不限行数的分模型表、每步历史（token、生成窗口、等待、估算标记）、概览仪表盘（近 60 步与全部步数每步 TPS 图、运行时间构成、分模型 TTFT、缓存环形图），以及复制 / 导出（会话摘要与每步 CSV）。面板带可折叠的内部侧栏切换章节，并随会话切换自动跟随。
+- 点击徽标在侧区打开 **TPS 详情面板**：五项指标的完整数值与注记、不限行数的分模型表、每步历史（token、生成窗口、等待、估算标记）、图表（每步 TPS、运行时间构成、分模型 TTFT），以及复制 / 导出（会话摘要与每步 CSV）。面板带可折叠的内部侧栏切换章节，并随会话切换自动跟随。
 
 **English** — Plugin id: `blinkspark-tps-meter`. Tested on OpenCode Desktop `2.2.5`.
 
@@ -168,7 +168,7 @@ GUI 部分会打包成单个 CJS 文件，其余部分按普通 OpenCode 插件�
 src/index.ts                 server side / 服务端（Plugin.define, id: blinkspark-tps-meter）
 src/gui.tsx                  GUI entry: registers styles and the session.header slot / GUI 入口
 src/gui/badge.tsx            view: five segments, merge logic, tooltips / 视图
-src/gui/detail-panel.tsx     side-region details panel: sections, dashboard, copy/export / 侧区详情面板
+src/gui/detail-panel.tsx     side-region details panel: sections, charts, copy/export / 侧区详情面板
 src/gui/seed.ts              shared transcript seeding for badge and panel / 共享历史播种
 src/gui/tracker.ts           global event subscription, per-sessionID state machine / 全局事件订阅
 src/gui/history.ts           silent paged read of the full assistant transcript / 静默分页读取完整历史

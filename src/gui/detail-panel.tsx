@@ -44,12 +44,13 @@ const SIDEBAR_MIN = 160
 const SIDEBAR_MAX = 320
 const EMPTY_BARS: never[] = []
 
-type Section = "overview" | "models" | "steps" | "notes"
+type Section = "overview" | "models" | "steps" | "charts" | "notes"
 
 const SECTIONS: ReadonlyArray<{ id: Section; label: string }> = [
   { id: "overview", label: "概览" },
   { id: "models", label: "分模型" },
   { id: "steps", label: "步历史" },
+  { id: "charts", label: "图表" },
   { id: "notes", label: "口径说明" },
 ]
 
@@ -136,7 +137,6 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
   )
   const runRows = createMemo(() => modelRunRows(snapshot().models, Date.now()))
   const ttftRows = createMemo(() => groupTtftByModel(snapshot().ttftByModel))
-  const ttftMax = createMemo(() => Math.max(...ttftRows().map((row) => row.avgMs), 0))
   const detailRows = createMemo(() => mergeModelDetails(grouped(), runRows(), ttftRows()))
   const series = createMemo(() => stepSeries(snapshot().entries.values()))
   const seriesDesc = createMemo(() => series().slice().reverse())
@@ -573,79 +573,6 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
           {(fact) => <FactCard fact={fact} />}
         </For>
       </div>
-      <div class="opencode-tps-panel-card opencode-tps-panel-below">
-        <div class="opencode-tps-panel-hero-head">
-          <span>每步 TPS（全部步数）</span>
-        </div>
-        <Show when={chart()} fallback={<p class="opencode-tps-panel-empty">暂无步数数据</p>}>
-          <svg
-            class="opencode-tps-panel-chart"
-            viewBox={`0 0 ${chart()?.width ?? 0} ${chart()?.height ?? 0}`}
-            role="img"
-            aria-label="每步 TPS 图表"
-          >
-            <For each={chart()?.bars ?? EMPTY_BARS}>
-              {(bar) => (
-                <rect
-                  x={bar.x}
-                  y={bar.y}
-                  width={bar.w}
-                  height={bar.h}
-                  fill="currentColor"
-                  opacity={bar.approx ? 0.35 : 0.85}
-                >
-                  <title>{`${formatClock(bar.at)} · ${modelLabel(bar.model)} · ${bar.approx ? "~" : ""}${formatRate(bar.rate)} tok/s · ${formatTokens(bar.tokens)} tok`}</title>
-                </rect>
-              )}
-            </For>
-            <line
-              x1={8}
-              x2={(chart()?.width ?? 0) - 8}
-              y1={chart()?.averageY ?? 0}
-              y2={chart()?.averageY ?? 0}
-              stroke="currentColor"
-              stroke-dasharray="4 3"
-              opacity={0.5}
-            />
-            <text x={8} y={10} fill="currentColor" font-size="10" opacity={0.7}>
-              max {formatRate(chart()?.maxRate ?? 0)} tok/s
-            </text>
-            <text x={8} y={(chart()?.height ?? 0) - 4} fill="currentColor" font-size="10" opacity={0.7}>
-              平均 {formatRate(chart()?.average ?? 0)} tok/s（虚线）
-            </text>
-          </svg>
-          <p class="opencode-tps-panel-note">
-            共 {chart()?.total ?? 0} 步
-            <Show when={(chart()?.sampledCount ?? 0) < (chart()?.total ?? 0)}>
-              <span>，图中抽样显示 {chart()?.sampledCount ?? 0} 步</span>
-            </Show>
-            ；半透明柱为估算步（~）。
-          </p>
-        </Show>
-      </div>
-      <div class="opencode-tps-panel-card opencode-tps-panel-below">
-        <div class="opencode-tps-panel-hero-head">
-          <span>TTFT（按模型平均）</span>
-        </div>
-        <Show when={ttftRows().length > 0} fallback={<p class="opencode-tps-panel-empty">暂无 TTFT 样本</p>}>
-          <For each={ttftRows()}>
-            {(row) => (
-              <div class="opencode-tps-panel-ttft-row">
-                <span class="opencode-tps-panel-ttft-label">{modelLabel(row.key)}</span>
-                <span class="opencode-tps-panel-ttft-bar-track">
-                  <span
-                    class="opencode-tps-panel-ttft-bar"
-                    style={{ width: `${ttftMax() > 0 ? (row.avgMs / ttftMax()) * 100 : 0}%` }}
-                  />
-                </span>
-                <span class="opencode-tps-panel-ttft-value">
-                  {formatSeconds(row.avgMs)}（{row.steps} 步）
-                </span>
-              </div>
-            )}
-          </For>
-        </Show>
-      </div>
     </div>
   )
 
@@ -756,6 +683,94 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
     </div>
   )
 
+  const ChartsSection = () => {
+    const ttftMax = createMemo(() => Math.max(...ttftRows().map((row) => row.avgMs), 0))
+    return (
+      <div class="opencode-tps-panel-section">
+        <h3>每步 TPS</h3>
+        <Show when={chart()} fallback={<p class="opencode-tps-panel-empty">暂无步数数据</p>}>
+          <svg
+            class="opencode-tps-panel-chart"
+            viewBox={`0 0 ${chart()?.width ?? 0} ${chart()?.height ?? 0}`}
+            role="img"
+            aria-label="每步 TPS 图表"
+          >
+            <For each={chart()?.bars ?? EMPTY_BARS}>
+              {(bar) => (
+                <rect
+                  x={bar.x}
+                  y={bar.y}
+                  width={bar.w}
+                  height={bar.h}
+                  fill="currentColor"
+                  opacity={bar.approx ? 0.35 : 0.85}
+                >
+                  <title>{`${formatClock(bar.at)} · ${modelLabel(bar.model)} · ${bar.approx ? "~" : ""}${formatRate(bar.rate)} tok/s · ${formatTokens(bar.tokens)} tok`}</title>
+                </rect>
+              )}
+            </For>
+            <line
+              x1={8}
+              x2={(chart()?.width ?? 0) - 8}
+              y1={chart()?.averageY ?? 0}
+              y2={chart()?.averageY ?? 0}
+              stroke="currentColor"
+              stroke-dasharray="4 3"
+              opacity={0.5}
+            />
+            <text x={8} y={10} fill="currentColor" font-size="10" opacity={0.7}>
+              max {formatRate(chart()?.maxRate ?? 0)} tok/s
+            </text>
+            <text x={8} y={(chart()?.height ?? 0) - 4} fill="currentColor" font-size="10" opacity={0.7}>
+              平均 {formatRate(chart()?.average ?? 0)} tok/s（虚线）
+            </text>
+          </svg>
+          <p class="opencode-tps-panel-note">
+            共 {chart()?.total ?? 0} 步
+            <Show when={(chart()?.sampledCount ?? 0) < (chart()?.total ?? 0)}>
+              <span>，图中抽样显示 {chart()?.sampledCount ?? 0} 步</span>
+            </Show>
+            ；半透明柱为估算步（~）。
+          </p>
+        </Show>
+
+        <h3>运行时间构成</h3>
+        <Show when={runShare()} fallback={<p class="opencode-tps-panel-empty">暂无运行时间</p>}>
+          <div class="opencode-tps-panel-share">
+            <div class="opencode-tps-panel-share-bar" role="img" aria-label="运行时间构成">
+              <span class="opencode-tps-panel-share-model" style={{ width: `${runShare()?.model ?? 0}%` }} />
+              <span class="opencode-tps-panel-share-tool" style={{ width: `${runShare()?.tool ?? 0}%` }} />
+            </div>
+            <p class="opencode-tps-panel-note">
+              模型调用 {formatDuration(runModel())} · 工具调用 {formatDuration(runTool())}（合计按并集计：
+              {formatDuration(runTotal())}）
+            </p>
+          </div>
+        </Show>
+
+        <h3>TTFT（按模型平均）</h3>
+        <Show when={ttftRows().length > 0} fallback={<p class="opencode-tps-panel-empty">暂无 TTFT 样本</p>}>
+          <For each={ttftRows()}>
+            {(row) => (
+              <div class="opencode-tps-panel-ttft-row">
+                <span class="opencode-tps-panel-ttft-label">{modelLabel(row.key)}</span>
+                <span class="opencode-tps-panel-ttft-bar-track">
+                  <span
+                    class="opencode-tps-panel-ttft-bar"
+                    style={{ width: `${ttftMax() > 0 ? (row.avgMs / ttftMax()) * 100 : 0}%` }}
+                  />
+                </span>
+                <span class="opencode-tps-panel-ttft-value">
+                  {formatSeconds(row.avgMs)}（{row.steps} 步）
+                </span>
+              </div>
+            )}
+          </For>
+        </Show>
+      </div>
+    )
+  }
+
   const NotesSection = () => (
     <div class="opencode-tps-panel-section">
       <h3>当前会话状态</h3>
@@ -864,6 +879,9 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
             </Show>
             <Show when={section() === "steps"}>
               <StepsSection />
+            </Show>
+            <Show when={section() === "charts"}>
+              <ChartsSection />
             </Show>
             <Show when={section() === "notes"}>
               <NotesSection />
