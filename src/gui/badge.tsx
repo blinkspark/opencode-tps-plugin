@@ -21,7 +21,6 @@ import {
   formatRate,
   formatSeconds,
   formatTokens,
-  collectFamily,
   familyLiveRate,
   familyLiveTokens,
   familyStartedAt,
@@ -98,17 +97,12 @@ export function TpsBadge(props: TpsBadgeProps) {
         ? ctx.t("history.partial")
         : ctx.t("history.loading")
   // Statistics aggregate the routed session with all its subagent
-  // descendants. The member set is resolved from the synced session list's
-  // parent links (the store's own `family()` returns the root's whole
-  // subtree, which would wrongly pull in siblings when a subagent session
-  // itself is routed) plus the tracker's recorded links for sessions the
-  // client has not synced yet.
-  const familyIDs = () =>
-    tracker.familyIDsOf(
-      props.session.server.id,
-      props.session.id,
-      collectFamily(props.session.id, props.session.server.data.session.list()).ids,
-    )
+  // descendants. Membership comes from the tracker's recorded parent links
+  // alone (`session.created` events plus backfill discovery): reading the
+  // client session list here would subscribe every badge memo to the whole
+  // session store, and the store's `family()` is root-wide (it would pull
+  // in siblings when a subagent session itself is routed).
+  const familyIDs = () => tracker.familyIDsOf(props.session.server.id, props.session.id)
   const famState = () => tracker.snapshotFamily(props.session.server.id, props.session.id, familyIDs())
   const subagentsLine = (state: tracker.Snapshot) =>
     state.descendantCount > 0 ? ctx.plural("badge.includesSubagents", state.descendantCount) : undefined
@@ -123,6 +117,8 @@ export function TpsBadge(props: TpsBadgeProps) {
   const [tick, setTick] = createSignal(0)
   let retryTimer: ReturnType<typeof setTimeout> | undefined
   let retrySession = ""
+  /** Family membership the last completed/started backfill covered (per routed session). */
+  let lastBackfillSignature = ""
   onCleanup(() => {
     if (retryTimer) clearTimeout(retryTimer)
   })
@@ -154,6 +150,7 @@ export function TpsBadge(props: TpsBadgeProps) {
     const sessionKey = tracker.key(serverID, sessionID)
     if (retrySession !== sessionKey) {
       retrySession = sessionKey
+      lastBackfillSignature = ""
       if (retryTimer) {
         clearTimeout(retryTimer)
         retryTimer = undefined
@@ -182,12 +179,18 @@ export function TpsBadge(props: TpsBadgeProps) {
     }
 
     // Family backfill: the routed session plus every subagent descendant.
-    // Members already complete are skipped inside the read; a subagent
-    // created later enters with an idle bucket and is caught here on the
-    // next version bump, without redoing the finished members.
+    // The trigger is gated on the ROOT bucket's status — re-running while
+    // any member is merely idle would loop forever when a member stays idle
+    // for good (past the discovery cap, or LRU-evicted after completion):
+    // every pass re-fetched the family and flipped the badge. A subagent
+    // created after the root completed is caught by the signature change;
+    // members already complete are skipped inside the read.
     const fam = familyIDs()
-    const needsBackfill = fam.some((id) => tracker.historyStatus(serverID, id) === "idle")
+    const signature = fam.join("\n")
+    const needsBackfill =
+      status === "idle" || (status === "complete" && signature !== lastBackfillSignature)
     if (!needsBackfill) return
+    lastBackfillSignature = signature
 
     void backfillOnce(tracker.key(serverID, sessionID), async (signal) => {
       tracker.setHistory(serverID, sessionID, "loading")

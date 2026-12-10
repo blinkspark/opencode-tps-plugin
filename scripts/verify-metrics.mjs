@@ -1458,7 +1458,7 @@ const lruLoading = { sessionID: "ses_lru_loading" }
 const lruAt = 6_000_000
 emit("session.step.started", lruAt, { ...lruRunning, started: lruAt, model: MODEL_A })
 tracker.setHistory("srv", lruLoading.sessionID, "loading")
-for (let index = 0; index < 40; index++) {
+for (let index = 0; index < 150; index++) {
   tracker.seedStep("srv", `ses_lru_${index}`, `lru_${index}`, 10, 7_000_000 + index * 10, 7_001_000 + index * 10)
 }
 assert.equal(tracker.snapshot("srv", lruRunning.sessionID).running, true, "a running step survives eviction")
@@ -2083,6 +2083,16 @@ assert.equal(doneFam.ttftAverage.steps, 2, "TTFT averages sum steps across the f
 assert.equal(doneFam.ttftAverage.totalMs, 1_300)
 assert.equal(doneFam.ttftByModel.get("p/m")?.steps, 2, "per-model TTFT merges by model key")
 assert.equal(doneFam.ttftByModel.get("p/m")?.totalMs, 1_300)
+
+// A descendant whose bucket was evicted after a completed family backfill
+// must not resurrect the loading bound (nothing is left to fetch for it).
+tracker.setHistory("srvfam", "fam_root", "complete")
+tracker.setHistory("srvfam", "fam_child", "complete")
+tracker.setHistory("srvfam", "fam_grand", "complete")
+const evictedSnap = tracker.snapshotFamily("srvfam", "fam_root", ["fam_root", "fam_child", "fam_grand", "fam_evicted"])
+assert.equal(evictedSnap.history, "complete", "a missing descendant bucket counts complete once the root completed")
+const unbackfilledSnap = tracker.snapshotFamily("srv2", "other_root", ["other_root", "other_child"])
+assert.equal(unbackfilledSnap.history, "idle", "missing buckets count idle while the root never backfilled")
 
 // Recursive history backfill against a fake server client.
 const famChildren = {

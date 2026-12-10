@@ -147,7 +147,7 @@ interface SessionState {
 
 type DeltaKind = "text" | "reasoning"
 
-const MAX_SESSIONS = 32
+const MAX_SESSIONS = 128
 
 const sessions = new Map<string, SessionState>()
 
@@ -656,7 +656,13 @@ export function snapshotFamily(serverID: string, rootID: string, knownIDs?: read
     ttftByModel: mergeTtftByModel(present.map((state) => state.ttftByModel)),
     run: unionRunInfos(present.map(sessionRunInfo)),
     models: Array.from(modelRuns, ([model, runs]) => ({ key: model, run: unionRunInfos(runs) })),
-    history: aggregateHistoryStatus(states.map((state) => state?.history ?? "idle")),
+    // A descendant with no bucket was either not discovered yet (root not
+    // complete → still missing, counts as idle) or evicted after a completed
+    // family backfill (root complete → its read did finish; counting it idle
+    // would keep the loading bound up forever with nothing left to fetch).
+    history: aggregateHistoryStatus(
+      states.map((state) => state?.history ?? (states[0]?.history === "complete" ? "complete" : "idle")),
+    ),
     lives: runningStates.map((state) => state.live),
     familyIDs: ids,
     descendantCount: ids.length - 1,

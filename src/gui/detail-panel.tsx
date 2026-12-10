@@ -9,7 +9,6 @@ import {
   formatRate,
   formatSeconds,
   formatTokens,
-  collectFamily,
   familyFirstOutputAt,
   familyLiveRate,
   familyLiveTokens,
@@ -88,15 +87,9 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
         ? ctx.t("history.partial")
         : ctx.t("history.loading")
   // Panels aggregate the routed session with all its subagent descendants.
-  // Membership comes from the synced session list's parent links (the
-  // store's `family()` is root-wide and would include siblings when a
-  // subagent session is routed) plus the tracker's recorded links.
-  const familyIDs = () =>
-    tracker.familyIDsOf(
-      props.session.server.id,
-      props.session.id,
-      collectFamily(props.session.id, props.session.server.data.session.list()).ids,
-    )
+  // Membership comes from the tracker's recorded parent links alone (see
+  // the badge for why the client session list is not read here).
+  const familyIDs = () => tracker.familyIDsOf(props.session.server.id, props.session.id)
   const liveModelsLine = (state: tracker.Snapshot) => {
     const models = [...new Set(state.lives.map((live) => live.model).filter((model): model is string => Boolean(model)))]
     if (models.length === 0) return undefined

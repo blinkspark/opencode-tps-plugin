@@ -175,7 +175,7 @@ The session average (the second number) likewise counts only successfully comple
 - Failed attempts (including failures before an automatic retry) do not count toward the session average; errored / aborted assistant messages are skipped when reloading. If a step ultimately fails and never succeeds, it contributes nothing.
 - The tool part of run time caps a single tool at 30 minutes; background shells (`session.shell.*`) and compaction are not counted. Question-form waits are excluded live, and history skips `question` tool parts whole because form timestamps are not persisted. Permission prompts still count toward tool time (up to the cap): they happen after `tool.called` and there are no persisted timestamps to split them out.
 - Run-time history backfill can only see the `time.created` retained on the assistant message: retries overwrite the start time of the same message, so after a reload, failed attempts may be undercounted compared with live observation. If the plugin loads mid-step, the tooltip omits the first half until the step completes and is then filled in from the transcript. The rare old message without `time.streamed` falls back to `time.completed`, in which case model time includes tool execution.
-- The plugin keeps stats for about 32 sessions in memory (LRU eviction of idle sessions; busy sessions are never evicted, so the count can temporarily exceed 32 while many sessions run at once); older sessions are rebuilt from the transcript, including a fresh full-history read, when you switch back.
+- The plugin keeps stats for about 128 sessions in memory (LRU eviction of idle sessions; busy sessions are never evicted, so the count can temporarily exceed 128 while many sessions run at once); older sessions are rebuilt from the transcript, including a fresh full-history read, when you switch back.
 - Panel and tooltip copy follows the app language (English/Chinese); the visible labels are language-neutral numbers and units.
 - Per-model breakdown depends on the model field on events and messages; steps without it are grouped as unknown. Tool events have no model, so their time is attributed to the requesting step — an approximation if models switch during a long tool call. Sessions using only one model show no breakdown.
 - Cache hit rate depends on server-reported cumulative session tokens; the segment is hidden when the model or platform does not return cache fields, and it cannot be attributed to individual models.
@@ -355,7 +355,7 @@ TTFT 主显示**上一轮**（最近一个**成功完成**且产出 text / reaso
 - 失败的 attempt（含自动重试前的失败）不计入会话平均；重新加载消息时出错 / 中止的 assistant message 也会跳过。若最终失败且从未成功，该 step 不贡献统计。
 - 运行时间的工具部分对单次工具封顶 30 分钟；后台 shell（`session.shell.*`）和 compaction 不计入。提问表单等待在实时路径上剔除；历史没有表单时间戳，回填时整段跳过 `question` 工具。权限确认发生在 `tool.called` 之后，仍计入工具时间（最多 30 分钟），且没有持久化时间戳可供拆分。
 - 运行时间的历史回填只能看到 assistant message 最终保留的 `time.created`：重试会覆盖同一 message 的起始时间，所以重新加载后可能比实时观测少算失败 attempt；插件在 step 中途加载时，该 step 完成前悬停不会包含前半段，完成后会由历史消息补齐。极少数没有 `time.streamed` 的旧消息会退回 `time.completed`，此时模型调用时间会包含工具执行时间。
-- 插件在内存中保留约 32 个会话的统计（只淘汰空闲会话；忙碌会话不会被淘汰，所以大量会话同时运行时数量可能暂时超过 32）；更早的会话切回来后会从历史消息重新补齐，包括一次新的完整历史读取。
+- 插件在内存中保留约 128 个会话的统计（只淘汰空闲会话；忙碌会话不会被淘汰，所以大量会话同时运行时数量可能暂时超过 128）；更早的会话切回来后会从历史消息重新补齐，包括一次新的完整历史读取。
 - 面板与提示文案跟随应用语言（English/中文）；可见标签是语言无关的数字与单位。
 - 分模型统计依赖事件与消息里的 model 字段，缺失时归入“未知模型”；工具事件不带模型，其耗时归属发起调用的 step——长时间工具调用期间切换模型时会是近似值。只用一个模型的会话不显示分模型明细。
 - 缓存命中率依赖服务端上报的会话累计 token；模型或平台不返回 cache 字段时该段不显示，且无法按模型拆分。
