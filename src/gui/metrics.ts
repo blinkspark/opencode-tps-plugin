@@ -47,6 +47,12 @@ export interface StepEntry {
   at: number
   /** Model key of the step, when the event or transcript message carries it. */
   model?: string
+  /**
+   * Session the step belongs to. Only set on copies merged across a session
+   * family (parent + subagent descendants); raw per-session entries leave it
+   * unset so the current session can be told apart in exports.
+   */
+  sessionID?: string
   /** No visible text/reasoning/tool output; the whole step is the only window. */
   invisible?: boolean
 }
@@ -291,6 +297,39 @@ export function runtimeWithOpen(run: RunTrack, now: number): number {
   return run.totalMs + added
 }
 
+/** Union of several span lists: overlaps count once, result sorted/disjoint. */
+export function unionSpans(lists: readonly (readonly Span[])[]): Span[] {
+  const merged: Span[] = []
+  for (const list of lists) {
+    for (const span of list) insertSpan(merged, span.start, span.end)
+  }
+  return merged
+}
+
+/**
+ * Merge run-time tracks from several sessions (a parent and its subagent
+ * descendants) into one. Each track is unioned separately, so a parent's
+ * `task` tool interval overlapping a child's model spans dedupes in the
+ * total while the model/tool split keeps its usual meaning. Open intervals
+ * are concatenated; `runtimeWithOpen` unions them when read.
+ */
+export function unionRunInfos(runs: readonly RunInfo[]): RunInfo {
+  const spans = unionSpans(runs.map((run) => run.spans))
+  const modelSpans = unionSpans(runs.map((run) => run.modelSpans))
+  const toolSpans = unionSpans(runs.map((run) => run.toolSpans))
+  const length = (list: readonly Span[]) => list.reduce((sum, span) => sum + (span.end - span.start), 0)
+  return {
+    spans,
+    totalMs: length(spans),
+    modelSpans,
+    modelMs: length(modelSpans),
+    toolSpans,
+    toolMs: length(toolSpans),
+    open: runs.flatMap((run) => run.open),
+    capped: runs.reduce((sum, run) => sum + run.capped, 0),
+  }
+}
+
 export function rateOf(tokens: number, ms: number): number {
   return tokens / (Math.max(1, ms) / 1_000)
 }
@@ -320,6 +359,64 @@ export function liveRate(
 
   const span = Math.max(MIN_SPAN_MS, now - from) / 1_000
   return chars / ratio / span
+}
+
+/** The parts of a live step state the family-rate helpers read. */
+export interface LiveWindowLike {
+  samples: readonly Sample[]
+  firstCountedAt: number
+  ratio: number
+  stepChars: number
+  toolChars: number
+  startedAt: number
+  firstOutputAt: number
+}
+
+/**
+ * Combined live rate across the running members of a session family. Each
+ * member contributes its window chars converted with its own chars/token
+ * ratio; the span runs from the earliest counted output (clipped to the
+ * sliding window). With one member this is exactly `liveRate`.
+ */
+export function familyLiveRate(lives: readonly LiveWindowLike[], now: number): number | undefined {
+  const active = lives.filter((live) => live.firstCountedAt > 0)
+  if (active.length === 0) return undefined
+
+  const from = Math.max(
+    Math.min(...active.map((live) => live.firstCountedAt)),
+    now - WINDOW_MS,
+  )
+  let tokens = 0
+  let count = 0
+  for (const live of active) {
+    for (const sample of live.samples) {
+      if (sample.at >= from) {
+        tokens += sample.chars / live.ratio
+        count += 1
+      }
+    }
+  }
+  if (count === 0) return undefined
+
+  const span = Math.max(MIN_SPAN_MS, now - from) / 1_000
+  return tokens / span
+}
+
+/** Estimated tokens produced so far by the running members, family-wide. */
+export function familyLiveTokens(lives: readonly LiveWindowLike[]): number {
+  return lives.reduce((sum, live) => sum + (live.stepChars + live.toolChars) / live.ratio, 0)
+}
+
+/** Earliest first-output time among running members; 0 when none produced yet. */
+export function familyFirstOutputAt(lives: readonly LiveWindowLike[]): number {
+  const times = lives.map((live) => live.firstOutputAt).filter((time) => time > 0)
+  return times.length > 0 ? Math.min(...times) : 0
+}
+
+/** Earliest step start among running members; 0 when none is running. */
+export function familyStartedAt(lives: readonly LiveWindowLike[]): number {
+  const times = lives.map((live) => live.startedAt).filter((time) => time > 0)
+  return times.length > 0 ? Math.min(...times) : 0
 }
 
 export type LiveRowStatus = "live" | "waiting-first-token" | "paused" | "idle"
@@ -465,6 +562,82 @@ export function latestStep(entries: Iterable<StepEntry>): StepEntry | undefined 
   return latest
 }
 
+export interface SessionParentLike {
+  id: string
+  parentID?: string | undefined
+}
+
+/**
+ * Breadth-first family of a root session (root first, then descendants in
+ * discovery order) from a flat session list. Cycles in the parent links are
+ * cut by the visited set; `truncated` reports that the descendant cap stopped
+ * the walk, so callers can keep their completeness bound instead of silently
+ * undercounting. The root itself never counts against the cap.
+ */
+export function collectFamily(
+  rootID: string,
+  infos: readonly SessionParentLike[],
+  cap = 128,
+): { ids: string[]; truncated: boolean } {
+  const children = new Map<string, string[]>()
+  for (const info of infos) {
+    if (!info.parentID || info.parentID === info.id) continue
+    const siblings = children.get(info.parentID)
+    if (siblings) siblings.push(info.id)
+    else children.set(info.parentID, [info.id])
+  }
+
+  const ids = [rootID]
+  const visited = new Set(ids)
+  let truncated = false
+  const queue = [rootID]
+  while (queue.length > 0) {
+    const current = queue.shift()!
+    for (const child of children.get(current) ?? []) {
+      if (visited.has(child)) continue
+      if (ids.length - 1 >= cap) {
+        truncated = true
+        continue
+      }
+      visited.add(child)
+      ids.push(child)
+      queue.push(child)
+    }
+  }
+  return { ids, truncated }
+}
+
+/** Structural stand-in for a session's server-reported token usage. */
+export interface TokenUsageLike {
+  input?: number | undefined
+  cache?: { read?: number | undefined; write?: number | undefined } | undefined
+}
+
+/**
+ * Sum token usage across a session family. Returns `undefined` when no
+ * session reports cache fields, so callers keep hiding the cache segment
+ * exactly like the single-session case.
+ */
+export function sumTokenUsage(
+  usages: readonly (TokenUsageLike | undefined)[],
+): { input: number; read: number; write: number } | undefined {
+  const count = (value: number | undefined) => (value !== undefined && Number.isFinite(value) ? Math.max(0, value) : 0)
+  let sawCache = false
+  let input = 0
+  let read = 0
+  let write = 0
+  for (const usage of usages) {
+    if (!usage) continue
+    input += count(usage.input)
+    if (usage.cache) {
+      sawCache = true
+      read += count(usage.cache.read)
+      write += count(usage.cache.write)
+    }
+  }
+  return sawCache ? { input, read, write } : undefined
+}
+
 /** UI languages the plugin ships copy for; anything else falls back to English. */
 export type UiLang = "zh" | "en"
 
@@ -482,6 +655,8 @@ export function modelLabel(key?: string, lang: UiLang = "zh"): string {
 export interface StepPoint {
   id: string
   at: number
+  /** Owning session of the step ("" when the entry carried no session). */
+  sessionID: string
   model: string
   tokens: number
   genMs: number
@@ -498,6 +673,7 @@ export function stepSeries(entries: Iterable<StepEntry>): StepPoint[] {
   const points = Array.from(entries, (step): StepPoint => ({
     id: step.id,
     at: step.at,
+    sessionID: step.sessionID ?? "",
     model: step.model ?? UNKNOWN_MODEL,
     tokens: step.tokens,
     genMs: step.genMs,
@@ -653,6 +829,32 @@ export function groupTtftByModel(
   return rows
 }
 
+/** Sum TTFT accumulators from several sessions into one family bucket. */
+export function mergeTtftBuckets(buckets: Iterable<TtftBucketLike>): TtftBucketLike {
+  const merged: TtftBucketLike = { totalMs: 0, steps: 0, longWaitSteps: 0 }
+  for (const bucket of buckets) {
+    merged.totalMs += bucket.totalMs
+    merged.steps += bucket.steps
+    merged.longWaitSteps += bucket.longWaitSteps
+  }
+  return merged
+}
+
+/** Merge per-model TTFT accumulators from several sessions, key by key. */
+export function mergeTtftByModel(
+  maps: readonly ReadonlyMap<string, TtftBucketLike>[],
+): Map<string, TtftBucketLike> {
+  const merged = new Map<string, TtftBucketLike[]>()
+  for (const map of maps) {
+    for (const [key, bucket] of map) {
+      const list = merged.get(key)
+      if (list) list.push(bucket)
+      else merged.set(key, [bucket])
+    }
+  }
+  return new Map(Array.from(merged, ([key, buckets]) => [key, mergeTtftBuckets(buckets)]))
+}
+
 export interface ModelDetailRow {
   key: string
   totals?: Totals
@@ -692,11 +894,12 @@ function csvField(value: string | number): string {
 
 /** Step-by-step export rows, oldest first, one line per counted step. */
 export function stepsToCsv(points: readonly StepPoint[]): string {
-  const lines = ["at,model,tokens,gen_ms,wait_ms,rate_tps,approx,long_wait,from_history,invisible"]
+  const lines = ["at,session,model,tokens,gen_ms,wait_ms,rate_tps,approx,long_wait,from_history,invisible"]
   for (const point of points) {
     lines.push(
       [
         new Date(point.at).toISOString(),
+        csvField(point.sessionID),
         csvField(point.model),
         point.tokens,
         Math.round(point.genMs),
@@ -730,6 +933,8 @@ export interface SessionSummary {
   cacheWrite?: number
   cacheInput?: number
   models: ReadonlyArray<{ key: string; rate: number; suffix: string; tokens: number; steps: number }>
+  /** Descendant (subagent) sessions aggregated into these numbers; 0/absent for a lone session. */
+  subagentCount?: number
   note?: string
 }
 
@@ -753,6 +958,13 @@ export function formatSessionSummary(summary: SessionSummary, lang: UiLang = "zh
           `- 已统计：${formatTokens(summary.tokens)} tok / ${formatDuration(summary.ms)} · ${summary.steps} 步`,
           `- 本会话运行：${bound}${formatDuration(summary.runTotalMs)}（模型调用 ${bound}${formatDuration(summary.runModelMs)}，工具调用 ${bound}${formatDuration(summary.runToolMs)}）`,
         ]
+  if (summary.subagentCount && summary.subagentCount > 0) {
+    lines.push(
+      lang === "en"
+        ? `- Includes ${summary.subagentCount} subagent session${summary.subagentCount === 1 ? "" : "s"} (descendants aggregated)`
+        : `- 含 ${summary.subagentCount} 个子会话（后代已汇总）`,
+    )
+  }
   if (summary.ttftMs !== undefined) {
     lines.push(
       lang === "en"

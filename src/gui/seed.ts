@@ -1,5 +1,8 @@
 import type { SessionMessageInfo } from "@opencode/client/promise"
+import type { MountedSession } from "@opencode/plugin/gui"
 import * as tracker from "./tracker"
+
+type Data = MountedSession["server"]["data"]
 
 /**
  * Seed run time and session-average steps from a transcript page. Shared by
@@ -62,5 +65,24 @@ export function seedTranscript(
 
     const produced = tokenCount(message.tokens.output) + (countReasoning ? tokenCount(message.tokens.reasoning) : 0)
     tracker.seedStep(serverID, sessionID, message.id, produced, message.time?.created ?? 0, end, message.model)
+  }
+}
+
+/**
+ * Seed the already-loaded transcript of every session in a family (the
+ * routed session plus its subagent descendants) into their own buckets.
+ * Members the client has not synced simply contribute no messages; the
+ * server backfill covers them.
+ */
+export function seedLoadedFamily(
+  data: Data,
+  serverID: string,
+  familyIDs: readonly string[],
+  countReasoning: boolean,
+) {
+  for (const sessionID of familyIDs) {
+    const messages = data.session.message.list(sessionID)
+    if (messages.length === 0) continue
+    tracker.batchSeeds(() => seedTranscript(messages, serverID, sessionID, countReasoning))
   }
 }

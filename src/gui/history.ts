@@ -11,6 +11,13 @@ export const MAX_HISTORY_PAGES = 10
 export const HISTORY_RETRY_MAX = 3
 /** One page read may legitimately be slow, but never hang the backfill forever. */
 export const HISTORY_PAGE_TIMEOUT_MS = 30_000
+/**
+ * How many descendant (subagent) sessions one family backfill discovers.
+ * Past this the read reports `partial`, keeping the `≥` bound visible
+ * instead of silently undercounting a session with very many subagents.
+ */
+export const MAX_DESCENDANTS = 128
+const SESSION_LIST_PAGE_LIMIT = 200
 const RETRY_BASE_MS = 30_000
 const RETRY_CAP_MS = 300_000
 
@@ -33,6 +40,87 @@ export function historyIncomplete(history: HistoryStatus, more: boolean): boolea
   if (history === "loading" || history === "failed") return true
   // idle: the read has not started yet; the client cursor is the best signal.
   return more
+}
+
+/**
+ * Merge the backfill states of a session family (parent + descendants) into
+ * the single status the UI shows. `complete` requires every member to be
+ * complete: a finished root with a not-yet-read descendant is still missing
+ * history, reported as `loading` until that member's read settles.
+ */
+export function aggregateHistoryStatus(statuses: readonly HistoryStatus[]): HistoryStatus {
+  if (statuses.length === 0) return "idle"
+  if (statuses.includes("failed")) return "failed"
+  if (statuses.includes("loading")) return "loading"
+  if (statuses.includes("partial")) return "partial"
+  if (statuses.every((status) => status === "complete")) return "complete"
+  if (statuses.includes("complete")) return "loading"
+  return "idle"
+}
+
+/**
+ * Discover a session and its descendants breadth-first through the server's
+ * parent-filtered session list. The store-side `family()` only knows sessions
+ * the client has synced, so the backfill asks the server directly; every
+ * parent link found is reported via `onParent` so live aggregation can use
+ * the same tree. `truncated` marks the descendant cap (or a stalled cursor).
+ */
+export async function fetchDescendantIDs(
+  client: OpenCodeClient | (() => OpenCodeClient),
+  rootID: string,
+  signal?: AbortSignal,
+  onParent?: (childID: string, parentID: string) => void,
+  cap: number = MAX_DESCENDANTS,
+): Promise<{ ids: string[]; truncated: boolean }> {
+  const ids = [rootID]
+  const visited = new Set(ids)
+  let truncated = false
+  const queue = [rootID]
+
+  while (queue.length > 0) {
+    if (signal?.aborted) throw new Error("aborted")
+    const current = queue.shift()!
+    let cursor: string | undefined
+
+    for (;;) {
+      if (signal?.aborted) throw new Error("aborted")
+      const currentClient = typeof client === "function" ? client() : client
+      const requestSignal = signal
+        ? AbortSignal.any([signal, AbortSignal.timeout(HISTORY_PAGE_TIMEOUT_MS)])
+        : AbortSignal.timeout(HISTORY_PAGE_TIMEOUT_MS)
+      const response = await currentClient.session.list(
+        {
+          parentID: current,
+          limit: SESSION_LIST_PAGE_LIMIT,
+          ...(cursor ? { cursor } : {}),
+        },
+        { signal: requestSignal },
+      )
+      if (requestSignal.aborted) throw new Error("aborted")
+
+      for (const info of response.data) {
+        onParent?.(info.id, current)
+        if (visited.has(info.id)) continue
+        if (ids.length - 1 >= cap) {
+          truncated = true
+          continue
+        }
+        visited.add(info.id)
+        ids.push(info.id)
+        queue.push(info.id)
+      }
+
+      const next = response.cursor.next ?? undefined
+      if (!next) break
+      if (next === cursor) {
+        truncated = true
+        break
+      }
+      cursor = next
+    }
+  }
+
+  return { ids, truncated }
 }
 
 /**
@@ -89,6 +177,51 @@ export async function fetchHistory(
   }
 
   return "partial"
+}
+
+export interface FamilyHistoryOptions {
+  /** Called for every parent link discovery finds (live aggregation tree). */
+  onParent?: (childID: string, parentID: string) => void
+  /** Called as each member's read settles its bucket status. */
+  onSessionResult?: (sessionID: string, result: BackfillResult) => void
+  /** Skip members whose history is already complete (late subagent catch-up). */
+  skip?: (sessionID: string) => boolean
+  /** Descendant cap for discovery; defaults to MAX_DESCENDANTS. */
+  cap?: number
+}
+
+/**
+ * Backfill a whole session family: discover descendants server-side, then
+ * page-read each member's transcript into its own bucket. The result is
+ * `partial` when discovery hit the cap or any member's read truncated, and
+ * `complete` only when the whole family was read. A failed member read
+ * reports `failed` for that member and rethrows, so the caller's retry
+ * budget covers the family just like a single-session read.
+ */
+export async function fetchFamilyHistory(
+  client: OpenCodeClient | (() => OpenCodeClient),
+  rootID: string,
+  seed: (sessionID: string, messages: readonly SessionMessageAssistant[]) => void,
+  signal?: AbortSignal,
+  options: FamilyHistoryOptions = {},
+): Promise<BackfillResult> {
+  const { ids, truncated } = await fetchDescendantIDs(client, rootID, signal, options.onParent, options.cap)
+
+  let partial = truncated
+  for (const id of ids) {
+    if (signal?.aborted) throw new Error("aborted")
+    if (options.skip?.(id)) continue
+    try {
+      const result = await fetchHistory(client, id, (messages) => seed(id, messages), signal)
+      options.onSessionResult?.(id, result)
+      if (result === "partial") partial = true
+    } catch (error) {
+      options.onSessionResult?.(id, "failed")
+      throw error
+    }
+  }
+
+  return partial ? "partial" : "complete"
 }
 
 const active = new Map<string, AbortController>()

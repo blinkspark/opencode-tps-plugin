@@ -1,6 +1,6 @@
 import { createRoot, createSignal, getOwner, runWithOwner, type Owner } from "solid-js"
 import type { MountedSession } from "@opencode/plugin/gui"
-import { abortBackfill, disposeBackfills, type HistoryStatus } from "./history"
+import { abortBackfill, aggregateHistoryStatus, disposeBackfills, type HistoryStatus } from "./history"
 import {
   DEFAULT_CHARS_PER_TOKEN,
   LONG_WAIT_MS,
@@ -12,6 +12,8 @@ import {
   clamp,
   insertSpan,
   measureStep,
+  mergeTtftBuckets,
+  mergeTtftByModel,
   modelKey,
   type ModelRef,
   type OpenSpan,
@@ -19,12 +21,15 @@ import {
   type Sample,
   type Span,
   type StepEntry,
+  unionRunInfos,
 } from "./metrics"
 
 type Data = MountedSession["server"]["data"]
 
 export interface TtftInfo {
   ms: number
+  /** When the step that produced this latency completed (event time). */
+  at: number
   approx: boolean
   longWait: boolean
   /** The step produced no text/reasoning, so this value is the previous one. */
@@ -81,6 +86,16 @@ export interface Snapshot {
   /** Per-model run-time intervals; tool spans use the model of their step. */
   models: readonly ModelSnapshot[]
   history: HistoryStatus
+  /**
+   * Live states of the running members merged into this snapshot. For a
+   * single-session snapshot this is `[live]` while running, else empty;
+   * family snapshots carry one entry per running descendant.
+   */
+  lives: readonly LiveState[]
+  /** Sessions merged into this snapshot, root first. */
+  familyIDs: readonly string[]
+  /** `familyIDs.length - 1`: how many descendant sessions were aggregated. */
+  descendantCount: number
 }
 
 interface ModelRuntime {
@@ -136,6 +151,16 @@ const MAX_SESSIONS = 32
 
 const sessions = new Map<string, SessionState>()
 
+/**
+ * Parent links per server: child sessionID → parent sessionID. Learned from
+ * `session.created` events and from backfill discovery; used to aggregate a
+ * session's subagent descendants into its snapshot (see `snapshotFamily`).
+ */
+const parents = new Map<string, Map<string, string>>()
+
+/** Last merged family snapshot per root, valid until the next bump. */
+const familyCache = new Map<string, { signature: string; version: number; snapshot: Snapshot }>()
+
 interface Attachment {
   data: Data
   unsubscribes: Array<() => void>
@@ -157,6 +182,9 @@ let disposeRoot: () => void = () => {}
 let readVersion: () => number = () => 0
 let bump: () => void = () => {}
 
+/** Monotonic bump counter; the family-snapshot cache keys on it. */
+let bumpCount = 0
+
 function initRoot() {
   if (rootAlive) return
   rootAlive = true
@@ -165,7 +193,10 @@ function initRoot() {
     owner = getOwner()
     const [version, setVersion] = createSignal(0)
     readVersion = version
-    bump = () => setVersion((value) => value + 1)
+    bump = () => {
+      bumpCount += 1
+      setVersion((value) => value + 1)
+    }
   })
 }
 
@@ -196,6 +227,8 @@ export function dispose() {
   disposeBackfills()
   for (const serverID of Array.from(attachments.keys())) detach(serverID)
   sessions.clear()
+  parents.clear()
+  familyCache.clear()
   owner = null
   // Drop the disposed signal accessors so version()/bump() stay safe no-ops
   // until the next attach/configure recreates the root.
@@ -213,6 +246,55 @@ export function dispose() {
 
 export function key(serverID: string, sessionID: string): string {
   return `${serverID}:${sessionID}`
+}
+
+/** Record a child→parent link (idempotent); bumps so mounted views re-read. */
+export function registerParent(serverID: string, childID: string, parentID: string) {
+  if (!childID || !parentID || childID === parentID) return
+  let links = parents.get(serverID)
+  if (!links) {
+    links = new Map()
+    parents.set(serverID, links)
+  }
+  if (links.get(childID) === parentID) return
+  links.set(childID, parentID)
+  bump()
+}
+
+/**
+ * Resolve the session family for aggregation: the root first, then any
+ * caller-known ids (the caller's own parent-link walk over the synced
+ * session list), then descendants found by walking the recorded parent
+ * links breadth-first. Duplicates and cycles are cut by the seen set.
+ */
+export function familyIDsOf(serverID: string, rootID: string, knownIDs?: readonly string[]): string[] {
+  const ids = [rootID]
+  const seen = new Set(ids)
+  const add = (id: string) => {
+    if (seen.has(id)) return false
+    seen.add(id)
+    ids.push(id)
+    return true
+  }
+  for (const id of knownIDs ?? []) add(id)
+
+  const links = parents.get(serverID)
+  if (links && links.size > 0) {
+    const children = new Map<string, string[]>()
+    for (const [child, parent] of links) {
+      const siblings = children.get(parent)
+      if (siblings) siblings.push(child)
+      else children.set(parent, [child])
+    }
+    const queue = [...ids]
+    while (queue.length > 0) {
+      const current = queue.shift()!
+      for (const child of children.get(current) ?? []) {
+        if (add(child)) queue.push(child)
+      }
+    }
+  }
+  return ids
 }
 
 /** Read without subscribing: the backfill effect must not loop on its own bump. */
@@ -268,6 +350,9 @@ const EMPTY: Snapshot = {
   run: EMPTY_RUN,
   models: [],
   history: "idle",
+  lives: [],
+  familyIDs: [],
+  descendantCount: 0,
 }
 
 function ensure(id: string): SessionState {
@@ -429,7 +514,7 @@ function recordTtft(state: SessionState, model: string | undefined, ms: number, 
 
 export function snapshot(serverID: string, sessionID: string): Snapshot {
   const state = sessions.get(key(serverID, sessionID))
-  if (!state) return EMPTY
+  if (!state) return { ...EMPTY, familyIDs: [sessionID] }
 
   // Reading a session counts as touching it for LRU purposes: the session on
   // screen must not become the eviction candidate just because it is quiet.
@@ -471,7 +556,113 @@ export function snapshot(serverID: string, sessionID: string): Snapshot {
       }
     }),
     history: state.history,
+    lives: state.running ? [state.live] : [],
+    familyIDs: [sessionID],
+    descendantCount: 0,
   }
+}
+
+/** Run intervals of one session, in the `RunInfo` shape snapshots expose. */
+function sessionRunInfo(state: SessionState): RunInfo {
+  return {
+    spans: state.runtime.spans,
+    totalMs: state.runtime.totalMs,
+    modelSpans: state.runtime.model,
+    modelMs: state.runtime.modelMs,
+    toolSpans: state.runtime.tool,
+    toolMs: state.runtime.toolMs,
+    open: Array.from(state.runtime.open.values()),
+    capped: state.runtime.capped,
+  }
+}
+
+/** Run intervals of one session attributed to one model. */
+function modelRunInfoOf(state: SessionState, model: string): RunInfo {
+  const runtime = state.runtime.byModel.get(model)
+  return {
+    spans: runtime?.spans ?? [],
+    totalMs: runtime?.totalMs ?? 0,
+    modelSpans: runtime?.model ?? [],
+    modelMs: runtime?.modelMs ?? 0,
+    toolSpans: runtime?.tool ?? [],
+    toolMs: runtime?.toolMs ?? 0,
+    open: Array.from(state.runtime.open.values()).filter((span) => span.model === model),
+    capped: 0,
+  }
+}
+
+/**
+ * Snapshot of a session aggregated with all its subagent descendants (the
+ * `knownIDs` from the client store, plus the recorded parent links). Storage
+ * stays per-session; only this read merges: entries are re-keyed and tagged
+ * with their owning session, run intervals are unioned across the family,
+ * TTFT picks the most recently completed step and sums the averages, and the
+ * history status is the family's aggregate. Results are cached until the
+ * next tracker bump, keyed by the resolved family signature.
+ */
+export function snapshotFamily(serverID: string, rootID: string, knownIDs?: readonly string[]): Snapshot {
+  const ids = familyIDsOf(serverID, rootID, knownIDs)
+  const cacheKey = key(serverID, rootID)
+  const signature = ids.join("\n")
+  const cached = familyCache.get(cacheKey)
+  if (cached && cached.signature === signature && cached.version === bumpCount) return cached.snapshot
+
+  const states = ids.map((id) => sessions.get(key(serverID, id)))
+  // Reading a family counts as touching every member for LRU purposes.
+  for (const state of states) {
+    if (state) state.touched = Date.now()
+  }
+  const present = states.filter((state): state is SessionState => state !== undefined)
+
+  const entries = new Map<string, StepEntry>()
+  for (let index = 0; index < ids.length; index += 1) {
+    const state = states[index]
+    if (!state) continue
+    const sessionID = ids[index]!
+    for (const entry of state.entries.values()) {
+      entries.set(`${sessionID}:${entry.id}`, { ...entry, sessionID })
+    }
+  }
+
+  const runningStates = present.filter((state) => state.running)
+  let primaryLive = states[0]?.live ?? freshLive()
+  for (const state of runningStates) {
+    if (state.live.startedAt > 0 && (primaryLive.startedAt === 0 || state.live.startedAt < primaryLive.startedAt)) {
+      primaryLive = state.live
+    }
+  }
+
+  let ttft: TtftInfo | undefined
+  for (const state of present) {
+    if (state.ttft && (!ttft || state.ttft.at >= ttft.at)) ttft = state.ttft
+  }
+
+  const modelRuns = new Map<string, RunInfo[]>()
+  for (const state of present) {
+    for (const model of modelKeys(state)) {
+      const list = modelRuns.get(model)
+      const run = modelRunInfoOf(state, model)
+      if (list) list.push(run)
+      else modelRuns.set(model, [run])
+    }
+  }
+
+  const merged: Snapshot = {
+    running: runningStates.length > 0,
+    live: primaryLive,
+    entries,
+    ttft,
+    ttftAverage: mergeTtftBuckets(present.map((state) => state.ttftAverage)),
+    ttftByModel: mergeTtftByModel(present.map((state) => state.ttftByModel)),
+    run: unionRunInfos(present.map(sessionRunInfo)),
+    models: Array.from(modelRuns, ([model, runs]) => ({ key: model, run: unionRunInfos(runs) })),
+    history: aggregateHistoryStatus(states.map((state) => state?.history ?? "idle")),
+    lives: runningStates.map((state) => state.live),
+    familyIDs: ids,
+    descendantCount: ids.length - 1,
+  }
+  familyCache.set(cacheKey, { signature, version: bumpCount, snapshot: merged })
+  return merged
 }
 
 /** Seed a step from the loaded transcript. Full-step timing is all it has. */
@@ -926,6 +1117,7 @@ function finish(
         const longWait = ms > LONG_WAIT_MS
         state.ttft = {
           ms,
+          at: end,
           approx: hiddenReasoning,
           longWait,
           stale: false,
@@ -1085,6 +1277,11 @@ export function attach(data: Data, serverID: string) {
   }) as typeof data.on
 
   const register = () => {
+    // Subagent sessions are created as children of the calling session; the
+    // link lets a parent's snapshot aggregate the child's stats.
+    on("session.created", (event) => {
+      registerParent(serverID, event.data.sessionID, event.data.parentID ?? "")
+    })
     on("session.step.started", (event) => {
       begin(
         serverID,

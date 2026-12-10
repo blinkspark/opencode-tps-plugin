@@ -9,11 +9,15 @@ import {
   formatRate,
   formatSeconds,
   formatTokens,
+  collectFamily,
+  familyFirstOutputAt,
+  familyLiveRate,
+  familyLiveTokens,
+  familyStartedAt,
   formatSessionSummary,
   groupTotalsByModel,
   groupTtftByModel,
   latestStep,
-  liveRate,
   liveRowStatus,
   mergeModelDetails,
   modelLabel,
@@ -21,6 +25,7 @@ import {
   rateOf,
   ringStroke,
   runtimeWithOpen,
+  sumTokenUsage,
   sparklinePoints,
   stepBars,
   stepSeries,
@@ -31,7 +36,7 @@ import {
   type SessionSummary,
   type UiLang,
 } from "./metrics"
-import { seedTranscript } from "./seed"
+import { seedLoadedFamily } from "./seed"
 import * as tracker from "./tracker"
 
 export const TPS_PANEL_ID = "tps-details"
@@ -82,6 +87,23 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
       : history === "partial"
         ? ctx.t("history.partial")
         : ctx.t("history.loading")
+  // Panels aggregate the routed session with all its subagent descendants.
+  // Membership comes from the synced session list's parent links (the
+  // store's `family()` is root-wide and would include siblings when a
+  // subagent session is routed) plus the tracker's recorded links.
+  const familyIDs = () =>
+    tracker.familyIDsOf(
+      props.session.server.id,
+      props.session.id,
+      collectFamily(props.session.id, props.session.server.data.session.list()).ids,
+    )
+  const liveModelsLine = (state: tracker.Snapshot) => {
+    const models = [...new Set(state.lives.map((live) => live.model).filter((model): model is string => Boolean(model)))]
+    if (models.length === 0) return undefined
+    if (models.length === 1) return ctx.t("metric.model", { model: modelLabel(models[0], lang()) })
+    return ctx.t("metric.currentModels", { models: models.map((model) => modelLabel(model, lang())).join(", ") })
+  }
+  const shortSession = (sessionID: string) => (sessionID.length > 14 ? `${sessionID.slice(0, 14)}…` : sessionID)
   const formatClock = (at: number): string =>
     new Date(at).toLocaleString(ctx.locale.locale(), {
       month: "2-digit",
@@ -107,17 +129,13 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
     tracker.attach(props.session.server.data, props.session.server.id)
   })
   createEffect(() => {
-    const data = props.session.server.data
-    const serverID = props.session.server.id
-    const sessionID = props.session.id
-    const messages = data.session.message.list(sessionID)
-    tracker.batchSeeds(() => seedTranscript(messages, serverID, sessionID, props.countReasoning))
+    seedLoadedFamily(props.session.server.data, props.session.server.id, familyIDs(), props.countReasoning)
   })
 
   const snapshot = createMemo(() => {
     tracker.version()
     tick()
-    return tracker.snapshot(props.session.server.id, props.session.id)
+    return tracker.snapshotFamily(props.session.server.id, props.session.id, familyIDs())
   })
 
   // Elapsed counters only need the 200ms tick while this panel is on screen
@@ -156,7 +174,8 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
 
   const incomplete = createMemo(() => {
     const state = snapshot()
-    const more = props.session.server.data.session.message.more(props.session.id)
+    const data = props.session.server.data
+    const more = state.familyIDs.some((id) => data.session.message.more(id))
     return historyIncomplete(state.history, more)
   })
 
@@ -164,12 +183,12 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
     tracker.version()
     const data = props.session.server.data
     if (data.session.missing(props.session.id)) return undefined
-    const tokens = data.session.get(props.session.id)?.tokens
-    if (!tokens?.cache) return undefined
-    const count = (value: number) => (Number.isFinite(value) ? Math.max(0, value) : 0)
-    const read = count(tokens.cache.read)
-    const write = count(tokens.cache.write)
-    const input = count(tokens.input)
+    // Cache fields are per-session; sum the family before computing the rate.
+    const summed = sumTokenUsage(
+      snapshot().familyIDs.map((id) => (data.session.missing(id) ? undefined : data.session.get(id)?.tokens)),
+    )
+    if (!summed) return undefined
+    const { read, write, input } = summed
     const total = input + read + write
     if (total <= 0) return undefined
     return { read, write, input, rate: clamp(read / total, 0, 1) }
@@ -183,37 +202,38 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
     // when the live window is empty the live row reports its status instead
     // of substituting the previous step's rate.
     const done = latestStep(state.entries.values())
-    const liveRateValue = state.running
-      ? liveRate(state.live.samples, state.live.firstCountedAt, state.live.ratio, Date.now())
-      : undefined
+    const liveRateValue = state.running ? familyLiveRate(state.lives, Date.now()) : undefined
     const liveStatus = liveRowStatus({
       running: state.running,
       rate: liveRateValue,
-      firstOutputAt: state.live.firstOutputAt,
+      firstOutputAt: familyFirstOutputAt(state.lives),
     })
     if (liveStatus === "live" && liveRateValue !== undefined) {
-      const elapsed = state.live.startedAt > 0 ? Math.max(0, Date.now() - state.live.startedAt) / 1_000 : 0
+      const startedAt = familyStartedAt(state.lives)
+      const elapsed = startedAt > 0 ? Math.max(0, Date.now() - startedAt) / 1_000 : 0
       facts.push({
         label: ctx.t("fact.liveLabel"),
         value: `~${formatRate(liveRateValue)} tok/s`,
         live: true,
         note: [
           ctx.t("fact.liveLine", {
-            tokens: formatTokens((state.live.stepChars + state.live.toolChars) / state.live.ratio),
+            tokens: formatTokens(familyLiveTokens(state.lives)),
             elapsed: elapsed.toFixed(1),
           }),
-          state.live.model ? ctx.t("metric.model", { model: modelLabel(state.live.model, lang()) }) : undefined,
+          liveModelsLine(state),
+          state.descendantCount > 0 ? ctx.plural("badge.includesSubagents", state.descendantCount) : undefined,
         ]
           .filter((line): line is string => Boolean(line))
           .join(noteJoin()),
       })
     } else if (liveStatus === "waiting-first-token") {
-      const elapsed = state.live.startedAt > 0 ? Math.max(0, Date.now() - state.live.startedAt) / 1_000 : 0
+      const startedAt = familyStartedAt(state.lives)
+      const elapsed = startedAt > 0 ? Math.max(0, Date.now() - startedAt) / 1_000 : 0
       facts.push({
         label: ctx.t("fact.liveLabel"),
         value: "—",
         note:
-          state.live.startedAt > 0
+          startedAt > 0
             ? ctx.t("fact.waitingElapsed", { elapsed: elapsed.toFixed(1) })
             : ctx.t("fact.waitingFirst"),
       })
@@ -270,6 +290,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
           }),
         )
       }
+      if (state.descendantCount > 0) notes.push(ctx.plural("badge.includesSubagents", state.descendantCount))
       if (total.approxMs > 0) notes.push(ctx.t("fact.partialApprox"))
       if (incomplete()) notes.push(historyNoteText(state.history))
       const sessionFact: Fact = {
@@ -426,6 +447,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
       cacheRead: cache?.read,
       cacheWrite: cache?.write,
       cacheInput: cache?.input,
+      subagentCount: state.descendantCount,
       models: grouped().map((item) => ({
         key: item.key,
         rate: rateOf(item.totals.tokens, item.totals.ms),
@@ -689,6 +711,11 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
             <div class="opencode-tps-panel-step">
               <span class="opencode-tps-panel-step-time">{formatClock(point.at)}</span>
               <span class="opencode-tps-panel-step-model">{modelLabel(point.model, lang())}</span>
+              <Show when={snapshot().descendantCount > 0 && point.sessionID}>
+                <span class="opencode-tps-panel-step-session" title={point.sessionID}>
+                  {shortSession(point.sessionID)}
+                </span>
+              </Show>
               <span class="opencode-tps-panel-step-main">
                 {point.approx ? "~" : ""}
                 {formatRate(point.rate)} tok/s · {formatTokens(point.tokens)} tok · {formatSeconds(point.genMs)}

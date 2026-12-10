@@ -138,6 +138,8 @@ dist/gui-experimental.cjs    build output (the GUI part must be a single CJS fil
 
 Per-model rows appear only when a session used more than one model. Steps without model data are grouped as `unknown` (shown as 未知模型). Tool events carry no model, so their run time is attributed to the step that called them, even if the tool finishes after that step.
 
+**Subagent aggregation**: statistics are aggregated per session family. A parent session includes all descendant (subagent) sessions: steps (session average, charts, step list and CSV with a session column), run-time intervals (unioned across the family, so parallel subagents count wall-clock once), TTFT (the latest completed step wins; averages are summed), live TPS (all running members contribute) and cache tokens (summed across the family). Opening a subagent session shows that subagent's own subtree only. History backfill recursively discovers descendants through the parent-filtered session list, capped at 128 descendants; past the cap the read stays `partial` with the `≥` bound.
+
 `tokens.input` is uncached input, so the denominator adds `cache.read` and `cache.write` back. The cache rate is **cumulative for the session** and follows session switches; the first request is usually 0%.
 
 The generation window prefers `session.step.streamed` (the moment the stream ends) and covers `session.tool.input.started` / `.ended`, because tool-argument tokens also count toward `tokens.output` and the runner does not publish `tool.input.delta`.
@@ -177,6 +179,7 @@ The session average (the second number) likewise counts only successfully comple
 - Panel and tooltip copy follows the app language (English/Chinese); the visible labels are language-neutral numbers and units.
 - Per-model breakdown depends on the model field on events and messages; steps without it are grouped as unknown. Tool events have no model, so their time is attributed to the requesting step — an approximation if models switch during a long tool call. Sessions using only one model show no breakdown.
 - Cache hit rate depends on server-reported cumulative session tokens; the segment is hidden when the model or platform does not return cache fields, and it cannot be attributed to individual models.
+- Subagent aggregation discovers at most 128 descendant sessions during history backfill (live events are not capped); beyond that the totals keep the `≥` / partial-history note. A committed revert of the parent clears only the parent's own bucket; descendant sessions keep their statistics.
 - Only works in OpenCode Desktop; the TUI does not load the GUI part.
 - The GUI plugin API is experimental (`gui-experimental`); the plugin targets the Desktop `2.2.5` API (dependency pinned to `2.2.5`) and may need updates after a major OpenCode upgrade.
 - With a remote server, clock skew between client and server affects live estimates (final values are unaffected).
@@ -315,6 +318,8 @@ dist/gui-experimental.cjs    构建产物（GUI 部分必须是单个 CJS 文件
 
 只有会话用过多个模型时才显示分模型行。没有模型数据的 step 归入 `unknown`（显示为“未知模型”）。工具事件不带模型，因此其运行时间归属发起调用的 step，即使工具在该 step 结束后才完成。
 
+**subagent 聚合**：统计按会话家族汇总。父会话包含全部后代（subagent）会话：steps（会话平均、图表、步数列表与 CSV 含 session 列）、运行时间区间（家族并集，并行 subagent 只算一次墙钟）、TTFT（以最近完成的 step 为准，平均求和）、实时 TPS（所有运行中成员共同贡献）与缓存 token（家族求和）。打开 subagent 会话时只看它自己的子树。历史回填通过按 parent 过滤的会话列表递归发现后代，上限 128 个；超出时保持 partial 与 `≥` 下界标记。
+
 `tokens.input` 是非缓存输入，所以分母要把 `cache.read` 和 `cache.write` 加回来。缓存率是**会话累计**，切换会话会跟着变；首次请求通常是 0%。
 
 生成窗口优先使用 `session.step.streamed`（stream 结束时刻），并覆盖 `session.tool.input.started` / `.ended`，因为工具参数的 token 也计入 `tokens.output`，但 runner 不会发布 `tool.input.delta`。
@@ -354,6 +359,7 @@ TTFT 主显示**上一轮**（最近一个**成功完成**且产出 text / reaso
 - 面板与提示文案跟随应用语言（English/中文）；可见标签是语言无关的数字与单位。
 - 分模型统计依赖事件与消息里的 model 字段，缺失时归入“未知模型”；工具事件不带模型，其耗时归属发起调用的 step——长时间工具调用期间切换模型时会是近似值。只用一个模型的会话不显示分模型明细。
 - 缓存命中率依赖服务端上报的会话累计 token；模型或平台不返回 cache 字段时该段不显示，且无法按模型拆分。
+- subagent 聚合的历史回填最多发现 128 个后代会话（实时事件不限）；超出时统计保留 `≥` / 部分历史提示。父会话提交回退只清除父会话自己的桶，后代会话的统计保留。
 - 只作用于 OpenCode Desktop；TUI 不加载 GUI 部分。
 - GUI 插件 API 目前是实验性的（`gui-experimental`），插件按 Desktop `2.2.5` 的 API 开发（依赖锁定 `2.2.5`），OpenCode 大版本升级后可能需要适配。
 - 远程 server 场景下，客户端与服务器时钟偏差会影响实时估算（最终值不受影响）。

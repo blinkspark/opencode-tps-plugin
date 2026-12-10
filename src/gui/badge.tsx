@@ -4,12 +4,12 @@ import { tpsPanelKey } from "./detail-panel"
 import {
   HISTORY_RETRY_MAX,
   backfillOnce,
-  fetchHistory,
+  fetchFamilyHistory,
   historyIncomplete,
   historyRetryDelay,
   type HistoryStatus,
 } from "./history"
-import { seedTranscript } from "./seed"
+import { seedLoadedFamily, seedTranscript } from "./seed"
 import * as tracker from "./tracker"
 import {
   LONG_WAIT_MS,
@@ -21,13 +21,17 @@ import {
   formatRate,
   formatSeconds,
   formatTokens,
+  collectFamily,
+  familyLiveRate,
+  familyLiveTokens,
+  familyStartedAt,
   groupTotalsByModel,
   hasMultipleModels,
   latestStep,
-  liveRate,
   modelLabel,
   rateOf,
   runtimeWithOpen,
+  sumTokenUsage,
   totalsOf,
   trackOf,
   uiLangFromLocale,
@@ -93,6 +97,29 @@ export function TpsBadge(props: TpsBadgeProps) {
       : history === "partial"
         ? ctx.t("history.partial")
         : ctx.t("history.loading")
+  // Statistics aggregate the routed session with all its subagent
+  // descendants. The member set is resolved from the synced session list's
+  // parent links (the store's own `family()` returns the root's whole
+  // subtree, which would wrongly pull in siblings when a subagent session
+  // itself is routed) plus the tracker's recorded links for sessions the
+  // client has not synced yet.
+  const familyIDs = () =>
+    tracker.familyIDsOf(
+      props.session.server.id,
+      props.session.id,
+      collectFamily(props.session.id, props.session.server.data.session.list()).ids,
+    )
+  const famState = () => tracker.snapshotFamily(props.session.server.id, props.session.id, familyIDs())
+  const subagentsLine = (state: tracker.Snapshot) =>
+    state.descendantCount > 0 ? ctx.plural("badge.includesSubagents", state.descendantCount) : undefined
+  const liveModelLine = (state: tracker.Snapshot) => {
+    const models = [...new Set(state.lives.map((live) => live.model).filter((model): model is string => Boolean(model)))]
+    if (models.length === 0) return undefined
+    if (models.length === 1) return ctx.t("metric.currentModel", { model: modelLabel(models[0], lang()) })
+    return ctx.t("metric.currentModels", { models: models.map((model) => modelLabel(model, lang())).join(", ") })
+  }
+  const familyMore = (state: tracker.Snapshot) =>
+    state.familyIDs.some((id) => props.session.server.data.session.message.more(id))
   const [tick, setTick] = createSignal(0)
   let retryTimer: ReturnType<typeof setTimeout> | undefined
   let retrySession = ""
@@ -106,14 +133,11 @@ export function TpsBadge(props: TpsBadgeProps) {
     tracker.attach(props.session.server.data, props.session.server.id)
   })
 
-  // Seed from the transcript already loaded in the client. Older history is
-  // fetched below; both go through the shared seeding routine.
+  // Seed from the transcripts already loaded in the client, for the routed
+  // session and each subagent descendant. Older history is fetched below;
+  // both go through the shared seeding routine.
   createEffect(() => {
-    const data = props.session.server.data
-    const serverID = props.session.server.id
-    const sessionID = props.session.id
-    const messages = data.session.message.list(sessionID)
-    tracker.batchSeeds(() => seedTranscript(messages, serverID, sessionID, props.countReasoning))
+    seedLoadedFamily(props.session.server.data, props.session.server.id, familyIDs(), props.countReasoning)
   })
 
   // Ask the server for the older assistant messages as well. This uses the raw
@@ -157,18 +181,30 @@ export function TpsBadge(props: TpsBadgeProps) {
       return
     }
 
-    if (status !== "idle") return
+    // Family backfill: the routed session plus every subagent descendant.
+    // Members already complete are skipped inside the read; a subagent
+    // created later enters with an idle bucket and is caught here on the
+    // next version bump, without redoing the finished members.
+    const fam = familyIDs()
+    const needsBackfill = fam.some((id) => tracker.historyStatus(serverID, id) === "idle")
+    if (!needsBackfill) return
 
     void backfillOnce(tracker.key(serverID, sessionID), async (signal) => {
       tracker.setHistory(serverID, sessionID, "loading")
       try {
-        const result = await fetchHistory(
+        const result = await fetchFamilyHistory(
           // Re-read per page: a server restart swaps clients under this id.
           () => props.session.server.client,
           sessionID,
-          (messages) =>
-            tracker.batchSeeds(() => seedTranscript(messages, serverID, sessionID, props.countReasoning)),
+          (memberID, messages) =>
+            tracker.batchSeeds(() => seedTranscript(messages, serverID, memberID, props.countReasoning)),
           signal,
+          {
+            onParent: (childID, parentID) => tracker.registerParent(serverID, childID, parentID),
+            onSessionResult: (memberID, memberResult) =>
+              tracker.setHistory(serverID, memberID, memberResult),
+            skip: (memberID) => tracker.historyStatus(serverID, memberID) === "complete",
+          },
         )
         // A revert or teardown may have aborted this read after the last page
         // resolved; never overwrite the replacement run's status.
@@ -188,14 +224,14 @@ export function TpsBadge(props: TpsBadgeProps) {
 
   const running = createMemo(() => {
     tracker.version()
-    return tracker.snapshot(props.session.server.id, props.session.id).running
+    return famState().running
   })
 
   // Tool execution (and a long first-token wait) is run time even though no
   // step is streaming, so the title has to keep ticking then as well.
   const runActive = createMemo(() => {
     tracker.version()
-    return tracker.snapshot(props.session.server.id, props.session.id).run.open.length > 0
+    return famState().run.open.length > 0
   })
 
   createEffect(() => {
@@ -209,7 +245,7 @@ export function TpsBadge(props: TpsBadgeProps) {
     tracker.version()
     tick()
 
-    const state = tracker.snapshot(props.session.server.id, props.session.id)
+    const state = famState()
     const done = latestStep(state.entries.values())
     const lastTps = done ? rateOf(done.tokens, done.genMs) : undefined
     const lastPrefix = done?.approx ? "~" : ""
@@ -238,21 +274,21 @@ export function TpsBadge(props: TpsBadgeProps) {
       : undefined
 
     if (state.running) {
-      const rate = liveRate(state.live.samples, state.live.firstCountedAt, state.live.ratio, Date.now())
+      const rate = familyLiveRate(state.lives, Date.now())
 
       if (rate !== undefined) {
-        const elapsed = state.live.startedAt > 0 ? Math.max(0, Date.now() - state.live.startedAt) / 1_000 : 0
+        const startedAt = familyStartedAt(state.lives)
+        const elapsed = startedAt > 0 ? Math.max(0, Date.now() - startedAt) / 1_000 : 0
         return {
           name: ctx.t("metric.liveName"),
           label: `~${formatRate(rate)}${props.compact ? "" : " tok/s"}`,
           title: [
             ctx.t("badge.currentLine", {
-              tokens: formatTokens((state.live.stepChars + state.live.toolChars) / state.live.ratio),
+              tokens: formatTokens(familyLiveTokens(state.lives)),
               elapsed: elapsed.toFixed(1),
             }),
-            state.live.model
-              ? ctx.t("metric.currentModel", { model: modelLabel(state.live.model, lang()) })
-              : undefined,
+            liveModelLine(state),
+            subagentsLine(state),
             lastDetail,
           ]
             .filter((line): line is string => Boolean(line))
@@ -269,9 +305,8 @@ export function TpsBadge(props: TpsBadgeProps) {
           label: lastLabel!,
           title: [
             ctx.t("badge.liveUnavailable"),
-            state.live.model
-              ? ctx.t("metric.currentModel", { model: modelLabel(state.live.model, lang()) })
-              : undefined,
+            liveModelLine(state),
+            subagentsLine(state),
             lastDetail!,
           ]
             .filter((line): line is string => Boolean(line))
@@ -304,13 +339,13 @@ export function TpsBadge(props: TpsBadgeProps) {
     // No tick(): totals only change on tracker events, never with the clock.
     tracker.version()
 
-    const state = tracker.snapshot(props.session.server.id, props.session.id)
+    const state = famState()
     const totals = totalsOf(state.entries.values())
     if (totals.steps === 0) return undefined
 
     const suffix = totals.approxMs > totals.ms / 2 ? "~" : ""
     const tps = rateOf(totals.tokens, totals.ms)
-    const more = props.session.server.data.session.message.more(props.session.id)
+    const more = familyMore(state)
     const incomplete = historyIncomplete(state.history, more)
 
     const lines = [
@@ -320,6 +355,8 @@ export function TpsBadge(props: TpsBadgeProps) {
         duration: formatDuration(totals.ms),
       }),
     ]
+    const subLine = subagentsLine(state)
+    if (subLine) lines.push(subLine)
     const excludedWait = Math.max(0, totals.waitMs - totals.invisibleWaitMs)
     if (totals.longWaitSteps > 0 && excludedWait > 0) {
       lines.push(
@@ -373,14 +410,14 @@ export function TpsBadge(props: TpsBadgeProps) {
     tracker.version()
     tick()
 
-    const state = tracker.snapshot(props.session.server.id, props.session.id)
+    const state = famState()
     const now = Date.now()
     const total = runtimeWithOpen(state.run, now)
     if (total <= 0) return undefined
 
     const model = runtimeWithOpen(trackOf(state.run, "model"), now)
     const tool = runtimeWithOpen(trackOf(state.run, "tool"), now)
-    const more = props.session.server.data.session.message.more(props.session.id)
+    const more = familyMore(state)
     const incomplete = historyIncomplete(state.history, more)
     const bound = incomplete ? "≥" : ""
 
@@ -389,6 +426,9 @@ export function TpsBadge(props: TpsBadgeProps) {
       ctx.t("badge.modelCalls", { bound, duration: formatDuration(model) }),
       ctx.t("badge.toolCalls", { bound, duration: formatDuration(tool) }),
     ]
+
+    const subLine = subagentsLine(state)
+    if (subLine) lines.push(subLine)
 
     // Model and tool windows normally only touch; a longer overlap means they
     // ran at the same time, so the rows can add up to more than the union.
@@ -438,7 +478,7 @@ export function TpsBadge(props: TpsBadgeProps) {
     tracker.version()
     tick()
 
-    const state = tracker.snapshot(props.session.server.id, props.session.id)
+    const state = famState()
     const average = state.ttftAverage
     const averageLine =
       average.steps > 0
@@ -551,21 +591,20 @@ export function TpsBadge(props: TpsBadgeProps) {
     const data = props.session.server.data
     if (data.session.missing(props.session.id)) return undefined
 
-    const tokens = data.session.get(props.session.id)?.tokens
-    if (!tokens?.cache) return undefined
+    // Cache fields are reported per session; sum the whole family (parent +
+    // subagent descendants) before computing the rate.
+    const summed = sumTokenUsage(
+      famState().familyIDs.map((id) => (data.session.missing(id) ? undefined : data.session.get(id)?.tokens)),
+    )
+    if (!summed) return undefined
 
-    // Missing fields on older payloads must read as 0 (and hide the segment
-    // below), not NaN: Math.max(0, undefined) is NaN and NaN <= 0 is false.
-    const count = (value: number) => (Number.isFinite(value) ? Math.max(0, value) : 0)
-    const read = count(tokens.cache.read)
-    const write = count(tokens.cache.write)
-    const input = count(tokens.input)
+    const { read, write, input } = summed
     const total = input + read + write
     if (total <= 0) return undefined
 
     const rate = clamp(read / total, 0, 1)
     const percent = formatPercent(rate)
-    const state = tracker.snapshot(props.session.server.id, props.session.id)
+    const state = famState()
     const multiModel = hasMultipleModels(state.entries.values())
     return {
       name: ctx.t("metric.cacheName"),

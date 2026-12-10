@@ -184,6 +184,12 @@
   white-space: nowrap;
 }
 
+.opencode-tps-panel-step-session {
+  opacity: 0.55;
+  font-family: ui-monospace, monospace;
+  white-space: nowrap;
+}
+
 .opencode-tps-panel-step-wait {
   opacity: 0.65;
 }

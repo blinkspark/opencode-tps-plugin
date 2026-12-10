@@ -19,6 +19,11 @@ const {
   LONG_WAIT_MS,
   TOOL_RUN_CAP_MS,
   UNKNOWN_MODEL,
+  collectFamily,
+  familyFirstOutputAt,
+  familyLiveRate,
+  familyLiveTokens,
+  familyStartedAt,
   formatCompactDuration,
   formatDuration,
   formatRate,
@@ -32,6 +37,8 @@ const {
   liveRowStatus,
   measureStep,
   mergeModelDetails,
+  mergeTtftBuckets,
+  mergeTtftByModel,
   modelKey,
   modelLabel,
   modelRunRows,
@@ -42,9 +49,11 @@ const {
   stepBars,
   stepSeries,
   stepsToCsv,
+  sumTokenUsage,
   totalsOf,
   trackOf,
   uiLangFromLocale,
+  unionRunInfos,
 } = await import(pathToFileURL(metricsPath).href)
 const { guiCatalog } = await import(pathToFileURL(join(repoRoot, "src/gui/i18n.ts")).href)
 
@@ -1644,11 +1653,11 @@ const csv = stepsToCsv(
     },
   ]),
 )
-assert.ok(csv.startsWith("at,model,tokens,gen_ms,wait_ms,rate_tps,approx,long_wait,from_history,invisible\n"))
+assert.ok(csv.startsWith("at,session,model,tokens,gen_ms,wait_ms,rate_tps,approx,long_wait,from_history,invisible\n"))
 assert.ok(csv.includes('"p/m,""x"""'), "commas and quotes in model keys are CSV-escaped")
 assert.ok(csv.includes("1970-01-01T00:00:00.000Z"), "timestamps are ISO instants")
 assert.ok(csv.endsWith("100,1000,0,100,~,long-wait,,\n"), "flags ride in their own columns")
-assert.equal(stepsToCsv([]), "at,model,tokens,gen_ms,wait_ms,rate_tps,approx,long_wait,from_history,invisible\n")
+assert.equal(stepsToCsv([]), "at,session,model,tokens,gen_ms,wait_ms,rate_tps,approx,long_wait,from_history,invisible\n")
 
 const summaryText = formatSessionSummary({
   avgSuffix: "~",
@@ -1807,5 +1816,364 @@ assert.ok(enSummary.includes("Cache hit rate: 87%"))
 assert.ok(enSummary.includes("Unknown model: ~10 tok/s"), "per-model rows use the English label")
 assert.ok(!/[\u4e00-\u9fff]/.test(enSummary), "English summary has no Chinese remnants")
 console.log("bilingual copy assertions passed.")
+
+// ---- 14. Subagent families: discovery, aggregation, recursive backfill -----
+const famInfos = [
+  { id: "r", parentID: undefined },
+  { id: "a", parentID: "r" },
+  { id: "b", parentID: "r" },
+  { id: "c", parentID: "a" },
+  { id: "x", parentID: "y" },
+  { id: "y", parentID: "x" },
+  { id: "s", parentID: "s" },
+]
+assert.deepEqual(collectFamily("r", famInfos).ids, ["r", "a", "b", "c"], "BFS: root, children, grandchildren")
+assert.equal(collectFamily("r", famInfos).truncated, false)
+const cappedFam = collectFamily("r", famInfos, 2)
+assert.deepEqual(cappedFam.ids, ["r", "a", "b"], "the root does not count against the descendant cap")
+assert.equal(cappedFam.truncated, true, "hitting the cap is reported, not silent")
+assert.deepEqual(
+  collectFamily("r", [
+    { id: "r", parentID: "r" },
+    { id: "a", parentID: "r" },
+    { id: "b", parentID: "a" },
+  ]).ids,
+  ["r", "a", "b"],
+  "a self-parented root does not wedge the walk",
+)
+assert.deepEqual(collectFamily("ghost", famInfos).ids, ["ghost"], "an unknown root is its own family")
+
+const emptyRun = { spans: [], totalMs: 0, modelSpans: [], modelMs: 0, toolSpans: [], toolMs: 0, open: [], capped: 0 }
+const unioned = unionRunInfos([
+  {
+    ...emptyRun,
+    spans: [{ start: 0, end: 10_000 }],
+    totalMs: 10_000,
+    toolSpans: [{ start: 0, end: 10_000 }],
+    toolMs: 10_000,
+    capped: 1,
+  },
+  {
+    ...emptyRun,
+    spans: [{ start: 2_000, end: 8_000 }],
+    totalMs: 6_000,
+    modelSpans: [{ start: 2_000, end: 8_000 }],
+    modelMs: 6_000,
+    open: [{ start: 9_000, tool: false }],
+  },
+])
+assert.equal(unioned.totalMs, 10_000, "the parent task wait and the child span overlap-dedupe in the total")
+assert.equal(unioned.modelMs, 6_000, "model track unions separately")
+assert.equal(unioned.toolMs, 10_000)
+assert.equal(unioned.capped, 1)
+assert.equal(unioned.open.length, 1, "open intervals carry over for the ticked read")
+const parallel = unionRunInfos([
+  { ...emptyRun, spans: [{ start: 0, end: 5_000 }], totalMs: 5_000 },
+  { ...emptyRun, spans: [{ start: 3_000, end: 9_000 }], totalMs: 6_000 },
+])
+assert.equal(parallel.totalMs, 9_000, "parallel subagents count wall-clock once (union)")
+
+assert.deepEqual(
+  mergeTtftBuckets([
+    { totalMs: 1_000, steps: 2, longWaitSteps: 1 },
+    { totalMs: 500, steps: 1, longWaitSteps: 0 },
+  ]),
+  { totalMs: 1_500, steps: 3, longWaitSteps: 1 },
+)
+const mergedTtftByModel = mergeTtftByModel([
+  new Map([["p/a", { totalMs: 1_000, steps: 2, longWaitSteps: 0 }]]),
+  new Map([
+    ["p/a", { totalMs: 500, steps: 1, longWaitSteps: 1 }],
+    ["p/b", { totalMs: 200, steps: 1, longWaitSteps: 0 }],
+  ]),
+])
+assert.deepEqual(mergedTtftByModel.get("p/a"), { totalMs: 1_500, steps: 3, longWaitSteps: 1 })
+assert.deepEqual(mergedTtftByModel.get("p/b"), { totalMs: 200, steps: 1, longWaitSteps: 0 })
+
+const liveA = {
+  samples: [
+    { at: 9_000, chars: 400 },
+    { at: 9_500, chars: 400 },
+  ],
+  firstCountedAt: 9_000,
+  ratio: 4,
+  stepChars: 400,
+  toolChars: 400,
+  startedAt: 8_000,
+  firstOutputAt: 9_000,
+}
+const liveB = {
+  samples: [{ at: 9_800, chars: 800 }],
+  firstCountedAt: 9_800,
+  ratio: 8,
+  stepChars: 800,
+  toolChars: 0,
+  startedAt: 9_500,
+  firstOutputAt: 0,
+}
+assert.equal(familyLiveRate([liveA, liveB], 10_000), 300, "parallel members sum converted window tokens over the window")
+assert.equal(familyLiveRate([liveA], 10_000), 200, "a single member matches the plain live rate")
+assert.equal(familyLiveRate([liveA, liveB], 30_000), undefined, "an empty window yields no rate, never ~0")
+assert.equal(familyLiveRate([{ ...liveA, firstCountedAt: 0 }], 10_000), undefined)
+assert.equal(familyLiveTokens([liveA, liveB]), 300)
+assert.equal(familyFirstOutputAt([liveA, liveB]), 9_000)
+assert.equal(familyFirstOutputAt([liveB]), 0)
+assert.equal(familyStartedAt([liveA, liveB]), 8_000)
+
+assert.deepEqual(
+  sumTokenUsage([
+    { input: 100, cache: { read: 800, write: 100 } },
+    undefined,
+    { input: 50, cache: { read: 200, write: 0 } },
+  ]),
+  { input: 150, read: 1_000, write: 100 },
+  "cache usage sums across the family",
+)
+assert.equal(sumTokenUsage([{ input: 5 }]), undefined, "no cache fields anywhere hides the segment")
+assert.equal(sumTokenUsage([undefined, undefined]), undefined)
+assert.deepEqual(sumTokenUsage([{ input: Number.NaN, cache: { read: Number.NaN, write: 10 } }]), {
+  input: 0,
+  read: 0,
+  write: 10,
+})
+
+assert.equal(history.aggregateHistoryStatus([]), "idle")
+assert.equal(history.aggregateHistoryStatus(["complete", "complete"]), "complete")
+assert.equal(history.aggregateHistoryStatus(["complete", "idle"]), "loading", "an unread member is missing history")
+assert.equal(history.aggregateHistoryStatus(["loading", "complete"]), "loading")
+assert.equal(history.aggregateHistoryStatus(["partial", "complete"]), "partial")
+assert.equal(history.aggregateHistoryStatus(["failed", "partial"]), "failed")
+assert.equal(history.aggregateHistoryStatus(["idle", "idle"]), "idle")
+
+const taggedCsv = stepsToCsv(
+  stepSeries([
+    {
+      id: "s1",
+      sessionID: "ses_child",
+      tokens: 10,
+      genMs: 1_000,
+      waitMs: 0,
+      approx: false,
+      longWait: false,
+      fromHistory: true,
+      at: 0,
+      model: "p/m",
+    },
+  ]),
+)
+assert.ok(taggedCsv.includes(",ses_child,p/m,"), "the owning session rides in its own CSV column")
+assert.ok(
+  formatSessionSummary({
+    avgSuffix: "",
+    avgRate: 10,
+    tokens: 100,
+    ms: 10_000,
+    steps: 1,
+    runBound: false,
+    runTotalMs: 1_000,
+    runModelMs: 1_000,
+    runToolMs: 0,
+    models: [],
+    subagentCount: 2,
+  }).includes("含 2 个子会话"),
+)
+assert.ok(
+  formatSessionSummary(
+    {
+      avgSuffix: "",
+      avgRate: 10,
+      tokens: 100,
+      ms: 10_000,
+      steps: 1,
+      runBound: false,
+      runTotalMs: 1_000,
+      runModelMs: 1_000,
+      runToolMs: 0,
+      models: [],
+      subagentCount: 1,
+    },
+    "en",
+  ).includes("Includes 1 subagent session ("),
+)
+
+// Tracker replay over a three-level family: root -> child -> grandchild.
+const famHandlers = new Map()
+const famData = {
+  on(type, handler) {
+    famHandlers.set(type, handler)
+    return () => famHandlers.delete(type)
+  },
+}
+tracker.attach(famData, "srvfam")
+const famEmit = (type, created, payload) => {
+  const handler = famHandlers.get(type)
+  assert.ok(handler, `no handler registered for ${type}`)
+  handler({ type, created, data: payload })
+}
+famEmit("session.created", 500, { sessionID: "fam_child", parentID: "fam_root" })
+famEmit("session.created", 600, { sessionID: "fam_grand", parentID: "fam_child" })
+
+tracker.seedStep("srvfam", "fam_root", "m_root", 100, 1_000, 2_000)
+tracker.seedStep("srvfam", "fam_child", "m_child", 300, 2_000, 5_000)
+tracker.seedStep("srvfam", "fam_grand", "m_grand", 200, 4_000, 6_000)
+tracker.seedRun("srvfam", "fam_root", "tool:task:1:7000", 1_500, 7_000, true)
+tracker.seedRun("srvfam", "fam_child", "step:m_child:5000", 2_000, 5_000, false)
+tracker.seedRun("srvfam", "fam_child", "tool:m_child:t1:4500", 3_000, 4_500, true)
+tracker.seedRun("srvfam", "fam_grand", "step:m_grand:6000", 4_000, 6_000, false)
+
+const famSnap = tracker.snapshotFamily("srvfam", "fam_root")
+assert.deepEqual(famSnap.familyIDs, ["fam_root", "fam_child", "fam_grand"], "the parent links resolve the whole subtree")
+assert.equal(famSnap.descendantCount, 2)
+assert.equal(famSnap.entries.size, 3)
+assert.deepEqual(
+  [...famSnap.entries.values()].map((entry) => entry.sessionID).sort(),
+  ["fam_child", "fam_grand", "fam_root"],
+  "every merged entry is tagged with its owning session",
+)
+assert.equal(totalsOf(famSnap.entries.values()).tokens, 600, "family tokens sum across generations")
+assert.equal(totalsOf(famSnap.entries.values()).steps, 3)
+assert.equal(famSnap.run.totalMs, 5_500, "the task wait swallows descendant spans exactly once")
+assert.equal(famSnap.run.modelMs, 4_000, "child and grandchild model spans union (overlap counted once)")
+assert.equal(famSnap.run.toolMs, 5_500)
+assert.deepEqual(
+  stepSeries(famSnap.entries.values()).map((point) => point.sessionID),
+  ["fam_root", "fam_child", "fam_grand"],
+  "the merged step series stays chronological across sessions",
+)
+
+const childFam = tracker.snapshotFamily("srvfam", "fam_child")
+assert.equal(childFam.descendantCount, 1, "a subagent's own view aggregates only its subtree")
+assert.equal(totalsOf(childFam.entries.values()).tokens, 500)
+assert.equal(tracker.snapshot("srvfam", "fam_child").entries.size, 1, "the raw per-session snapshot is unchanged")
+assert.equal(tracker.snapshot("srvfam", "fam_child").descendantCount, 0)
+
+// Live TTFT across the family: parent completes, then the child streams.
+const famModel = { providerID: "p", id: "m" }
+famEmit("session.step.started", 100_000, {
+  sessionID: "fam_root",
+  started: 100_000,
+  model: famModel,
+  assistantMessageID: "msg_fam_root",
+})
+famEmit("session.text.delta", 100_400, { sessionID: "fam_root", delta: "abcd" })
+famEmit("session.step.ended", 101_400, {
+  sessionID: "fam_root",
+  assistantMessageID: "msg_fam_root",
+  tokens: tokens(40),
+})
+famEmit("session.step.started", 200_000, {
+  sessionID: "fam_child",
+  started: 200_000,
+  model: famModel,
+  assistantMessageID: "msg_fam_child",
+})
+famEmit("session.text.delta", 200_900, { sessionID: "fam_child", delta: "wxyz" })
+const liveFam = tracker.snapshotFamily("srvfam", "fam_root")
+assert.equal(liveFam.running, true, "the family is running while the child streams")
+assert.equal(liveFam.lives.length, 1, "only the streaming member contributes a live state")
+assert.ok(familyLiveRate(liveFam.lives, 200_900) > 0, "the family live rate reads the child's stream")
+famEmit("session.step.ended", 201_900, {
+  sessionID: "fam_child",
+  assistantMessageID: "msg_fam_child",
+  tokens: tokens(90),
+})
+const doneFam = tracker.snapshotFamily("srvfam", "fam_root")
+assert.equal(doneFam.ttft?.ms, 900, "family TTFT is the most recently completed step (the child's)")
+assert.equal(doneFam.ttftAverage.steps, 2, "TTFT averages sum steps across the family")
+assert.equal(doneFam.ttftAverage.totalMs, 1_300)
+assert.equal(doneFam.ttftByModel.get("p/m")?.steps, 2, "per-model TTFT merges by model key")
+assert.equal(doneFam.ttftByModel.get("p/m")?.totalMs, 1_300)
+
+// Recursive history backfill against a fake server client.
+const famChildren = {
+  fam_root: ["fam_child", "fam_sib"],
+  fam_child: ["fam_grand"],
+  fam_grand: [],
+  fam_sib: [],
+}
+const makeFamClient = (childrenOf) => ({
+  session: {
+    list: async ({ parentID, cursor }) => {
+      const all = childrenOf[parentID] ?? []
+      const pages = [all.slice(0, 1), all.slice(1)]
+      const page = cursor ? pages[1] : pages[0]
+      return {
+        data: page.map((id) => ({ id, parentID })),
+        cursor: { next: !cursor && pages[1].length > 0 ? "page2" : null },
+      }
+    },
+  },
+  message: {
+    list: async ({ sessionID }) => ({
+      data: [{ id: `msg_${sessionID}`, type: "assistant" }],
+      cursor: { next: null },
+    }),
+  },
+})
+const seededOrder = []
+const parentLinks = []
+const memberResults = []
+const famResult = await history.fetchFamilyHistory(
+  makeFamClient(famChildren),
+  "fam_root",
+  (sessionID, messages) => seededOrder.push([sessionID, messages.length]),
+  undefined,
+  {
+    onParent: (childID, parentID) => parentLinks.push([childID, parentID]),
+    onSessionResult: (sessionID, result) => memberResults.push([sessionID, result]),
+  },
+)
+assert.equal(famResult, "complete")
+assert.deepEqual(
+  seededOrder,
+  [
+    ["fam_root", 1],
+    ["fam_child", 1],
+    ["fam_sib", 1],
+    ["fam_grand", 1],
+  ],
+  "discovery pages (the root lists two children over two pages) and the transcript read visit the subtree breadth-first",
+)
+assert.ok(parentLinks.some(([child, parent]) => child === "fam_grand" && parent === "fam_child"))
+assert.ok(parentLinks.some(([child, parent]) => child === "fam_sib" && parent === "fam_root"))
+assert.deepEqual(memberResults, [
+  ["fam_root", "complete"],
+  ["fam_child", "complete"],
+  ["fam_sib", "complete"],
+  ["fam_grand", "complete"],
+])
+
+const cappedSeed = []
+const cappedResult = await history.fetchFamilyHistory(makeFamClient(famChildren), "fam_root", (sessionID) =>
+  cappedSeed.push(sessionID),
+  undefined,
+  { cap: 1 },
+)
+assert.equal(cappedResult, "partial", "hitting the descendant cap keeps the read partial")
+assert.deepEqual(cappedSeed, ["fam_root", "fam_child"])
+
+const skipSeed = []
+await history.fetchFamilyHistory(makeFamClient(famChildren), "fam_root", (sessionID) => skipSeed.push(sessionID), undefined, {
+  skip: (sessionID) => sessionID === "fam_root",
+})
+assert.deepEqual(
+  skipSeed,
+  ["fam_child", "fam_sib", "fam_grand"],
+  "skip lets a late subagent catch up without re-reading done members",
+)
+
+const stallClient = {
+  session: {
+    list: async ({ parentID, cursor }) => ({
+      data: cursor ? [] : [{ id: "fam_child", parentID }],
+      cursor: { next: cursor ?? "same" },
+    }),
+  },
+  message: { list: async () => ({ data: [], cursor: { next: null } }) },
+}
+const stalled = await history.fetchDescendantIDs(stallClient, "fam_root")
+assert.equal(stalled.truncated, true, "a stalled cursor truncates instead of looping")
+assert.deepEqual(stalled.ids, ["fam_root", "fam_child"])
+console.log("subagent family aggregation assertions passed.")
 
 console.log("\nAll metric replay assertions passed.")
