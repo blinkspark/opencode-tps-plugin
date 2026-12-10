@@ -131,8 +131,12 @@ export function TpsBadge(props: TpsBadgeProps) {
 
   // Seed from the transcripts already loaded in the client, for the routed
   // session and each subagent descendant. Older history is fetched below;
-  // both go through the shared seeding routine.
+  // both go through the shared seeding routine. Reading the tracker version
+  // re-runs this when backfill discovery registers new parent links, so a
+  // descendant's loaded transcript seeds promptly (seeding is idempotent
+  // and settles after one no-op pass).
   createEffect(() => {
+    tracker.version()
     seedLoadedFamily(props.session.server.data, props.session.server.id, familyIDs(), props.countReasoning)
   })
 
@@ -193,7 +197,13 @@ export function TpsBadge(props: TpsBadgeProps) {
     lastBackfillSignature = signature
 
     void backfillOnce(tracker.key(serverID, sessionID), async (signal) => {
-      tracker.setHistory(serverID, sessionID, "loading")
+      // Catch-up runs (root already complete, new subagent appeared) keep the
+      // root status: the aggregate derives "loading" from the idle member,
+      // and keeping complete lets the read skip the root's own transcript
+      // instead of re-paging it for every new subagent.
+      if (tracker.historyStatus(serverID, sessionID) !== "complete") {
+        tracker.setHistory(serverID, sessionID, "loading")
+      }
       try {
         const result = await fetchFamilyHistory(
           // Re-read per page: a server restart swaps clients under this id.

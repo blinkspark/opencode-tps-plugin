@@ -667,6 +667,13 @@ export function snapshotFamily(serverID: string, rootID: string, knownIDs?: read
     familyIDs: ids,
     descendantCount: ids.length - 1,
   }
+  // Bound the cache: one entry per routed root ever viewed would otherwise
+  // grow (and pin merged entry copies) for the plugin's whole lifetime. The
+  // cache is only a shortcut — signature+version checks make eviction safe.
+  if (familyCache.size >= 64) {
+    const oldest = familyCache.keys().next().value
+    if (oldest !== undefined && oldest !== cacheKey) familyCache.delete(oldest)
+  }
   familyCache.set(cacheKey, { signature, version: bumpCount, snapshot: merged })
   return merged
 }

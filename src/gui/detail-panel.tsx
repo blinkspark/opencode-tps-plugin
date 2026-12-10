@@ -122,6 +122,8 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
     tracker.attach(props.session.server.data, props.session.server.id)
   })
   createEffect(() => {
+    // Re-run when parent links are learned so newly discovered descendants seed too.
+    tracker.version()
     seedLoadedFamily(props.session.server.data, props.session.server.id, familyIDs(), props.countReasoning)
   })
 
