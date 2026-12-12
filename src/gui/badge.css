@@ -1,6 +1,7 @@
 /* The Desktop window sets color-scheme independently of the OS. Keep the
    palette local: styles contributed by a plugin share the host document. */
 .opencode-tps-badge,
+.opencode-tps-settings,
 .opencode-tps-panel {
   --tps-ink: var(--v2-text-text-base, currentColor);
   --tps-muted: var(--v2-text-text-muted, color-mix(in srgb, currentColor 76%, transparent));
@@ -80,6 +81,11 @@
 
 @keyframes opencode-tps-pulse {
   50% { opacity: 0.45; }
+}
+
+.opencode-tps-badge[data-show-pulse="false"] .opencode-tps-item[data-live="true"]::before,
+.opencode-tps-panel[data-show-pulse="false"] .opencode-tps-panel-pulse {
+  animation: none;
 }
 
 @media (prefers-reduced-motion: reduce) {

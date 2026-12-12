@@ -30,7 +30,26 @@ async function mount({ tree = {}, loaded = {}, read, list, status = () => "idle"
   const [opened, setOpened] = solid.createSignal(true)
   const saved = []
   const copied = []
-  let menu
+  const menus = []
+  const registrationLists = {}
+  const layoutOpens = []
+  let settingsPageOpened
+  const [route, go] = solid.createSignal({ id: "root", key: "A\nroot", server: null })
+  let globalStore
+  const sessionStores = new Map()
+  const makePersisted = (initial) => {
+    const [value, setValue] = solid.createSignal(structuredClone(initial))
+    return {
+      get value() { return value() },
+      ready: () => true,
+      set(next) { setValue(structuredClone(next)) },
+      update(fn) {
+        const draft = structuredClone(value())
+        fn(draft)
+        setValue(draft)
+      },
+    }
+  }
   const button = (props) => {
     const node = document.createElement("button")
     node.className = props.class ?? ""
@@ -40,7 +59,29 @@ async function mount({ tree = {}, loaded = {}, read, list, status = () => "idle"
   }
   const ctx = {
     id: "test", options: {}, locale: { locale },
-    add: (key, value) => { registrations[key] = value },
+    stores: {
+      get globalPreferences() {
+        globalStore ??= makePersisted(plugin.stores.globalPreferences.initial)
+        return globalStore
+      },
+      sessionView: (session) => {
+        const key = session?.key ?? session?.id ?? "root"
+        if (!sessionStores.has(key)) sessionStores.set(key, makePersisted(plugin.stores.sessionView.initial))
+        return sessionStores.get(key)
+      },
+    },
+    sessions: { current: () => route() },
+    layout: {
+      toggle() {},
+      open(key, session) { layoutOpens.push({ key, sessionID: session?.id }) },
+      state: () => "closed",
+      settings(page) { settingsPageOpened = page },
+      side: { menu: () => [] },
+    },
+    add: (key, value) => {
+      registrations[key] = value
+      ;(registrationLists[key] ??= []).push(value)
+    },
     t: (key, args = {}) => plugin.i18n[locale()][key].replace(/{{([^}]+)}}/g, (_, name) => {
       assert.ok(name in args, `missing ${name} in ${key}`)
       return args[name]
@@ -57,13 +98,26 @@ async function mount({ tree = {}, loaded = {}, read, list, status = () => "idle"
         return node
       },
       Button: button, IconButton: button, Icon: () => "",
-      Menu: (props) => { menu = props; return () => props.label },
+      Switch: (props) => {
+        const node = document.createElement("button")
+        node.type = "button"
+        node.setAttribute("aria-pressed", String(!!props.checked))
+        node.textContent = props.hideLabel ? "" : props.label
+        node.onclick = () => props.onChange(!props.checked)
+        return node
+      },
+      Menu: (props) => { menus.push(props); return () => props.label },
     },
     system: { save: async (file) => saved.push(file), copy: async (text) => copied.push(text) },
     toast: { show() {} },
   }
   const gui = {
     Plugin: { define: (plugin) => plugin }, Style: "style", Slot: "slot", Panel: "panel",
+    Command: "command", MenuItem: "menuItem", SettingsPage: "settingsPage",
+    Store: {
+      global: (schema, initial) => ({ schema, initial, scope: "global" }),
+      session: (schema, initial) => ({ schema, initial, scope: "session" }),
+    },
     usePlugin: () => ctx, usePanel: () => ({
       visible: () => true, placement: () => "side", reserve: () => false,
       sidebar: { opened, width: () => 180, toggle: () => setOpened((value) => !value) },
@@ -92,7 +146,7 @@ async function mount({ tree = {}, loaded = {}, read, list, status = () => "idle"
       } },
     },
   }
-  const [route, go] = solid.createSignal({ id: "root", key: "A\nroot", server })
+  go({ id: "root", key: "A\nroot", server })
   const input = { get session() { return route() }, active: true, compact: false }
   const header = document.body.appendChild(document.createElement("header"))
   const main = document.body.appendChild(document.createElement("main"))
@@ -100,7 +154,40 @@ async function mount({ tree = {}, loaded = {}, read, list, status = () => "idle"
   const closePanel = web.render(() => registrations.panel().render(input), main)
   await settle()
   return {
-    reads, header, main, server, go, route, setLocale, menu, saved, copied,
+    reads, header, main, server, go, route, setLocale, saved, copied, menus, registrationLists, layoutOpens,
+    get menu() {
+      return menus.find((item) => item.label === "Export" || item.label === "导出") ?? menus.at(-1)
+    },
+    get settingsPageOpened() { return settingsPageOpened },
+    globalPreferences: () => ctx.stores.globalPreferences.value,
+    setGlobalPreferences(patch) {
+      const store = ctx.stores.globalPreferences
+      store.set({ ...store.value, ...patch })
+    },
+    sessionPreferences(sessionKey = "A\nroot") {
+      const store = sessionStores.get(sessionKey)
+      return store?.value
+    },
+    commands() {
+      return (registrationLists.command ?? []).map((fn) => typeof fn === "function" ? fn() : fn).filter(Boolean)
+    },
+    menuItems() {
+      return (registrationLists.menuItem ?? []).map((fn) => typeof fn === "function" ? fn() : fn).filter(Boolean)
+    },
+    mountSettings() {
+      const root = document.body.appendChild(document.createElement("section"))
+      const renderSettings = typeof registrations.settingsPage === "function"
+        ? registrations.settingsPage
+        : () => registrations.settingsPage
+      const dispose = web.render(() => renderSettings().render({}), root)
+      return {
+        root,
+        close() {
+          dispose()
+          root.remove()
+        },
+      }
+    },
     select(label) {
       const item = [...main.querySelectorAll("nav button")].find((btn) => btn.textContent === label)
       assert.ok(item, `missing section ${label}`)
@@ -116,7 +203,8 @@ async function mount({ tree = {}, loaded = {}, read, list, status = () => "idle"
     },
     async summary() {
       main.querySelector(".opencode-tps-panel-copy-label").click()
-      menu.items[0].onSelect()
+      const exportMenu = menus.find((item) => item.label === "Export" || item.label === "导出") ?? menus.at(-1)
+      exportMenu.items[0].onSelect()
       await settle()
       assert.equal(saved.at(-1).content, copied.at(-1), "clipboard and Markdown agree")
       return copied.at(-1)
@@ -577,14 +665,22 @@ for (const known of [false, true]) {
   t.close()
 }
 
-// 0.1.9: chart sampling preserves the peak and labels the per-step average.
+// 0.2.0: chart ranges scope the peak; sampling preserves it in the full range.
 {
   const rows = Array.from({ length: 1_000 }, (_, index) => message(`peak-${index}`, index === 1 ? 250 : 15))
   const t = await mount({ read: () => page(rows) })
   t.select("Charts")
-  const titles = Array.from(t.main.querySelectorAll("rect title")).map((node) => node.textContent)
+  let titles = Array.from(t.main.querySelectorAll("rect title")).map((node) => node.textContent)
+  assert.equal(titles.length, 60, "default chart range is the last 60 steps")
+  assert.ok(!titles.some((title) => /250 tok\/s/.test(title)), "the old peak is outside the default range")
+  assert.match(t.main.textContent, /Peak 15 tok\/s/)
+  const allButton = [...t.main.querySelectorAll("button")].find((btn) => btn.textContent.trim() === "All")
+  assert.ok(allButton, "all-history range button exists")
+  allButton.click()
+  await settle()
+  titles = Array.from(t.main.querySelectorAll("rect title")).map((node) => node.textContent)
   assert.ok(titles.length <= 240, "chart draws at most 240 bars")
-  assert.ok(titles.some((title) => /250 tok\/s/.test(title)), "peak bar is visible")
+  assert.ok(titles.some((title) => /250 tok\/s/.test(title)), "peak bar is visible in the full range")
   assert.match(t.main.textContent, /Per-step avg/)
   assert.match(t.main.textContent, /Peak 250 tok\/s/)
   t.setLocale("zh-CN")
@@ -593,5 +689,120 @@ for (const known of [false, true]) {
   t.close()
 }
 
+// 0.2.0: native settings registration, commands, + menu and copy summary.
+{
+  const t = await mount({ tree: { root: ["child"] } })
+  assert.match(t.main.textContent, /Includes 1 subagent/)
+  const commands = Object.fromEntries(t.commands().map((command) => [command.id, command]))
+  assert.deepEqual(Object.keys(commands).sort(), ["copy-summary", "open-details", "open-settings"])
+  commands["open-details"].run()
+  assert.deepEqual(t.layoutOpens.at(-1), { key: "test:tps-details", sessionID: "root" })
+  commands["open-settings"].run()
+  assert.equal(t.settingsPageOpened, "tps-meter")
+  await commands["copy-summary"].run()
+  assert.match(t.copied.at(-1), /TPS session summary/)
+
+  const menuItem = t.menuItems().find((item) => item.id === "open-details")
+  assert.ok(menuItem, "session-panel menu item is registered")
+  menuItem.run()
+  assert.equal(t.layoutOpens.at(-1).sessionID, "root")
+
+  const settings = t.mountSettings()
+  assert.match(settings.root.textContent, /TPS statistics/)
+  assert.match(settings.root.textContent, /Aggregate subagent sessions/)
+  const switches = settings.root.querySelectorAll("button[aria-pressed]")
+  assert.ok(switches.length >= 4, "settings switches are rendered")
+  switches[0].click() // includeSubagents
+  await settle()
+  assert.equal(t.globalPreferences().includeSubagents, false)
+  assert.doesNotMatch(t.main.textContent, /Includes 1 subagent/, "disabling aggregation scopes the panel to the routed session")
+  settings.close()
+  t.close()
+}
+
+// 0.2.0: chart type/range controls, deep chart navigation, filters and session preference isolation.
+{
+  const rows = Array.from({ length: 250 }, (_, index) => {
+    const base = message(`loc-${index}`, index === 0 ? 999 : 15)
+    return {
+      ...base,
+      time: { created: 1_000 + index * 1_000, streamed: 1_500 + index * 1_000, completed: 1_600 + index * 1_000 },
+    }
+  })
+  const t = await mount({ read: () => page(rows) })
+  t.select("Charts")
+  const clickButton = (text) => {
+    const btn = [...t.main.querySelectorAll("button")].find((item) => item.textContent.trim() === text)
+    assert.ok(btn, `missing button ${text}`)
+    btn.click()
+  }
+  clickButton("All")
+  await settle()
+  clickButton("Line")
+  await settle()
+  assert.ok(t.main.querySelectorAll(".opencode-tps-panel-chart circle").length > 0, "line chart renders points")
+  clickButton("Bars")
+  await settle()
+  assert.ok(t.main.querySelectorAll(".opencode-tps-panel-chart rect").length > 0, "bar chart renders again")
+
+  const peakRect = [...t.main.querySelectorAll(".opencode-tps-panel-chart rect")]
+    .find((node) => /1998 tok\/s/.test(node.querySelector("title")?.textContent ?? ""))
+  assert.ok(peakRect, "deep-history peak is plotted in the all range")
+  peakRect.dispatchEvent(new window.MouseEvent("click", { bubbles: true }))
+  await settle()
+  await settle()
+  const target = t.main.querySelector('[data-target="true"]')
+  assert.ok(target, "chart click locates the step outside the first page")
+  assert.match(target.textContent, /1998/)
+  assert.equal(t.sessionPreferences().section, "steps")
+
+  const accuracyMenu = t.menus.find((item) => typeof item.label === "string" && item.label.startsWith("Accuracy:"))
+  assert.ok(accuracyMenu, "accuracy filter menu exists")
+  accuracyMenu.items.find((item) => item.label === "Measured only").onSelect()
+  await settle()
+  assert.match(t.main.textContent, /No steps match/)
+  assert.equal(t.sessionPreferences().accuracy, "measured")
+
+  const original = t.route()
+  t.go({ id: "other", key: "A\nother", server: t.server })
+  await settle()
+  assert.equal(t.sessionPreferences("A\nother").accuracy, "all", "the other session has its own defaults")
+  t.go(original)
+  await settle()
+  assert.equal(t.sessionPreferences().accuracy, "measured", "returning restores the session filter")
+  t.close()
+}
+
+// 0.2.0: history progress shows the failed member and retries only that member.
+{
+  let childReads = 0
+  const t = await mount({
+    tree: { root: ["child"] },
+    read: ({ sessionID }) => {
+      if (sessionID === "child") {
+        childReads += 1
+        throw new Error("network down")
+      }
+      return page([message(sessionID)])
+    },
+  })
+  await settle()
+  await settle()
+  await settle()
+  t.select("Definitions")
+  assert.match(t.main.textContent, /Failed: 1/)
+  assert.match(t.main.textContent, /Network request failed/)
+  const rootReadsBefore = t.reads.filter((id) => id === "root").length
+  const retry = [...t.main.querySelectorAll("button")].find((btn) => btn.textContent.trim() === "Retry failed items")
+  assert.ok(retry, "retry failed history button exists")
+  retry.click()
+  await settle()
+  await settle()
+  await settle()
+  assert.ok(childReads >= 2, "manual retry rereads the failed child")
+  assert.equal(t.reads.filter((id) => id === "root").length, rootReadsBefore, "manual retry does not reread completed members")
+  t.close()
+}
+
 await window.happyDOM.close()
-console.log("GUI bundle: Solid clock, DOM stability, family LRU, membership, usage, cancellation and routing passed.")
+console.log("GUI bundle: Solid clock, DOM stability, family LRU, membership, usage, cancellation, routing, settings, commands, charts and history-progress passed.")

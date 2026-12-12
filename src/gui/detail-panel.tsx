@@ -1,8 +1,28 @@
-import { For, Index, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
-import { usePanel, usePlugin, type MountedSession } from "@opencode/plugin/gui"
+import { For, Index, Show, createEffect, createMemo, createSignal, onCleanup, untrack, type Accessor } from "solid-js"
+import { usePanel, usePlugin, type MountedSession, type Persisted } from "@opencode/plugin/gui"
 import { CacheRing, EmptyState, MetricCard, RuntimeBar, StepChart, waitNotes } from "./dashboard"
 import { useFamily } from "./family"
-import { historyIncomplete, type HistoryStatus } from "./history"
+import {
+  DEFAULT_STEP_FILTER,
+  ROOT_SESSION_FILTER,
+  classifySlowSteps,
+  filterSteps,
+  findStepIndex,
+  isDefaultStepFilter,
+  selectChartRange,
+  uniqueStepModels,
+  uniqueStepSessions,
+  normalizeStepFilter,
+  type ChartRange,
+} from "./filters"
+import { historyIncomplete, type HistoryFailureReason, type HistoryStatus } from "./history"
+import {
+  normalizeSessionPreferences,
+  sessionFilterOf,
+  type ResolvedGlobalPreferences,
+  type SessionPreferences,
+} from "./preferences"
+import { buildSessionSummary } from "./summary"
 import {
   TICK_MS,
   clamp,
@@ -11,6 +31,9 @@ import {
   familyLiveTokens,
   familyStartedAt,
   formatDuration,
+  formatExactMs,
+  formatExactNumber,
+  formatExactRate,
   formatPercent,
   formatRate,
   formatSeconds,
@@ -27,8 +50,11 @@ import {
   runtimeWithOpen,
   sparklinePoints,
   stepBars,
+  stepKey,
   stepSeries,
   stepsToCsv,
+  stepsToJson,
+  stepsToMarkdown,
   totalsOf,
   trackOf,
   uiLangFromLocale,
@@ -68,31 +94,68 @@ const DEFINITIONS = [
   ["sections.models", "notes.models"],
 ] as const
 
-export function TpsDetailsPanel(props: { session: MountedSession; countReasoning: boolean }) {
+export function TpsDetailsPanel(props: {
+  session: MountedSession
+  preferences: Accessor<ResolvedGlobalPreferences>
+  sessionPreferences: (session: MountedSession) => Persisted<SessionPreferences, SessionPreferences | undefined>
+}) {
   const ctx = usePlugin()
   const frame = usePanel()
+  const prefs = () => props.preferences()
   const lang = (): UiLang => uiLangFromLocale(ctx.locale.locale())
   const noteJoin = () => (lang() === "zh" ? "；" : "; ")
-  const historyNoteText = (history: HistoryStatus) =>
+  const historyReasonText = (reason?: HistoryFailureReason) => ctx.t(
+    reason === "network" ? "history.reasonNetwork" :
+    reason === "timeout" ? "history.reasonTimeout" :
+    reason === "history-limit" ? "history.reasonHistoryLimit" :
+    reason === "cursor-stalled" ? "history.reasonCursorStalled" :
+    reason === "descendant-limit" ? "history.reasonDescendantLimit" :
+    reason === "disabled" ? "history.reasonDisabled" :
+    "history.reasonUnknown",
+  )
+  const historyNoteText = (history: HistoryStatus, reason?: HistoryFailureReason) =>
     history === "failed"
-      ? ctx.t("history.failed")
+      ? `${ctx.t("history.failed")} (${historyReasonText(reason)})`
       : history === "partial"
-        ? ctx.t("history.partial")
+        ? `${ctx.t("history.partial")} (${historyReasonText(reason)})`
         : ctx.t("history.loading")
-  const { snapshot, entries, cache: cacheInfo } = useFamily(props)
+  const { snapshot, entries, cache: cacheInfo, retryFailed } = useFamily(props)
   const shortSession = (id: string) => (id.length > 14 ? `${id.slice(0, 6)}…${id.slice(-7)}` : id)
   const clock = createMemo(() => new Intl.DateTimeFormat(ctx.locale.locale(), {
     month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
   }))
   const formatClock = (at: number) => clock().format(at)
-  const [section, setSection] = createSignal<Section>("overview")
+
+  const sessionStore = () => props.sessionPreferences(props.session)
+  const view = (): SessionPreferences => normalizeSessionPreferences(sessionStore().value)
+  const updateView = (patch: Partial<SessionPreferences>) => {
+    sessionStore().set({ ...view(), ...patch })
+  }
+  const section = (): Section => view().section
+  const setSection = (next: Section) => updateView({ section: next })
+  const filter = createMemo(() => sessionFilterOf(view()))
+  const patchFilter = (patch: Partial<SessionPreferences>) => updateView(patch)
+
   const [stepLimit, setStepLimit] = createSignal(STEP_PAGE)
+  const [targetKey, setTargetKey] = createSignal<string | null>(null)
+  const [pendingTarget, setPendingTarget] = createSignal<{ sessionID: string; id: string } | null>(null)
+  const [targetWindowSize, setTargetWindowSize] = createSignal(200)
+  const [targetAnchor, setTargetAnchor] = createSignal(50)
   const [tick, setTick] = createSignal(0)
   let main!: HTMLDivElement
 
-  // Step paging is per routed session; a switch starts from the newest page.
+  // Step paging and any chart navigation are per routed session.
   createEffect(() => {
     props.session.key
+    setStepLimit(STEP_PAGE)
+    setTargetKey(null)
+    setPendingTarget(null)
+    setTargetWindowSize(200)
+    setTargetAnchor(50)
+  })
+  createEffect(() => {
+    const filterKey = JSON.stringify(filter())
+    void filterKey
     setStepLimit(STEP_PAGE)
   })
   createEffect(() => {
@@ -129,7 +192,26 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
   const ttftMax = createMemo(() => ttftRows().reduce((max, row) => Math.max(max, row.avgMs), 0))
   const detailRows = createMemo(() => mergeModelDetails(grouped(), runRows(), ttftRows()))
   const series = createMemo(() => stepSeries(entries().values()))
-  const visibleSteps = createMemo(() => series().slice(-stepLimit()).reverse())
+  const slowIDs = createMemo(() => classifySlowSteps(series()))
+  const filteredSeries = createMemo(() => filterSteps(series(), filter(), props.session.id, slowIDs()))
+  const visibleSteps = createMemo(() => {
+    const points = filteredSeries()
+    const target = targetKey()
+    if (target) {
+      const index = points.findIndex((point) => stepKey(point) === target)
+      if (index >= 0) {
+        const size = Math.max(1, targetWindowSize())
+        const maxStart = Math.max(0, points.length - size)
+        const start = Math.min(maxStart, Math.max(0, index - targetAnchor()))
+        return points.slice(start, Math.min(points.length, start + size)).reverse()
+      }
+    }
+    return points.slice(-stepLimit()).reverse()
+  })
+  const targetIndex = createMemo(() => {
+    const target = targetKey()
+    return target ? filteredSeries().findIndex((point) => stepKey(point) === target) : -1
+  })
 
   const runTotal = createMemo(() => runtimeWithOpen(snapshot().run, now()))
   const runModel = createMemo(() => runtimeWithOpen(trackOf(snapshot().run, "model"), now()))
@@ -149,39 +231,80 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
   })
   const bound = () => incomplete() ? "≥" : ""
 
+  // Once history is complete, drop model/session filter values that no longer
+  // exist. While loading, values may simply not have arrived yet.
+  createEffect(() => {
+    if (incomplete() || series().length === 0) return
+    const current = sessionFilterOf(view())
+    const normalized = normalizeStepFilter(current, series(), props.session.id)
+    if (JSON.stringify(normalized) !== JSON.stringify(current)) patchFilter(normalized)
+  })
+
+  const locateStep = (target: { sessionID: string; id: string }) => {
+    const sessionID = target.sessionID || props.session.id
+    const wanted = { sessionID, id: target.id }
+    const key = stepKey(wanted)
+    untrack(() => {
+      const allIndex = findStepIndex(series(), wanted)
+      if (allIndex < 0) {
+        notify(ctx.t("toast.stepUnavailable"), "error")
+        return
+      }
+      setSection("steps")
+      const filteredIndex = findStepIndex(filteredSeries(), wanted)
+      if (filteredIndex < 0) {
+        patchFilter({ ...DEFAULT_STEP_FILTER })
+        setPendingTarget(wanted)
+        setTargetKey(null)
+        return
+      }
+      setPendingTarget(null)
+      setTargetWindowSize(200)
+      setTargetAnchor(50)
+      setTargetKey(key)
+    })
+  }
+
+  createEffect(() => {
+    const pending = pendingTarget()
+    if (!pending) return
+    const index = findStepIndex(filteredSeries(), pending)
+    if (index < 0) return
+    setPendingTarget(null)
+    setTargetWindowSize(200)
+    setTargetAnchor(50)
+    setTargetKey(stepKey(pending))
+  })
+
+  createEffect(() => {
+    const target = targetKey()
+    if (!target || section() !== "steps") return
+    visibleSteps()
+    if (targetIndex() < 0) return
+    const timer = setTimeout(() => {
+      const node = Array.from(main.querySelectorAll<HTMLElement>("[data-step-key]"))
+        .find((item) => item.dataset.stepKey === target)
+      node?.scrollIntoView?.({ block: "center" })
+      node?.focus?.({ preventScroll: true })
+    }, 0)
+    onCleanup(() => clearTimeout(timer))
+  })
+
   const summary = createMemo((): SessionSummary => {
     const state = snapshot()
     const total = totals()
     const cache = cacheInfo()
-    return {
-      avgSuffix: total.steps > 0 && total.approxMs > total.ms / 2 ? "~" : "",
-      avgRate: total.steps > 0 ? rateOf(total.tokens, total.ms) : 0,
-      tokens: total.tokens,
-      ms: total.ms,
-      steps: total.steps,
-      runBound: incomplete(),
+    return buildSessionSummary({
+      snapshot: state,
+      totals: total,
+      cache,
       runTotalMs: runTotal(),
       runModelMs: runModel(),
       runToolMs: runTool(),
-      ttftMs: state.ttft?.ms,
-      ttftApprox: state.ttft ? state.ttft.approx || state.ttft.longWait : undefined,
-      ttftStale: state.ttft?.stale,
-      ttftAvgMs: state.ttftAverage.steps > 0 ? state.ttftAverage.totalMs / state.ttftAverage.steps : undefined,
-      ttftAvgSteps: state.ttftAverage.steps > 0 ? state.ttftAverage.steps : undefined,
-      cacheRead: cache?.read,
-      cacheWrite: cache?.write,
-      cacheInput: cache?.input,
-      subagentCount: state.descendantCount,
-      models: grouped().map((item) => ({
-        key: item.key,
-        rate: rateOf(item.totals.tokens, item.totals.ms),
-        suffix: item.totals.approxMs > item.totals.ms / 2 ? "~" : "",
-        tokens: item.totals.tokens,
-        steps: item.totals.steps,
-      })),
-      note: [incomplete() && historyNoteText(state.history), cache?.incomplete && ctx.t("cache.incomplete")]
+      incomplete: incomplete(),
+      note: [incomplete() && historyNoteText(state.history, state.historyReason), cache?.incomplete && ctx.t("cache.incomplete")]
         .filter(Boolean).join("\n"),
-    }
+    })
   })
 
   const sessionFileBase = () => props.session.id.replace(/[^\w-]/g, "").slice(0, 24) || "session"
@@ -210,6 +333,59 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
   const isSide = () => frame.placement() === "side"
   const sidebarWidth = () => clamp(frame.sidebar.width() > 0 ? frame.sidebar.width() : 200, SIDEBAR_MIN, SIDEBAR_MAX)
 
+  const FilterBar = () => {
+    const current = () => filter()
+    const models = createMemo(() => uniqueStepModels(series()))
+    const sessions = createMemo(() => uniqueStepSessions(series()))
+    const modelLabelFor = (value: string) => value ? modelLabel(value, lang()) : ctx.t("filter.allModels")
+    const sessionLabelFor = (value: string) => value === ROOT_SESSION_FILTER
+      ? ctx.t("filter.rootSession")
+      : value ? shortSession(value) : ctx.t("filter.allSessions")
+    return (
+      <div class="opencode-tps-panel-filters">
+        <ctx.ui.Menu label={modelLabelFor(current().model)} trigger="button" items={[
+          { label: ctx.t("filter.allModels"), onSelect: () => patchFilter({ model: "" }) },
+          ...models().map((model) => ({
+            label: `${current().model === model ? "✓ " : ""}${modelLabel(model, lang())}`,
+            onSelect: () => patchFilter({ model }),
+          })),
+        ]} />
+        <ctx.ui.Menu label={sessionLabelFor(current().sessionID)} trigger="button" items={[
+          { label: ctx.t("filter.allSessions"), onSelect: () => patchFilter({ sessionID: "" }) },
+          { label: ctx.t("filter.rootSession"), onSelect: () => patchFilter({ sessionID: ROOT_SESSION_FILTER }) },
+          ...sessions().filter((id) => id !== props.session.id).map((id) => ({
+            label: `${current().sessionID === id ? "✓ " : ""}${shortSession(id)}`,
+            onSelect: () => patchFilter({ sessionID: id }),
+          })),
+        ]} />
+        <ctx.ui.Menu label={ctx.t("filter.source", { value: ctx.t(`filter.source.${current().source}`) })} trigger="button" items={(["all", "live", "history"] as const).map((value) => ({
+          label: ctx.t(`filter.source.${value}`),
+          onSelect: () => patchFilter({ source: value }),
+        }))} />
+        <ctx.ui.Menu label={ctx.t("filter.accuracy", { value: ctx.t(`filter.accuracy.${current().accuracy}`) })} trigger="button" items={(["all", "measured", "estimated"] as const).map((value) => ({
+          label: ctx.t(`filter.accuracy.${value}`),
+          onSelect: () => patchFilter({ accuracy: value }),
+        }))} />
+        <ctx.ui.Menu label={ctx.t("filter.wait", { value: ctx.t(`filter.wait.${current().wait}`) })} trigger="button" items={(["all", "long", "ordinary", "invisible"] as const).map((value) => ({
+          label: ctx.t(`filter.wait.${value}`),
+          onSelect: () => patchFilter({ wait: value }),
+        }))} />
+        <label class="opencode-tps-panel-filter-slow">
+          <ctx.ui.Switch label={ctx.t("filter.slowOnly")} hideLabel checked={current().slowOnly} onChange={(value) => patchFilter({ slowOnly: value })} />
+          <span>{ctx.t("filter.slowOnly")}</span>
+        </label>
+        <Show when={!isDefaultStepFilter(current())}>
+          <button type="button" class="opencode-tps-panel-filter-clear" onClick={() => patchFilter({ ...DEFAULT_STEP_FILTER })}>
+            {ctx.t("filter.clear")}
+          </button>
+        </Show>
+        <span class="opencode-tps-panel-filter-count">
+          {ctx.t("filter.matched", { matched: formatExactNumber(filteredSeries().length, lang()), total: formatExactNumber(series().length, lang()) })}
+        </span>
+      </div>
+    )
+  }
+
   const RunLegend = () => (
     <div class="opencode-tps-panel-legend">
       <span>{ctx.t("fact.modelCalls", { bound: bound(), duration: formatDuration(runModel()) })}</span>
@@ -224,20 +400,21 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
       tracker.versionFor(props.session.server.id, props.session.id)
       const currentTime = now()
       const state = snapshot()
-      const rate = state.running ? familyLiveRate(state.lives, currentTime) : undefined
+      const rate = state.running ? familyLiveRate(state.lives, currentTime, { windowMs: prefs().liveWindowMs, countReasoning: prefs().countReasoning }) : undefined
       const status = liveRowStatus({ running: state.running, rate, firstOutputAt: familyFirstOutputAt(state.lives) })
       const start = familyStartedAt(state.lives)
       const elapsed = start > 0 ? (Math.max(0, currentTime - start) / 1_000).toFixed(1) : undefined
       if (status === "live" && rate !== undefined) {
         return {
-          value: `~${formatRate(rate)} tok/s`,
-          note: ctx.t("fact.liveLine", { tokens: formatTokens(familyLiveTokens(state.lives)), elapsed: elapsed ?? "0.0" }),
+          value: `${prefs().showApprox ? "~" : ""}${formatRate(rate)} tok/s`,
+          exact: `~${formatExactRate(rate, lang())} tok/s · ${formatExactNumber(familyLiveTokens(state.lives, { countReasoning: prefs().countReasoning }), lang())} tokens`,
+          note: ctx.t("fact.liveLine", { tokens: formatTokens(familyLiveTokens(state.lives, { countReasoning: prefs().countReasoning })), elapsed: elapsed ?? "0.0" }),
         }
       }
       if (status === "waiting-first-token") {
-        return { note: elapsed ? ctx.t("fact.waitingElapsed", { elapsed }) : ctx.t("fact.waitingFirst") }
+        return { exact: undefined, note: elapsed ? ctx.t("fact.waitingElapsed", { elapsed }) : ctx.t("fact.waitingFirst") }
       }
-      return { note: ctx.t(status === "paused" ? "fact.paused" : "fact.idle") }
+      return { exact: undefined, note: ctx.t(status === "paused" ? "fact.paused" : "fact.idle") }
     })
     const liveModels = createMemo(() =>
       [...new Set(snapshot().lives.map((item) => item.model).filter((model): model is string => Boolean(model)))]
@@ -245,9 +422,10 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
     )
     const previous = createMemo(() => {
       const done = latest()
-      if (!done) return { note: ctx.t("fact.noSteps") }
+      if (!done) return { exact: undefined, note: ctx.t("fact.noSteps") }
       return {
-        value: `${done.approx ? "~" : ""}${formatRate(rateOf(done.tokens, done.genMs))} tok/s`,
+        value: `${done.approx && prefs().showApprox ? "~" : ""}${formatRate(rateOf(done.tokens, done.genMs))} tok/s`,
+        exact: `${done.approx ? "~" : ""}${formatExactRate(rateOf(done.tokens, done.genMs), lang())} tok/s · ${formatExactNumber(done.tokens, lang())} tokens · ${formatExactMs(done.genMs, lang())}`,
         note: ctx.t("fact.prevLine", {
           tokens: formatTokens(done.tokens),
           gen: formatSeconds(done.genMs),
@@ -273,14 +451,15 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
     })
     const session = createMemo(() => {
       const total = totals()
-      if (!total.steps) return { note: ctx.t("fact.noSteps") }
+      if (!total.steps) return { exact: undefined, note: ctx.t("fact.noSteps") }
       const notes = [ctx.plural("fact.countedSteps", total.steps, {
         tokens: formatTokens(total.tokens), duration: formatDuration(total.ms),
       })]
       notes.push(...waitNotes(ctx, total))
       if (total.approxMs > 0) notes.push(ctx.t("fact.partialApprox"))
       return {
-        value: `${total.approxMs > total.ms / 2 ? "~" : ""}${formatRate(rateOf(total.tokens, total.ms))} tok/s`,
+        value: `${total.approxMs > total.ms / 2 && prefs().showApprox ? "~" : ""}${formatRate(rateOf(total.tokens, total.ms))} tok/s`,
+        exact: `${total.approxMs > total.ms / 2 ? "~" : ""}${formatExactRate(rateOf(total.tokens, total.ms), lang())} tok/s · ${formatExactNumber(total.tokens, lang())} tokens · ${formatExactMs(total.ms, lang())}`,
         note: notes.join("\n"),
       }
     })
@@ -304,7 +483,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
           notes.push(ctx.t("fact.ttftWaitingElapsed", { elapsed: formatSeconds(Math.max(0, now() - current.startedAt)) }))
         }
       }
-      if (!done) return { note: notes[0] ?? ctx.t("fact.ttftNone") }
+      if (!done) return { exact: undefined, note: notes[0] ?? ctx.t("fact.ttftNone") }
       if (avg.steps > 0) {
         notes.push(ctx.plural("fact.ttftAvg", avg.steps, {
           avg: formatSeconds(avg.totalMs / avg.steps),
@@ -315,7 +494,8 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
       if (done.longWait) notes.push(ctx.t("note.longWait"))
       if (done.approx) notes.push(ctx.t("note.approx"))
       return {
-        value: `${done.approx || done.longWait ? "~" : ""}${formatSeconds(done.ms)}`,
+        value: `${(done.approx || done.longWait) && prefs().showApprox ? "~" : ""}${formatSeconds(done.ms)}`,
+        exact: `${done.approx || done.longWait ? "~" : ""}${formatExactMs(done.ms, lang())}`,
         note: notes.join(noteJoin()),
         model: done.model && modelLabel(done.model, lang()),
         pct: (done.ms / Math.max(done.ms, ttftMax(), 1)) * 100,
@@ -323,7 +503,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
     })
     const recent = createMemo(() => {
       const points = series().slice(-60)
-      return points.length ? stepBars(points, { width: 640, height: 96, maxBars: 60 }) : undefined
+      return points.length ? stepBars(points, { width: 640, height: 96, maxBars: 60, slowIDs: slowIDs() }) : undefined
     })
 
     return (
@@ -334,20 +514,20 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
               <span><ctx.ui.Icon name="branch" size="small" />{ctx.plural("badge.includesSubagents", snapshot().descendantCount)}</span>
             </Show>
             <Show when={incomplete()}>
-              <span class="opencode-tps-panel-warning"><ctx.ui.Icon name="info" size="small" />{historyNoteText(snapshot().history)}</span>
+              <span class="opencode-tps-panel-warning"><ctx.ui.Icon name="info" size="small" />{historyNoteText(snapshot().history, snapshot().historyReason)}</span>
             </Show>
           </div>
         </Show>
         <div class="opencode-tps-panel-cards">
-          <MetricCard kind="live" label={ctx.t("fact.liveLabel")} value={live().value} live={!!live().value}>
+          <MetricCard kind="live" label={ctx.t("fact.liveLabel")} value={live().value} exactValue={live().exact} live={!!live().value}>
             {live().note}
             <Show when={live().value && liveModels()}>{(model) => <span title={model()}>{model()}</span>}</Show>
           </MetricCard>
-          <MetricCard kind="previous" label={ctx.t("fact.prevLabel")} value={previous().value}>
+          <MetricCard kind="previous" label={ctx.t("fact.prevLabel")} value={previous().value} exactValue={previous().exact}>
             {previous().note}
             <Show when={previous().model}>{(model) => <span title={model()}>{model()}</span>}</Show>
           </MetricCard>
-          <MetricCard kind="average" label={ctx.t("fact.sessionLabel")} value={session().value} visual={
+          <MetricCard kind="average" label={ctx.t("fact.sessionLabel")} value={session().value} exactValue={session().exact} visual={
             <Show when={trend()}>
               {(points) => (
                 <svg class="opencode-tps-panel-spark" viewBox="0 0 100 32" preserveAspectRatio="none"
@@ -361,6 +541,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
             {session().note}
           </MetricCard>
           <MetricCard kind="runtime" label={ctx.t("fact.runtimeLabel")}
+            exactValue={runTotal() > 0 ? formatExactMs(runTotal(), lang()) : undefined}
             value={runTotal() > 0 ? `${bound()}${formatDuration(runTotal())}` : undefined}>
             <Show when={runShare()} fallback={ctx.t("fact.noRuntime")}>
               {(share) => <><RuntimeBar share={share()} /><RunLegend /></>}
@@ -368,7 +549,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
             <Show when={overlap() >= 1_000}><span>{ctx.t("fact.overlap", { duration: formatDuration(overlap()) })}</span></Show>
             <Show when={snapshot().run.capped > 0}><span>{ctx.plural("metric.cappedTools", snapshot().run.capped)}</span></Show>
           </MetricCard>
-          <MetricCard kind="ttft" label={ctx.t("fact.ttftLabel")} value={ttft().value}>
+          <MetricCard kind="ttft" label={ctx.t("fact.ttftLabel")} value={ttft().value} exactValue={ttft().exact}>
             <Show when={ttft().pct !== undefined}>
               <div class="opencode-tps-panel-meter" role="img" aria-label={ctx.t("viz.meter")}>
                 <span style={{ width: `${ttft().pct}%` }} />
@@ -378,6 +559,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
             <Show when={ttft().model}>{(model) => <span title={model()}>{model()}</span>}</Show>
           </MetricCard>
           <MetricCard kind="cache" label={ctx.t("fact.cacheLabel")} value={cacheInfo() ? formatPercent(cacheInfo()!.rate) : undefined}
+            exactValue={cacheInfo() ? `${formatExactRate(cacheInfo()!.rate * 100, lang())}% · ${formatExactNumber(cacheInfo()!.read, lang())} / ${formatExactNumber(cacheInfo()!.write, lang())} / ${formatExactNumber(cacheInfo()!.input, lang())}` : undefined}
             visual={<Show when={cacheInfo()}>{(cache) => <CacheRing rate={cache().rate} />}</Show>}>
             <Show when={cacheInfo()} fallback={ctx.t("fact.cacheNone")}>
               {(cache) => <>
@@ -390,13 +572,13 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
             </Show>
           </MetricCard>
         </div>
-        <Show when={recent()}>{(chart) => <StepChart chart={chart} recent clock={formatClock} />}</Show>
+        <Show when={recent()}>{(chart) => <StepChart chart={chart} recent clock={formatClock} showApprox={prefs().showApprox} onSelectStep={locateStep} />}</Show>
       </div>
     )
   }
 
   const modelRate = (totals: ModelDetailRow["totals"]) => totals
-    ? `${totals.approxMs > totals.ms / 2 ? "~" : ""}${formatRate(rateOf(totals.tokens, totals.ms))}`
+    ? `${totals.approxMs > totals.ms / 2 && prefs().showApprox ? "~" : ""}${formatRate(rateOf(totals.tokens, totals.ms))}`
     : "—"
   const modelTime = (ms?: number) => ms === undefined ? "—" : `${bound()}${formatDuration(ms)}`
   const modelTTFT = (ttft: ModelDetailRow["ttft"]) => ttft
@@ -441,38 +623,60 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
 
   const StepsSection = () => (
     <div class="opencode-tps-panel-section">
+      <FilterBar />
       <Show when={series().length > 0}
         fallback={<EmptyState icon="bullet-list" title={ctx.t("steps.empty")} hint={ctx.t("empty.stepsHint")} />}>
         <div class="opencode-tps-panel-section-head">
-          <h3>{ctx.plural("steps.title", series().length)}</h3>
+          <h3>{ctx.plural("steps.title", filteredSeries().length)}</h3>
           <ctx.ui.Button size="small" icon="copy" variant="ghost"
-            onClick={() => void copyText(stepsToCsv(series()), ctx.t("toast.csvCopied"))}>
+            onClick={() => void copyText(stepsToCsv(filteredSeries()), ctx.t("toast.csvCopied"))}>
             {ctx.t("steps.copyCsv")}
           </ctx.ui.Button>
         </div>
+        <Show when={targetKey() && targetIndex() >= 0}>
+          <div class="opencode-tps-panel-target-bar" role="status">
+            <span>{ctx.t("steps.located")}</span>
+            <button type="button" class="opencode-tps-panel-filter-clear" onClick={() => { setTargetKey(null); setStepLimit(STEP_PAGE) }}>
+              {ctx.t("steps.showLatest")}
+            </button>
+          </div>
+        </Show>
+        <Show when={filteredSeries().length === 0}>
+          <p class="opencode-tps-panel-note">{ctx.t("steps.filteredEmpty")}</p>
+        </Show>
         <ol class="opencode-tps-panel-steps">
           <For each={visibleSteps()}>
             {(point) => (
-              <li class="opencode-tps-panel-step">
+              <li
+                class="opencode-tps-panel-step"
+                data-step-key={stepKey(point)}
+                data-target={targetKey() === stepKey(point) || undefined}
+                tabindex={targetKey() === stepKey(point) ? -1 : undefined}
+              >
                 <div class="opencode-tps-panel-step-head">
                   <span class="opencode-tps-panel-step-model" title={modelLabel(point.model, lang())}>
                     {modelLabel(point.model, lang())}
                   </span>
-                  <strong>{point.approx ? "~" : ""}{formatRate(point.rate)} <span>tok/s</span></strong>
+                  <strong>{point.approx && prefs().showApprox ? "~" : ""}{formatRate(point.rate)} <span>tok/s</span></strong>
                 </div>
                 <div class="opencode-tps-panel-step-meta">
                   <time>{formatClock(point.at)}</time>
                   <Show when={snapshot().descendantCount > 0 && point.sessionID}>
                     <span class="opencode-tps-panel-step-session" title={point.sessionID}>{shortSession(point.sessionID)}</span>
                   </Show>
-                  <span>{formatTokens(point.tokens)} tok · {formatSeconds(point.genMs)}
+                  <span title={ctx.t("steps.preciseTitle", {
+                    tokens: formatExactNumber(point.tokens, lang()),
+                    gen: formatExactMs(point.genMs, lang()),
+                    wait: formatExactMs(point.waitMs, lang()),
+                  })}>{formatTokens(point.tokens)} tok · {formatSeconds(point.genMs)}
                     <Show when={point.waitMs > 0}>{ctx.t("steps.wait", { wait: formatSeconds(point.waitMs) })}</Show>
                   </span>
-                  <Show when={point.fromHistory || point.longWait || point.invisible}>
+                  <Show when={point.fromHistory || point.longWait || point.invisible || slowIDs().has(stepKey(point))}>
                     <span class="opencode-tps-panel-step-flags">
                       <Show when={point.fromHistory}><span>{ctx.t("steps.flagHistory")}</span></Show>
                       <Show when={point.longWait}><span class="opencode-tps-panel-warning">{ctx.t("steps.flagLongWait")}</span></Show>
                       <Show when={point.invisible}><span>{ctx.t("steps.flagInvisible")}</span></Show>
+                      <Show when={slowIDs().has(stepKey(point))}><span class="opencode-tps-panel-warning">{ctx.t("chart.flagSlow")}</span></Show>
                     </span>
                   </Show>
                 </div>
@@ -480,9 +684,17 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
             )}
           </For>
         </ol>
-        <Show when={stepLimit() < series().length}>
+        <Show when={!targetKey() && stepLimit() < filteredSeries().length}>
           <button type="button" class="opencode-tps-panel-more" onClick={() => setStepLimit((value) => value + STEP_PAGE)}>
-            {ctx.t("steps.showMore", { count: series().length - stepLimit() })}
+            {ctx.t("steps.showMore", { count: filteredSeries().length - stepLimit() })}
+          </button>
+        </Show>
+        <Show when={targetKey() && targetWindowSize() < filteredSeries().length}>
+          <button type="button" class="opencode-tps-panel-more" onClick={() => {
+            setTargetWindowSize((value) => value + STEP_PAGE)
+            setTargetAnchor((value) => value + STEP_PAGE / 2)
+          }}>
+            {ctx.t("steps.showMore", { count: filteredSeries().length - targetWindowSize() })}
           </button>
         </Show>
       </Show>
@@ -491,20 +703,51 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
 
   const ChartsSection = () => {
     const chart = createMemo(() => {
-      const points = series()
-      return points.length ? stepBars(points, { width: 640, height: 180, maxBars: 240 }) : undefined
+      const points = selectChartRange(filteredSeries(), view().chartRange as ChartRange)
+      return points.length ? stepBars(points, { width: 640, height: 180, maxBars: 240, slowIDs: slowIDs() }) : undefined
     })
+    const rangeOptions: Array<[ChartRange, string]> = [
+      ["10", "charts.range10"],
+      ["30", "charts.range30"],
+      ["60", "charts.range60"],
+      ["all", "charts.rangeAll"],
+    ]
     return (
       <div class="opencode-tps-panel-section">
-        <Show when={chart()} fallback={<EmptyState icon="waveform" title={ctx.t("charts.empty")} hint={ctx.t("empty.stepsHint")} />}>
+        <FilterBar />
+        <Show when={chart()} fallback={<EmptyState icon="waveform" title={series().length ? ctx.t("steps.filteredEmpty") : ctx.t("charts.empty")} hint={ctx.t("empty.stepsHint")} />}>
           {(data) => (
             <div>
-              <StepChart chart={data} clock={formatClock} />
+              <div class="opencode-tps-panel-chart-toolbar">
+                <div class="opencode-tps-panel-segmented" role="group" aria-label={ctx.t("settings.chartRange")}>
+                  <For each={rangeOptions}>{([value, label]) => (
+                    <button type="button" aria-pressed={view().chartRange === value} onClick={() => updateView({ chartRange: value })}>
+                      {ctx.t(label)}
+                    </button>
+                  )}</For>
+                </div>
+                <div class="opencode-tps-panel-segmented" role="group" aria-label={ctx.t("settings.chartType")}>
+                  <button type="button" aria-pressed={view().chartType === "bar"} onClick={() => updateView({ chartType: "bar" })}>{ctx.t("settings.chartType.bar")}</button>
+                  <button type="button" aria-pressed={view().chartType === "line"} onClick={() => updateView({ chartType: "line" })}>{ctx.t("settings.chartType.line")}</button>
+                </div>
+              </div>
+              <StepChart
+                chart={data}
+                clock={formatClock}
+                type={view().chartType}
+                showApprox={prefs().showApprox}
+                interactive
+                onSelectStep={locateStep}
+              />
               <p class="opencode-tps-panel-note">
                 {ctx.t("charts.noteTotal", { total: data().total })}
                 <Show when={data().sampledCount < data().total}>{ctx.plural("charts.noteSampled", data().sampledCount)}</Show>
+                {" "}
+                {ctx.t("charts.matched", { count: filteredSeries().length })}
                 {ctx.t("charts.avgNote")}
                 {ctx.t("charts.noteApprox")}
+                {" "}
+                {ctx.t("charts.locateHint")}
               </p>
             </div>
           )}
@@ -541,7 +784,10 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
     )
   }
 
-  const NotesSection = () => (
+  const NotesSection = () => {
+    const progress = createMemo(() => snapshot().historyProgress)
+    const percent = createMemo(() => progress().total > 0 ? Math.round((progress().complete / progress().total) * 100) : 0)
+    return (
     <div class="opencode-tps-panel-section">
       <div class="opencode-tps-panel-plot">
         <h3>{ctx.t("notes.stateTitle")}</h3>
@@ -552,11 +798,49 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
             {ctx.t(incomplete() ? "notes.incomplete" : "notes.complete")}
           </span>
         </div>
-        <Show when={incomplete()}><p class="opencode-tps-panel-note">{historyNoteText(snapshot().history)}</p></Show>
+        <Show when={incomplete()}><p class="opencode-tps-panel-note">{historyNoteText(snapshot().history, snapshot().historyReason)}</p></Show>
+        <Show when={!prefs().autoBackfill}><p class="opencode-tps-panel-note">{ctx.t("history.autoOff")}</p></Show>
+        <div class="opencode-tps-panel-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent()}>
+          <span style={{ width: `${percent()}%` }} />
+        </div>
+        <p class="opencode-tps-panel-note">
+          {ctx.t("history.progressTitle")} {percent()}%
+          {" · "}
+          {ctx.t("history.discovered", { count: progress().discovered })}
+          {" · "}
+          {ctx.t("history.completeCount", { count: progress().complete })}
+          {" · "}
+          {ctx.t("history.loadingCount", { count: progress().loading })}
+          {" · "}
+          {ctx.t("history.failedCount", { count: progress().failed })}
+          {" · "}
+          {ctx.t("history.partialCount", { count: progress().partial })}
+          {" · "}
+          {ctx.t("history.idleCount", { count: progress().idle })}
+        </p>
+        <Show when={progress().failed > 0}>
+          <ctx.ui.Button size="small" variant="ghost" icon="outline-rotate-clockwise" onClick={() => {
+            retryFailed()
+            notify(ctx.t("toast.historyRetryStarted"))
+          }}>
+            {ctx.t("history.retryFailed")}
+          </ctx.ui.Button>
+        </Show>
         <div class="opencode-tps-panel-fact">
-          {ctx.t("notes.reasoningLabel")}<span>{ctx.t(props.countReasoning ? "notes.yes" : "notes.no")}</span>
+          {ctx.t("notes.reasoningLabel")}<span>{ctx.t(prefs().countReasoning ? "notes.yes" : "notes.no")}</span>
         </div>
         <p class="opencode-tps-panel-note">{ctx.t("notes.reasoningNote")}</p>
+        <p class="opencode-tps-panel-note">
+          {ctx.t("settings.includeSubagents")}: {ctx.t(prefs().includeSubagents ? "notes.yes" : "notes.no")}
+          {" · "}
+          {ctx.t("settings.liveWindow")}: {formatExactMs(prefs().liveWindowMs, lang())}
+          {" · "}
+          {ctx.t("settings.longWait")}: {formatExactMs(prefs().longWaitMs, lang())}
+          {" · "}
+          {ctx.t("settings.historyLimit")}: {formatExactNumber(prefs().historyLimit, lang())}
+          {" · "}
+          {ctx.t("settings.backfillConcurrency")}: {formatExactNumber(prefs().backfillConcurrency, lang())}
+        </p>
       </div>
       <h3>{ctx.t("notes.glossaryTitle")}</h3>
       <dl class="opencode-tps-panel-notes">
@@ -565,10 +849,11 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
         </For>
       </dl>
     </div>
-  )
+    )
+  }
 
   return (
-    <div class="opencode-tps-panel" lang={lang()} data-sidebar={isSide() && frame.sidebar.opened()}>
+    <div class="opencode-tps-panel" lang={lang()} data-sidebar={isSide() && frame.sidebar.opened()} data-show-pulse={prefs().showPulse ? "true" : "false"}>
       <div class="opencode-tps-panel-head" data-reserve={frame.reserve()}>
         <Show when={isSide()}>
           <ctx.ui.IconButton icon="sidebar" class="opencode-tps-panel-toggle" label={ctx.t("panel.toggleSidebar")}
@@ -584,6 +869,12 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
             void saveText(`tps-summary-${sessionFileBase()}.md`, formatSessionSummary(summary(), lang())) },
           { label: ctx.t("panel.exportSteps"), icon: "bullet-list", onSelect: () =>
             void saveText(`tps-steps-${sessionFileBase()}.csv`, stepsToCsv(series())) },
+          { label: ctx.t("panel.exportFilteredCsv"), icon: "bullet-list", onSelect: () =>
+            void saveText(`tps-steps-filtered-${sessionFileBase()}.csv`, stepsToCsv(filteredSeries())) },
+          { label: ctx.t("panel.exportJson"), icon: "file-document", onSelect: () =>
+            void saveText(`tps-steps-filtered-${sessionFileBase()}.json`, stepsToJson(filteredSeries(), slowIDs())) },
+          { label: ctx.t("panel.exportMarkdownTable"), icon: "file-document", onSelect: () =>
+            void saveText(`tps-steps-filtered-${sessionFileBase()}.md`, stepsToMarkdown(filteredSeries(), slowIDs())) },
         ]} />
       </div>
       <div class="opencode-tps-panel-body">

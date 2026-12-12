@@ -27,6 +27,7 @@ const {
   formatCompactDuration,
   formatDuration,
   formatRate,
+  formatExactNumber,
   formatSeconds,
   formatTokens,
   formatSessionSummary,
@@ -43,6 +44,7 @@ const {
   modelKey,
   modelLabel,
   modelRunRows,
+  projectStepEntry,
   rateOf,
   ringStroke,
   runtimeWithOpen,
@@ -50,6 +52,8 @@ const {
   stepBars,
   stepSeries,
   stepsToCsv,
+  stepsToJson,
+  stepsToMarkdown,
   sumTokenUsage,
   totalsOf,
   trackOf,
@@ -337,12 +341,16 @@ writeFileSync(
     .replace('from "./history"', 'from "./history.ts"'),
 )
 writeFileSync(join(trackerDir, "history.ts"), readFileSync(join(repoRoot, "src/gui/history.ts"), "utf8"))
+writeFileSync(join(trackerDir, "filters.ts"), readFileSync(join(repoRoot, "src/gui/filters.ts"), "utf8")
+  .replace('from "./metrics"', 'from "./metrics.ts"'))
 writeFileSync(join(trackerDir, "seed.ts"), readFileSync(join(repoRoot, "src/gui/seed.ts"), "utf8")
   .replace('from "./tracker"', 'from "./tracker.ts"'))
 const { seedTranscript } = await import(pathToFileURL(join(trackerDir, "seed.ts")).href)
 
 const tracker = await import(pathToFileURL(join(trackerDir, "tracker.ts")).href)
 const history = await import(pathToFileURL(join(trackerDir, "history.ts")).href)
+const filters = await import(pathToFileURL(join(trackerDir, "filters.ts")).href)
+const preferences = await import(pathToFileURL(join(repoRoot, "src/gui/preferences.ts")).href)
 
 const handlers = new Map()
 const data = {
@@ -1521,8 +1529,9 @@ await first
 assert.equal(onceRuns, 1)
 history.disposeBackfills()
 
-// Changing the setting aborts in-flight reads, whose seeding closure captured
-// the old setting; they must not repopulate the cleared sessions.
+// Changing a metric setting reprojects retained measurements instead of
+// clearing sessions, so an in-flight read does not need to be aborted. Its
+// seeding closure stores raw output/reasoning and stays valid either way.
 let configureAborts = 0
 const configureBackfill = history.backfillOnce("srv:ses_configure", async (signal) => {
   await new Promise((_, reject) => {
@@ -1538,8 +1547,10 @@ const configureBackfill = history.backfillOnce("srv:ses_configure", async (signa
   return "complete"
 })
 tracker.configure(false)
+assert.equal(configureAborts, 0, "configure keeps in-flight reads; retained steps are reprojected")
+history.abortBackfill("srv:ses_configure")
 await configureBackfill.catch(() => {})
-assert.equal(configureAborts, 1, "configure aborts backfills captured under the old setting")
+assert.equal(configureAborts, 1, "explicit abort still cancels the read")
 tracker.configure(true)
 
 // Dispose alone (without the gui cleanup calling disposeBackfills) must also
@@ -2310,5 +2321,164 @@ assert.deepEqual(stalled.ids, ["fam_root", "fam_child"])
   assert.ok(peak > 1, "discovery actually runs concurrently")
 }
 console.log("subagent family aggregation assertions passed.")
+
+// 0.2.0: retained measurements reproject when reasoning/long-wait settings change.
+{
+  tracker.attach(data, "srv")
+  tracker.configure({ countReasoning: true, liveWindowMs: 2_000, longWaitMs: 10_000 })
+  const dynSES = { sessionID: "ses_dyn" }
+  const base = 20_000_000
+  emit("session.step.started", base, { ...dynSES, started: base, assistantMessageID: "dyn1", model: MODEL_A })
+  for (const offset of [1_500, 1_600, 1_700]) {
+    emit("session.reasoning.delta", base + offset, { ...dynSES, assistantMessageID: "dyn1", delta: "reasoning", model: MODEL_A })
+  }
+  for (const offset of [3_000, 4_000, 5_500]) {
+    emit("session.text.delta", base + offset, { ...dynSES, assistantMessageID: "dyn1", delta: "answer", model: MODEL_A })
+  }
+  emit("session.step.ended", base + 6_500, {
+    ...dynSES,
+    assistantMessageID: "dyn1",
+    tokens: { input: 0, output: 100, reasoning: 900, cache: { read: 0, write: 0 } },
+  })
+  const dynSnap = () => tracker.snapshot("srv", dynSES.sessionID)
+  assert.equal(dynSnap().entries.get("dyn1")?.tokens, 1_000)
+  assert.equal(dynSnap().entries.get("dyn1")?.genMs, 4_000)
+  assert.equal(dynSnap().ttft?.ms, 1_500)
+  assert.equal(dynSnap().ttftAverage.steps, 1)
+
+  tracker.configure({ countReasoning: false, liveWindowMs: 5_000, longWaitMs: 500 })
+  assert.equal(dynSnap().entries.get("dyn1")?.tokens, 100, "excluding reasoning keeps only output tokens")
+  assert.equal(dynSnap().entries.get("dyn1")?.genMs, 2_500, "the text window starts at the first text delta")
+  assert.equal(dynSnap().entries.get("dyn1")?.longWait, true, "the 1.5s first-output wait crosses the clamped threshold")
+  assert.equal(dynSnap().ttft?.ms, 1_500, "measured TTFT survives reprojection")
+  assert.equal(dynSnap().ttftAverage.longWaitSteps, 1, "TTFT long-wait count is rebuilt for the new threshold")
+
+  tracker.configure({ countReasoning: true, liveWindowMs: 2_000, longWaitMs: 10_000 })
+  assert.equal(dynSnap().entries.get("dyn1")?.tokens, 1_000, "reasoning tokens return when re-enabled")
+  assert.equal(dynSnap().entries.get("dyn1")?.genMs, 4_000)
+  assert.equal(dynSnap().entries.get("dyn1")?.longWait, false)
+  assert.equal(dynSnap().ttftAverage.longWaitSteps, 0)
+
+  // A reasoning-only history step disappears from the current projection when
+  // reasoning is excluded, but its raw measurement remains available.
+  tracker.seedStep("srv", "ses_dynhist", "rh1", 0, 30_000_000, 30_002_000, MODEL_A, 50)
+  assert.equal(tracker.snapshot("srv", "ses_dynhist").entries.get("rh1")?.tokens, 50)
+  tracker.configure({ countReasoning: false })
+  assert.equal(tracker.snapshot("srv", "ses_dynhist").entries.has("rh1"), false)
+  tracker.configure({ countReasoning: true })
+  assert.equal(tracker.snapshot("srv", "ses_dynhist").entries.get("rh1")?.tokens, 50)
+
+  const projected = projectStepEntry(
+    { id: "p1", tokens: 1_000, genMs: 10_000, waitMs: 0, approx: true, longWait: false, fromHistory: true, at: 1, outputTokens: 100, reasoningTokens: 900 },
+    { countReasoning: false, longWaitMs: 10_000 },
+  )
+  assert.equal(projected.tokens, 100)
+  assert.equal(formatExactNumber(12_345, "en"), "12,345")
+}
+
+// 0.2.0: composable filters, slow classification, range selection and exports.
+{
+  const mk = (id, overrides = {}) => ({
+    id, at: 1_000, sessionID: "root", model: "p/m", tokens: 100, genMs: 1_000, waitMs: 0,
+    rate: 100, approx: false, longWait: false, fromHistory: false, invisible: false,
+    ...overrides,
+  })
+  const points = [
+    mk("a", { at: 1 }),
+    mk("b", { at: 2 }),
+    mk("c", { at: 3 }),
+    mk("d", { at: 4 }),
+    mk("e", { at: 5 }),
+    mk("slow", { at: 6, rate: 10 }),
+    mk("hist", { at: 7, model: "p/other", fromHistory: true, approx: true }),
+    mk("child", { at: 8, sessionID: "child", model: "p/other", longWait: true, waitMs: 20_000 }),
+    mk("inv", { at: 9, sessionID: "child", model: "p/other", invisible: true, waitMs: 5_000 }),
+  ]
+  const slow = filters.classifySlowSteps(points)
+  assert.ok(slow.has("root\nslow"), "below half of the same-model recent median is slow")
+  assert.ok(!slow.has("root\na"), "the first measured step has no baseline")
+  const filtered = filters.filterSteps(points, {
+    model: "p/other", sessionID: "", source: "all", accuracy: "all", wait: "all", slowOnly: false,
+  }, "root", slow)
+  assert.deepEqual(filtered.map((item) => item.id), ["hist", "child", "inv"])
+  assert.deepEqual(
+    filters.filterSteps(points, { ...filters.DEFAULT_STEP_FILTER, source: "history" }, "root", slow).map((item) => item.id),
+    ["hist"],
+  )
+  assert.deepEqual(
+    filters.filterSteps(points, { ...filters.DEFAULT_STEP_FILTER, wait: "long" }, "root", slow).map((item) => item.id),
+    ["child"],
+  )
+  assert.deepEqual(
+    filters.filterSteps(points, { ...filters.DEFAULT_STEP_FILTER, slowOnly: true }, "root", slow).map((item) => item.id),
+    ["slow"],
+  )
+  assert.deepEqual(filters.selectChartRange(points, "10").length, 9)
+  assert.deepEqual(filters.selectChartRange(points, "all").map((item) => item.id), points.map((item) => item.id))
+  assert.equal(filters.findStepIndex(points, { sessionID: "child", id: "child" }), 7)
+
+  const bars = stepBars(points, { width: 640, height: 180, maxBars: 240, slowIDs: slow })
+  assert.equal(bars.bars.find((bar) => bar.id === "slow")?.slow, true)
+  assert.equal(bars.bars.find((bar) => bar.id === "child")?.longWait, true)
+  assert.match(stepsToJson(points, slow), /"slow": true/)
+  assert.match(stepsToMarkdown(points, slow), /\| slow \|/)
+  assert.match(stepsToMarkdown(points, slow), /long-wait/)
+}
+
+// 0.2.0: preference normalization and the reasoning option fallback.
+{
+  const resolved = preferences.resolveGlobalPreferences({ countReasoning: "bogus", liveWindowMs: 2_600, historyLimit: 9_999 }, false)
+  assert.equal(resolved.countReasoning, false, "follow mode uses the plugin option")
+  assert.equal(resolved.liveWindowMs, 3_000, "numeric options snap to the nearest offered value")
+  assert.equal(resolved.historyLimit, 5_000)
+  assert.equal(preferences.resolveGlobalPreferences({ countReasoning: "on" }, false).countReasoning, true)
+  assert.deepEqual(preferences.normalizeSessionPreferences(null), preferences.DEFAULT_SESSION_PREFERENCES)
+  assert.equal(preferences.normalizeSessionPreferences({ section: "charts", slowOnly: true }).section, "charts")
+}
+
+// 0.2.0: dynamic scheduler limit and explicit history read limits/reasons.
+{
+  const gate = Promise.withResolvers()
+  const started = []
+  history.setServerConcurrency("dyn-sched", 2)
+  const tasks = [1, 2, 3].map((index) => history.scheduleServerRequest(`dyn-sched`, "history", async () => {
+    started.push(index)
+    await gate.promise
+    return index
+  }))
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(history.requestSchedulerStats("dyn-sched").limit, 2)
+  assert.equal(history.requestSchedulerStats("dyn-sched").peak, 2)
+  assert.equal(history.requestSchedulerStats("dyn-sched").queued, 1)
+  history.setServerConcurrency("dyn-sched", 4)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(started.length, 3, "raising the limit starts queued work")
+  gate.resolve()
+  await Promise.all(tasks)
+
+  let seeded = 0
+  let readResult
+  const client = {
+    message: {
+      list: async ({ limit, cursor }) => cursor
+        ? { data: [{ id: "m3", type: "assistant" }], cursor: { next: "c3" } }
+        : { data: [{ id: "m1", type: "assistant" }, { id: "m2", type: "assistant" }], cursor: { next: "c2" } },
+    },
+  }
+  const outcome = await history.fetchHistory(
+    client,
+    "sess",
+    () => { seeded += 1 },
+    undefined,
+    {
+      maxMessages: 2,
+      onResult: (result) => { readResult = result },
+    },
+  )
+  assert.equal(outcome, "partial")
+  assert.equal(readResult.reason, "history-limit")
+  assert.equal(seeded, 1, "only the first capped page is seeded")
+}
+console.log("0.2.0 dynamic settings, filters, preferences and history assertions passed.")
 
 console.log("\nAll metric replay assertions passed.")

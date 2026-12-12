@@ -1,9 +1,10 @@
 import { batch, createRoot, createSignal, getOwner, runWithOwner, untrack, type Owner, type Setter } from "solid-js"
 import type { MountedSession } from "@opencode/plugin/gui"
-import { MAX_DESCENDANTS, abortBackfill, aggregateHistoryStatus, disposeBackfills, fetchDescendantIDs, type BackfillResult, type HistoryStatus } from "./history"
+import { MAX_DESCENDANTS, abortBackfill, aggregateHistoryStatus, disposeBackfills, fetchDescendantIDs, type BackfillResult, type HistoryFailureReason, type HistoryStatus } from "./history"
 import {
   DEFAULT_CHARS_PER_TOKEN,
   LONG_WAIT_MS,
+  MAX_LIVE_WINDOW_MS,
   RATIO_MAX,
   RATIO_MIN,
   TOOL_RUN_CAP_MS,
@@ -15,12 +16,15 @@ import {
   mergeTtftBuckets,
   mergeTtftByModel,
   modelKey,
+  projectStepEntry,
   type ModelRef,
   type OpenSpan,
   type RunInfo,
   type Sample,
   type Span,
   type StepEntry,
+  type StepMetricSettings,
+  type StoredStepTiming,
   type TokenUsageLike,
   unionRunInfos,
 } from "./metrics"
@@ -59,6 +63,17 @@ export interface LiveState {
   toolChars: number
   samples: Sample[]
   ratio: number
+  textFirstCountedAt: number
+  reasoningFirstCountedAt: number
+  toolFirstCountedAt: number
+  textLastDeltaAt: number
+  reasoningLastDeltaAt: number
+  textLastActivityAt: number
+  allLastActivityAt: number
+  textCountedDeltas: number
+  reasoningCountedDeltas: number
+  textChars: number
+  reasoningChars: number
 }
 
 export interface TtftAverage {
@@ -87,6 +102,16 @@ export interface Snapshot {
   /** Per-model run-time intervals; tool spans use the model of their step. */
   models: readonly ModelSnapshot[]
   history: HistoryStatus
+  historyReason?: HistoryFailureReason
+  historyProgress: {
+    discovered: number
+    total: number
+    complete: number
+    loading: number
+    failed: number
+    partial: number
+    idle: number
+  }
   /**
    * Live states of the running members merged into this snapshot. For a
    * single-session snapshot this is `[live]` while running, else empty;
@@ -140,6 +165,8 @@ interface SessionState {
   running: boolean
   live: LiveState
   entries: Map<string, StepEntry>
+  /** Canonical retained steps, including ones currently projected to zero tokens. */
+  rawSteps: Map<string, StepEntry>
   messages: Map<string, MessageStats>
   /** Existing messages not yet confirmed by this server read. */
   unverified?: Set<string>
@@ -151,6 +178,8 @@ interface SessionState {
   touched: number
   runtime: RuntimeState
   history: HistoryStatus
+  historyReason?: HistoryFailureReason
+  discoveryReason?: HistoryFailureReason
   /** Question forms waiting for the user: form ID → tool call ID. */
   forms: Map<string, string>
   /**
@@ -214,7 +243,20 @@ interface Attachment {
 
 /** One live subscription set per server; see `attach`. */
 const attachments = new Map<string, Attachment>()
-let configured = true
+export interface MetricSettings extends StepMetricSettings {
+  liveWindowMs: number
+}
+
+let metricSettings: MetricSettings = {
+  countReasoning: true,
+  liveWindowMs: WINDOW_MS,
+  longWaitMs: LONG_WAIT_MS,
+}
+
+/** Current metric settings (read inside an already-subscribed memo). */
+export function currentMetricSettings(): MetricSettings {
+  return { ...metricSettings }
+}
 /** Defer notifications while a page of history is seeded (see batchSeeds). */
 let batchDepth = 0
 const pendingStructural = new Set<string>()
@@ -548,6 +590,7 @@ export async function discoverFamily(
   rootID: string,
   client: () => MountedSession["server"]["client"],
   signal: AbortSignal,
+  onResult?: (result: BackfillResult, reason?: HistoryFailureReason) => void,
 ): Promise<BackfillResult> {
   const revision = ++familyRevision
   const active = discovering.get(serverID) ?? { readers: 0 }
@@ -555,10 +598,15 @@ export async function discoverFamily(
   discovering.set(serverID, active)
   const found = new Map<string, { parentID: string; tokens: TokenUsageLike }>()
   const complete = new Set<string>()
+  let truncatedReason: HistoryFailureReason | undefined
   try {
     const result = await fetchDescendantIDs(client, rootID, signal,
       (child, parentID, info) => found.set(child, { parentID, tokens: info.tokens }),
-      MAX_DESCENDANTS, (id) => complete.add(id), { scope: serverID, priority: "discovery" })
+      MAX_DESCENDANTS, (id) => complete.add(id), {
+        scope: serverID,
+        priority: "discovery",
+        onTruncated: (reason) => { truncatedReason = reason },
+      })
     if (signal.aborted) return "failed"
     const links = parentLinks(serverID)
     const affected = new Set<string>([rootID])
@@ -595,7 +643,9 @@ export async function discoverFamily(
     }
     flushPending()
     // setDiscovery publishes the new links and status in one refresh.
-    return result.truncated ? "partial" : "complete"
+    const outcome: BackfillResult = result.truncated ? "partial" : "complete"
+    onResult?.(outcome, truncatedReason)
+    return outcome
   } finally {
     if (--active.readers === 0 && discovering.get(serverID) === active) discovering.delete(serverID)
   }
@@ -623,14 +673,16 @@ export function historyStatus(serverID: string, sessionID: string): HistoryStatu
   return sessions.get(key(serverID, sessionID))?.history ?? "idle"
 }
 
-export function setHistory(serverID: string, sessionID: string, status: HistoryStatus) {
+export function setHistory(serverID: string, sessionID: string, status: HistoryStatus, reason?: HistoryFailureReason) {
   const state = ensure(key(serverID, sessionID))
-  if (state.history === status) return
+  if (state.history === status && state.historyReason === reason) return
   if (status === "loading") {
     state.unverified ??= new Set(state.messages.keys())
+    state.historyReason = undefined
   } else {
     if (status === "complete" && state.unverified?.size) reconcileMessages(state, state.unverified)
     state.unverified = undefined
+    state.historyReason = reason
   }
   state.history = status
   notify(state)
@@ -641,9 +693,10 @@ export function discoveryStatus(serverID: string, sessionID: string) {
   return sessions.get(key(serverID, sessionID))?.discovery ?? "idle"
 }
 
-export function setDiscovery(serverID: string, sessionID: string, status: HistoryStatus) {
+export function setDiscovery(serverID: string, sessionID: string, status: HistoryStatus, reason?: HistoryFailureReason) {
   const state = ensure(key(serverID, sessionID))
   state.discovery = status
+  state.discoveryReason = status === "loading" ? undefined : reason
   batch(() => {
     notify(state)
     if (status !== "loading") queueExact(serverID, sessionID, "membership")
@@ -668,6 +721,17 @@ function freshLive(ratio = DEFAULT_CHARS_PER_TOKEN, model?: string, stepID = "")
     toolChars: 0,
     samples: [],
     ratio,
+    textFirstCountedAt: 0,
+    reasoningFirstCountedAt: 0,
+    toolFirstCountedAt: 0,
+    textLastDeltaAt: 0,
+    reasoningLastDeltaAt: 0,
+    textLastActivityAt: 0,
+    allLastActivityAt: 0,
+    textCountedDeltas: 0,
+    reasoningCountedDeltas: 0,
+    textChars: 0,
+    reasoningChars: 0,
   }
 }
 
@@ -692,6 +756,7 @@ const EMPTY: Snapshot = {
   run: EMPTY_RUN,
   models: [],
   history: "idle",
+  historyProgress: { discovered: 0, total: 0, complete: 0, loading: 0, failed: 0, partial: 0, idle: 0 },
   lives: [],
   familyIDs: [],
   descendantCount: 0,
@@ -732,6 +797,7 @@ function reconcileMessages(state: SessionState, missing: Set<string>) {
     state.removed.add(id)
     state.messages.delete(id)
     state.entries.delete(id)
+    state.rawSteps.delete(id)
   }
   state.entriesVersion = ++entriesVersion
   const open = state.runtime.open
@@ -778,6 +844,7 @@ function ensure(id: string): SessionState {
       sessionID: split >= 0 ? id.slice(split + 1) : id,
       entriesVersion: ++entriesVersion,
       entries: new Map(),
+      rawSteps: new Map(),
       messages: new Map(),
       removed: new Set(),
       ttft: undefined,
@@ -875,7 +942,7 @@ export function batchSeeds<T>(run: () => T): T {
  */
 function mergeStep(state: SessionState, step: StepEntry): boolean {
   if (state.removed.has(step.id)) return false
-  const previous = state.entries.get(step.id)
+  const previous = state.rawSteps.get(step.id) ?? state.entries.get(step.id)
 
   if (previous) {
     if (step.fromHistory) return false
@@ -883,25 +950,84 @@ function mergeStep(state: SessionState, step: StepEntry): boolean {
     if (!previous.fromHistory && step.approx) return false
   }
 
-  state.entries.set(step.id, step)
+  state.rawSteps.set(step.id, step)
+  if (step.tokens > 0) state.entries.set(step.id, step)
+  else state.entries.delete(step.id)
   state.entriesVersion = ++entriesVersion
   return true
 }
 
-export function configure(countReasoning: boolean) {
+function rebuildTtft(state: SessionState) {
+  const ordered = Array.from(state.messages.values()).sort(
+    (left, right) => (left.finishedAt ?? 0) - (right.finishedAt ?? 0),
+  )
+  state.ttft = undefined
+  state.ttftAverage = { totalMs: 0, steps: 0, longWaitSteps: 0 }
+  state.ttftByModel.clear()
+  for (const message of ordered) {
+    if (message.ttft === undefined) continue
+    const sample = message.ttft ? { ...message.ttft, longWait: message.ttft.ms > metricSettings.longWaitMs } : null
+    recordTtft(state, sample)
+  }
+}
+
+function normalizeMetricSettings(next: boolean | Partial<MetricSettings>): MetricSettings {
+  const partial = typeof next === "boolean" ? { countReasoning: next } : next
+  return {
+    countReasoning: partial.countReasoning ?? metricSettings.countReasoning,
+    liveWindowMs: clamp(
+      Number.isFinite(partial.liveWindowMs) ? partial.liveWindowMs! : metricSettings.liveWindowMs,
+      1_000,
+      MAX_LIVE_WINDOW_MS,
+    ),
+    longWaitMs: clamp(
+      Number.isFinite(partial.longWaitMs) ? partial.longWaitMs! : metricSettings.longWaitMs,
+      1_000,
+      60_000,
+    ),
+  }
+}
+
+export function configure(next: boolean | Partial<MetricSettings>) {
   initRoot()
-  if (configured === countReasoning) return
-  configured = countReasoning
-  // In-flight reads captured the old setting in their seeding closure; abort
-  // them so they cannot repopulate the cleared sessions with stale entries.
-  disposeBackfills()
-  sessions.clear()
-  familyCache.clear()
+  const settings = normalizeMetricSettings(next)
+  if (
+    settings.countReasoning === metricSettings.countReasoning &&
+    settings.liveWindowMs === metricSettings.liveWindowMs &&
+    settings.longWaitMs === metricSettings.longWaitMs
+  ) return
+
+  const reproject = settings.countReasoning !== metricSettings.countReasoning || settings.longWaitMs !== metricSettings.longWaitMs
+  const waitChanged = settings.longWaitMs !== metricSettings.longWaitMs
+  metricSettings = settings
+
+  if (reproject) {
+    familyCache.clear()
+    for (const state of sessions.values()) {
+      let changed = false
+      const entries = new Map<string, StepEntry>()
+      for (const [id, raw] of state.rawSteps) {
+        if (state.removed.has(id)) continue
+        const projected = projectStepEntry(raw, settings)
+        if (projected !== raw) {
+          state.rawSteps.set(id, projected)
+          changed = true
+        }
+        if (projected.tokens > 0) entries.set(id, projected)
+      }
+      if (changed) {
+        state.entries = entries
+        state.entriesVersion = ++entriesVersion
+      }
+      if (waitChanged) rebuildTtft(state)
+      queueChange(state.serverID, state.sessionID, "structural")
+      queueChange(state.serverID, state.sessionID, "live")
+    }
+  } else {
+    for (const id of liveSignals.keys()) pendingLive.add(id)
+  }
   for (const id of structuralSignals.keys()) pendingStructural.add(id)
-  for (const id of liveSignals.keys()) pendingLive.add(id)
-  for (const id of membershipSignals.keys()) pendingMembership.add(id)
   pendingGlobal = true
-  refreshMembers()
   flushPending()
 }
 
@@ -988,6 +1114,16 @@ export function snapshot(serverID: string, sessionID: string): Snapshot {
       }
     }),
     history: state.history,
+    historyReason: state.historyReason ?? state.discoveryReason,
+    historyProgress: {
+      discovered: 1,
+      total: 1,
+      complete: state.history === "complete" ? 1 : 0,
+      loading: state.history === "loading" || state.discovery === "loading" ? 1 : 0,
+      failed: state.history === "failed" || state.discovery === "failed" ? 1 : 0,
+      partial: state.history === "partial" || state.discovery === "partial" ? 1 : 0,
+      idle: state.history === "idle" && state.discovery === "idle" ? 1 : 0,
+    },
     lives: state.running && !state.live.streamedAt ? [state.live] : [],
     familyIDs: [sessionID],
     descendantCount: 0,
@@ -1089,9 +1225,18 @@ export function snapshotFamily(serverID: string, rootID: string, ids = familyIDs
     }
   }
 
-  const statuses = states.slice(0, MAX_DESCENDANTS + 1).map((state) => state?.history ?? "idle")
+  const cappedStates = states.slice(0, MAX_DESCENDANTS + 1)
+  const statuses = cappedStates.map((state) => state?.history ?? "idle")
   if (states[0]?.discovery) statuses.push(states[0].discovery)
   if (ids.length > MAX_DESCENDANTS + 1) statuses.push("partial")
+  const countStatus = (status: HistoryStatus) => statuses.filter((item) => item === status).length
+  const progressTotal = cappedStates.length + (states[0]?.discovery ? 1 : 0)
+  const historyReason =
+    cappedStates.find((state) => state?.history === "failed")?.historyReason ??
+    (states[0]?.discovery === "failed" ? states[0].discoveryReason : undefined) ??
+    cappedStates.find((state) => state?.history === "partial")?.historyReason ??
+    (states[0]?.discovery === "partial" ? states[0].discoveryReason : undefined) ??
+    (ids.length > MAX_DESCENDANTS + 1 ? "descendant-limit" as const : undefined)
   const merged: Snapshot = {
     running: runningStates.length > 0,
     live: primaryLive,
@@ -1102,6 +1247,16 @@ export function snapshotFamily(serverID: string, rootID: string, ids = familyIDs
     run: unionRunInfos(present.map(sessionRunInfo)),
     models: Array.from(modelRuns, ([model, runs]) => ({ key: model, run: unionRunInfos(runs) })),
     history: aggregateHistoryStatus(statuses),
+    historyReason,
+    historyProgress: {
+      discovered: ids.length,
+      total: progressTotal,
+      complete: countStatus("complete"),
+      loading: countStatus("loading"),
+      failed: countStatus("failed"),
+      partial: countStatus("partial"),
+      idle: countStatus("idle"),
+    },
     lives: runningStates.map((state) => state.live),
     familyIDs: ids,
     descendantCount: ids.length - 1,
@@ -1123,25 +1278,28 @@ export function seedStep(
   serverID: string,
   sessionID: string,
   id: string,
-  tokens: number,
+  outputTokens: number,
   created: number,
   end: number,
   model?: ModelRef,
+  reasoningTokens = 0,
 ) {
   // A message without a usable start cannot contribute a rate. Millisecond
   // timestamps can legitimately be equal for a very fast step; keep it with a
   // 1 ms floor instead of dropping its tokens. Non-finite token counts are
   // rejected too: NaN comparisons are false, so they would otherwise slip
   // through and poison every total.
-  if (!Number.isFinite(tokens) || tokens <= 0 || !Number.isFinite(created) || !Number.isFinite(end)) return
+  const output = Number.isFinite(outputTokens) ? Math.max(0, outputTokens) : Number.NaN
+  const reasoning = Number.isFinite(reasoningTokens) ? Math.max(0, reasoningTokens) : Number.NaN
+  if (!Number.isFinite(output) || !Number.isFinite(reasoning) || output + reasoning <= 0 || !Number.isFinite(created) || !Number.isFinite(end)) return
   if (!(created > 0) || end < created) return
 
   const state = ensure(key(serverID, sessionID))
   if (state.removed.has(id)) return
   messageStats(state, id)
-  const changed = mergeStep(state, {
+  const canonical: StepEntry = {
     id,
-    tokens,
+    tokens: output + (metricSettings.countReasoning ? reasoning : 0),
     genMs: Math.max(1, end - created),
     waitMs: 0,
     approx: true,
@@ -1149,7 +1307,10 @@ export function seedStep(
     fromHistory: true,
     at: end,
     model: modelKey(model),
-  })
+    outputTokens: output,
+    reasoningTokens: reasoning,
+  }
+  const changed = mergeStep(state, canonical)
 
   // A transcript message is finished unless this is the step still streaming.
   if (!state.running || state.live.stepID !== id) markMessageClosed(state, id, end)
@@ -1406,28 +1567,36 @@ function push(
   const live = state.live
   const time = at > 0 ? at : Date.now()
 
-  // TTFT only counts text/reasoning, so record it before the countReasoning
-  // gate. Reasoning hidden from TPS still counts as the first text token.
+  // TTFT only counts text/reasoning. Both kinds are retained separately so a
+  // later reasoning-setting change can reproject the live and finished step.
   markFirstText(live, time)
+  live.allLastActivityAt = Math.max(live.allLastActivityAt, time)
 
   if (kind === "reasoning") {
     live.sawReasoningOutput = true
-    // TTFT was recorded above; still publish that change even though the
-    // reasoning delta itself is excluded from the TPS counters.
-    if (!configured) {
-      liveNotify(state)
-      return
-    }
+    if (live.reasoningFirstCountedAt === 0) live.reasoningFirstCountedAt = time
+    live.reasoningLastDeltaAt = time
+    live.reasoningCountedDeltas += 1
+    live.reasoningChars += delta.length
+  } else {
+    if (live.textFirstCountedAt === 0) live.textFirstCountedAt = time
+    live.textLastDeltaAt = time
+    live.textLastActivityAt = Math.max(live.textLastActivityAt, time)
+    live.textCountedDeltas += 1
+    live.textChars += delta.length
   }
 
-  if (live.firstCountedAt === 0) live.firstCountedAt = time
-  live.lastDeltaAt = time
-  live.lastActivityAt = time
-  live.countedDeltas += 1
-  live.stepChars += delta.length
-  live.samples.push({ at: time, chars: delta.length })
+  const counted = kind === "text" || metricSettings.countReasoning
+  if (counted) {
+    if (live.firstCountedAt === 0) live.firstCountedAt = time
+    live.lastDeltaAt = time
+    live.lastActivityAt = time
+    live.countedDeltas += 1
+    live.stepChars += delta.length
+  }
+  live.samples.push({ at: time, chars: delta.length, kind })
 
-  const cutoff = time - WINDOW_MS
+  const cutoff = time - MAX_LIVE_WINDOW_MS
   while (live.samples.length > 0 && live.samples[0]!.at < cutoff) live.samples.shift()
 
   if (state.running) liveNotify(state)
@@ -1448,6 +1617,7 @@ function toolInputStart(serverID: string, sessionID: string, assistantMessageID:
   // that emits a tool call before text would exclude the tool-argument
   // generation time from the denominator and inflate its TPS.
   if (state.live.firstCountedAt === 0) state.live.firstCountedAt = time
+  if (state.live.toolFirstCountedAt === 0) state.live.toolFirstCountedAt = time
   notify(state)
 }
 
@@ -1457,6 +1627,9 @@ function toolInputEnd(serverID: string, sessionID: string, assistantMessageID: s
   const time = at > 0 ? at : Date.now()
   markFirstOutput(state.live, time)
   if (state.live.firstCountedAt === 0) state.live.firstCountedAt = time
+  if (state.live.toolFirstCountedAt === 0) state.live.toolFirstCountedAt = time
+  state.live.textLastActivityAt = Math.max(state.live.textLastActivityAt, time)
+  state.live.allLastActivityAt = Math.max(state.live.allLastActivityAt, time)
   state.live.lastActivityAt = Math.max(state.live.lastActivityAt, time)
   state.live.toolChars += typeof text === "string" ? text.length : 0
   notify(state)
@@ -1504,6 +1677,8 @@ function toolEnd(serverID: string, sessionID: string, id: string, assistantMessa
     // A success seen without any earlier tool event still proves the step
     // produced output; without this it would be misclassified as invisible.
     markFirstOutput(state.live, time)
+    state.live.textLastActivityAt = Math.max(state.live.textLastActivityAt, time)
+    state.live.allLastActivityAt = Math.max(state.live.allLastActivityAt, time)
     state.live.lastActivityAt = Math.max(state.live.lastActivityAt, time)
   }
   if (settles || (isCurrent && !ownerClosed)) notify(state)
@@ -1518,6 +1693,8 @@ function streamed(serverID: string, sessionID: string, assistantMessageID: strin
   if (state.live.startedAt > 0 && time < state.live.startedAt) return
   noteLiveMessage(state, assistantMessageID)
   state.live.streamedAt = Math.max(state.live.streamedAt, time)
+  state.live.textLastActivityAt = Math.max(state.live.textLastActivityAt, time)
+  state.live.allLastActivityAt = Math.max(state.live.allLastActivityAt, time)
   state.live.lastActivityAt = Math.max(state.live.lastActivityAt, time)
   // The provider stream is over; tools may still run, but model time ends here.
   if (state.live.startedAt > 0 && time >= state.live.startedAt) {
@@ -1561,7 +1738,7 @@ function finish(
     tokens && Number.isFinite(tokens.output) ? Math.max(0, tokens.output) : 0
   const reasoningTokens =
     tokens && Number.isFinite(tokens.reasoning) ? Math.max(0, tokens.reasoning) : 0
-  const produced = outputTokens + (configured ? reasoningTokens : 0)
+  const produced = outputTokens + (metricSettings.countReasoning ? reasoningTokens : 0)
   const end = at > 0 ? at : Date.now()
   // Only a stream boundary after this step started is usable; anything else
   // is a stale event and must not truncate (and discard) the open span.
@@ -1587,7 +1764,7 @@ function finish(
     // reasoning output. Measuring from the first visible delta would then
     // inflate the rate, so the whole step is marked approximate.
     const hiddenReasoning = reasoningTokens > 0 && !live.sawReasoningOutput
-    const ignoredReasoning = configured && hiddenReasoning
+    const ignoredReasoning = metricSettings.countReasoning && hiddenReasoning
 
     const measured = measureStep({
       startedAt: live.startedAt,
@@ -1599,13 +1776,30 @@ function finish(
       countedDeltas: live.countedDeltas,
       ignoredReasoning,
       end,
+      longWaitMs: metricSettings.longWaitMs,
     })
 
-    if (produced > 0) {
+    if (outputTokens + reasoningTokens > 0) {
       // Failed attempts never enter the session average: their partial tokens
       // describe a step the user never received. The successful retry that
       // follows records its own numbers.
       if (!failed) {
+        const timing: StoredStepTiming = {
+          startedAt: live.startedAt,
+          firstOutputAt: live.firstOutputAt,
+          streamedAt: streamedEnd,
+          end,
+          textFirstCountedAt: live.textFirstCountedAt,
+          reasoningFirstCountedAt: live.reasoningFirstCountedAt,
+          toolFirstCountedAt: live.toolFirstCountedAt,
+          textLastDeltaAt: live.textLastDeltaAt,
+          reasoningLastDeltaAt: live.reasoningLastDeltaAt,
+          textLastActivityAt: live.textLastActivityAt,
+          allLastActivityAt: live.allLastActivityAt,
+          textDeltas: live.textCountedDeltas,
+          reasoningDeltas: live.reasoningCountedDeltas,
+          sawReasoningOutput: live.sawReasoningOutput,
+        }
         mergeStep(state, {
           id: assistantMessageID,
           tokens: produced,
@@ -1617,6 +1811,9 @@ function finish(
           at: stepEnd,
           model: live.model,
           invisible: measured.invisible,
+          outputTokens,
+          reasoningTokens,
+          timing,
         })
       }
 
@@ -1624,7 +1821,7 @@ function finish(
       // chars/token ratio from the previous completed step. The ratio is just
       // calibration, so partial output from a failed attempt still helps.
       const chars = live.stepChars + live.toolChars
-      if (chars >= 32 && !ignoredReasoning) {
+      if (chars >= 32 && produced > 0 && !ignoredReasoning) {
         const sample = clamp(chars / produced, RATIO_MIN, RATIO_MAX)
         ratio = clamp(live.ratio * 0.5 + sample * 0.5, RATIO_MIN, RATIO_MAX)
       }
@@ -1641,7 +1838,7 @@ function finish(
             ms: ttftMs,
             at: end,
             approx: hiddenReasoning,
-            longWait: ttftMs > LONG_WAIT_MS,
+            longWait: ttftMs > metricSettings.longWaitMs,
             stale: false,
             model: live.model,
           }
@@ -1692,6 +1889,7 @@ function reset(serverID: string, sessionID: string) {
   }
 
   state.entries = new Map()
+  state.rawSteps.clear()
   state.entriesVersion = ++entriesVersion
   state.messages.clear()
   state.removed.clear()
@@ -1706,6 +1904,8 @@ function reset(serverID: string, sessionID: string) {
   state.settledForms.clear()
   state.reconciling = false
   state.history = "idle"
+  state.historyReason = undefined
+  state.discoveryReason = undefined
   notify(state)
   signalChange(serverID, sessionID, "membership")
 }

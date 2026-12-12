@@ -5,6 +5,20 @@ export type BackfillResult = "complete" | "partial" | "failed"
 /** How much of a session's older transcript has been backfilled. */
 export type HistoryStatus = "idle" | "loading" | "complete" | "partial" | "failed"
 
+export type HistoryFailureReason =
+  | "network"
+  | "timeout"
+  | "history-limit"
+  | "cursor-stalled"
+  | "descendant-limit"
+  | "disabled"
+  | "unknown"
+
+export interface HistoryReadResult {
+  status: BackfillResult
+  reason?: HistoryFailureReason
+}
+
 export const HISTORY_PAGE_LIMIT = 200
 export const MAX_HISTORY_PAGES = 10
 /** Failed reads retry a few times before the tooltip keeps the bound for good. */
@@ -37,6 +51,7 @@ interface RequestSchedulerState {
   running: number
   peak: number
   queue: ScheduledTask[]
+  limit: number
 }
 
 const requestSchedulers = new Map<string, RequestSchedulerState>()
@@ -45,14 +60,14 @@ let scheduleSeq = 0
 function schedulerFor(scope: string): RequestSchedulerState {
   let state = requestSchedulers.get(scope)
   if (!state) {
-    state = { running: 0, peak: 0, queue: [] }
+    state = { running: 0, peak: 0, queue: [], limit: BACKFILL_CONCURRENCY }
     requestSchedulers.set(scope, state)
   }
   return state
 }
 
 function pumpScheduler(state: RequestSchedulerState) {
-  while (state.running < BACKFILL_CONCURRENCY && state.queue.length > 0) {
+  while (state.running < state.limit && state.queue.length > 0) {
     const task = state.queue.shift()!
     if (task.signal && task.onAbort) task.signal.removeEventListener("abort", task.onAbort)
     state.running += 1
@@ -104,7 +119,25 @@ export function scheduleServerRequest<T>(
 
 export function requestSchedulerStats(scope: string) {
   const state = requestSchedulers.get(scope)
-  return { running: state?.running ?? 0, queued: state?.queue.length ?? 0, peak: state?.peak ?? 0 }
+  return {
+    running: state?.running ?? 0,
+    queued: state?.queue.length ?? 0,
+    peak: state?.peak ?? 0,
+    limit: state?.limit ?? BACKFILL_CONCURRENCY,
+  }
+}
+
+/** Set a server's in-flight page-request limit (1–4) and wake queued work. */
+export function setServerConcurrency(scope: string, limit: number) {
+  const state = schedulerFor(scope)
+  const next = Math.min(4, Math.max(1, Math.floor(Number.isFinite(limit) ? limit : BACKFILL_CONCURRENCY)))
+  if (state.limit === next) return
+  state.limit = next
+  pumpScheduler(state)
+}
+
+export function serverConcurrency(scope: string): number {
+  return requestSchedulers.get(scope)?.limit ?? BACKFILL_CONCURRENCY
 }
 
 function disposeRequestSchedulers() {
@@ -115,11 +148,16 @@ function disposeRequestSchedulers() {
       task.reject(new Error("aborted"))
     }
   }
+  requestSchedulers.clear()
 }
 
 export interface BackfillRequestOptions {
   scope?: string
   priority?: RequestPriority
+  maxMessages?: number
+  concurrency?: number
+  onResult?: (result: HistoryReadResult) => void
+  onTruncated?: (reason: HistoryFailureReason) => void
 }
 
 const SESSION_LIST_PAGE_LIMIT = 200
@@ -182,6 +220,7 @@ export async function fetchDescendantIDs(
   const ids = [rootID]
   const visited = new Set(ids)
   let truncated = false
+  let truncatedReason: HistoryFailureReason | undefined
 
   const fetchParent = async (current: string) => {
     const infos: SessionInfo[] = []
@@ -225,7 +264,8 @@ export async function fetchDescendantIDs(
     const results: Array<Awaited<ReturnType<typeof fetchParent>> | undefined> = new Array(frontier.length)
     if (options?.scope && frontier.length > 1) {
       let nextIndex = 0
-      const workers = Array.from({ length: Math.min(BACKFILL_CONCURRENCY, frontier.length) }, async () => {
+      const concurrency = options?.concurrency ?? (options.scope ? serverConcurrency(options.scope) : BACKFILL_CONCURRENCY)
+      const workers = Array.from({ length: Math.min(Math.max(1, concurrency), frontier.length) }, async () => {
         while (nextIndex < frontier.length) {
           if (signal?.aborted) return
           const index = nextIndex++
@@ -244,18 +284,24 @@ export async function fetchDescendantIDs(
       const result = results[index]!
       for (const info of result.infos) {
         if (visited.has(info.id)) continue
-        if (ids.length - 1 >= cap) return { ids, truncated: true }
+        if (ids.length - 1 >= cap) {
+          options?.onTruncated?.("descendant-limit")
+          return { ids, truncated: true }
+        }
         onParent?.(info.id, parent, info)
         visited.add(info.id)
         ids.push(info.id)
         nextFrontier.push(info.id)
       }
-      if (result.stalled) truncated = true
-      else onComplete?.(parent)
+      if (result.stalled) {
+        truncated = true
+        truncatedReason = "cursor-stalled"
+      } else onComplete?.(parent)
     }
     frontier = nextFrontier
   }
 
+  if (truncated && truncatedReason) options?.onTruncated?.(truncatedReason)
   return { ids, truncated }
 }
 
@@ -280,9 +326,18 @@ export async function fetchHistory(
 ): Promise<BackfillResult> {
   let cursor: string | undefined
   const cursors = new Set<string>()
+  const maxMessages = Math.max(1, Math.floor(options?.maxMessages ?? MAX_HISTORY_PAGES * HISTORY_PAGE_LIMIT))
+  const maxPages = Math.max(1, Math.ceil(maxMessages / HISTORY_PAGE_LIMIT))
+  let readMessages = 0
+  const finish = (result: HistoryReadResult): BackfillResult => {
+    options?.onResult?.(result)
+    return result.status
+  }
 
-  for (let page = 0; page < MAX_HISTORY_PAGES; page++) {
+  for (let page = 0; page < maxPages; page++) {
     if (signal?.aborted) throw new Error("aborted")
+    const pageLimit = Math.min(HISTORY_PAGE_LIMIT, maxMessages - readMessages)
+    if (pageLimit <= 0) return finish({ status: "partial", reason: "history-limit" })
 
     const doRequest = (requestCaller: AbortSignal) => {
       const current = typeof client === "function" ? client() : client
@@ -291,7 +346,7 @@ export async function fetchHistory(
         {
           sessionID,
           type: "assistant",
-          limit: HISTORY_PAGE_LIMIT,
+          limit: pageLimit,
           ...(page === 0 ? { order: "desc" as const } : {}),
           ...(cursor ? { cursor } : {}),
         },
@@ -311,25 +366,35 @@ export async function fetchHistory(
       (message): message is SessionMessageAssistant => message.type === "assistant",
     )
     if (assistants.length > 0) seed(assistants)
+    readMessages += assistants.length
 
     const next = response.cursor.next ?? undefined
-    if (!next) return "complete"
-    if (cursors.has(next)) return "partial"
+    if (!next) return finish({ status: "complete" })
+    if (cursors.has(next)) return finish({ status: "partial", reason: "cursor-stalled" })
+    if (readMessages >= maxMessages || page === maxPages - 1) {
+      return finish({ status: "partial", reason: "history-limit" })
+    }
     cursors.add(next)
     cursor = next
   }
 
-  return "partial"
+  return finish({ status: "partial", reason: "history-limit" })
 }
 
 const active = new Map<string, AbortController>()
 const retries = new Map<string, { attempts: number; timer?: ReturnType<typeof setTimeout> }>()
 
+export function classifyHistoryError(error: unknown): HistoryFailureReason {
+  const record = error && typeof error === "object" ? error as { name?: unknown; message?: unknown } : {}
+  const text = `${typeof record.name === "string" ? record.name : ""} ${typeof record.message === "string" ? record.message : String(error ?? "")}`
+  return /timeout|timed\s*out/i.test(text) ? "timeout" : error ? "network" : "unknown"
+}
+
 /** Discovery and each transcript have independent cancellation and retry slots. */
 export function readWithRetry(
   id: string,
   run: (signal: AbortSignal) => Promise<BackfillResult>,
-  publish: (status: HistoryStatus) => void,
+  publish: (status: HistoryStatus, reason?: HistoryFailureReason) => void,
 ) {
   return backfillOnce(id, async (signal) => {
     publish("loading")
@@ -348,7 +413,7 @@ export function readWithRetry(
         retries.set(id, retry)
         retry.timer = setTimeout(() => publish("idle"), historyRetryDelay(retry.attempts++))
       }
-      publish("failed")
+      publish("failed", classifyHistoryError(error))
       return "failed"
     }
   })

@@ -1,0 +1,85 @@
+.opencode-tps-settings {
+  display: grid;
+  gap: 22px;
+  max-width: 760px;
+  padding: 20px;
+  color: var(--tps-ink);
+  font-size: 13px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+
+.opencode-tps-settings-head h2 {
+  margin: 0 0 4px;
+  font-size: 18px;
+  font-weight: 650;
+}
+
+.opencode-tps-settings-head p {
+  margin: 0;
+  color: var(--tps-muted);
+}
+
+.opencode-tps-settings-section {
+  display: grid;
+  gap: 2px;
+}
+
+.opencode-tps-settings-section > h3 {
+  margin: 0 0 8px;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.opencode-tps-settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 44px;
+  padding: 7px 8px;
+  border-bottom: 1px solid var(--tps-line);
+  border-radius: 6px;
+}
+
+.opencode-tps-settings-row[data-highlighted="true"] {
+  background: var(--tps-tint);
+}
+
+.opencode-tps-settings-copy {
+  display: grid;
+  min-width: 0;
+}
+
+.opencode-tps-settings-title {
+  font-weight: 550;
+}
+
+.opencode-tps-settings-description {
+  color: var(--tps-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.opencode-tps-settings-control {
+  flex: none;
+  display: flex;
+  align-items: center;
+}
+
+.opencode-tps-settings-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+@media (max-width: 520px) {
+  .opencode-tps-settings-row {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .opencode-tps-settings-control {
+    align-self: flex-end;
+  }
+}

@@ -40,10 +40,15 @@ src/gui/dashboard.tsx
 src/gui/detail-panel.tsx
 src/gui/detail.css
 src/gui/family.ts
+src/gui/filters.ts
 src/gui/history.ts
 src/gui/i18n.ts
 src/gui/metrics.ts
+src/gui/preferences.ts
 src/gui/seed.ts
+src/gui/settings.css
+src/gui/settings.tsx
+src/gui/summary.ts
 src/gui/tracker.ts
 src/index.ts
 ```

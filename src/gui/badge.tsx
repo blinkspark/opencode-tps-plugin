@@ -5,11 +5,13 @@ import { tpsPanelKey } from "./detail-panel"
 import { historyIncomplete, type HistoryStatus } from "./history"
 import { useFamily } from "./family"
 import * as tracker from "./tracker"
+import type { ResolvedGlobalPreferences } from "./preferences"
 import {
-  LONG_WAIT_MS,
   TICK_MS,
   formatCompactDuration,
   formatDuration,
+  formatExactMs,
+  formatExactNumber,
   formatPercent,
   formatRate,
   formatSeconds,
@@ -35,7 +37,7 @@ export interface TpsBadgeProps {
   session: MountedSession
   compact: boolean
   active: boolean
-  countReasoning: boolean
+  preferences: Accessor<ResolvedGlobalPreferences>
 }
 
 type Metric = {
@@ -95,6 +97,10 @@ export function TpsBadge(props: TpsBadgeProps) {
       : history === "partial"
         ? ctx.t("history.partial")
         : ctx.t("history.loading")
+  const prefs = () => props.preferences()
+  const effectiveCompact = () => prefs().compactMode === "compact" ? true : prefs().compactMode === "full" ? false : props.compact
+  const approxMark = () => prefs().showApprox ? "~" : ""
+  const liveOpts = () => ({ windowMs: prefs().liveWindowMs, countReasoning: prefs().countReasoning })
   const { snapshot: famState, entries, cache } = useFamily(props)
   const latest = createMemo(() => latestStep(entries().values()))
   const totalsMemo = createMemo(() => totalsOf(entries().values()))
@@ -132,14 +138,15 @@ export function TpsBadge(props: TpsBadgeProps) {
     const state = famState()
     const done = latest()
     const lastTps = done ? rateOf(done.tokens, done.genMs) : undefined
-    const lastPrefix = done?.approx ? "~" : ""
+    const detailPrefix = done?.approx ? "~" : ""
+    const lastPrefix = done?.approx ? approxMark() : ""
     const lastLabel = done
-      ? `${lastPrefix}${formatRate(lastTps!)}${props.compact ? "" : " avg"}`
+      ? `${lastPrefix}${formatRate(lastTps!)}${effectiveCompact() ? "" : " avg"}`
       : undefined
     const lastDetail = done
       ? [
           ctx.t("badge.lastLine", {
-            prefix: lastPrefix,
+            prefix: detailPrefix,
             rate: formatRate(lastTps!),
             tokens: formatTokens(done.tokens),
             gen: formatSeconds(done.genMs),
@@ -158,18 +165,18 @@ export function TpsBadge(props: TpsBadgeProps) {
       : undefined
 
     if (state.running) {
-      const rate = familyLiveRate(state.lives, Date.now())
+      const rate = familyLiveRate(state.lives, Date.now(), liveOpts())
 
       if (rate !== undefined) {
         const startedAt = familyStartedAt(state.lives)
         const elapsed = startedAt > 0 ? Math.max(0, Date.now() - startedAt) / 1_000 : 0
         return {
           name: ctx.t("metric.liveName"),
-          label: `~${formatRate(rate)}${props.compact ? "" : " tok/s"}`,
+          label: `${approxMark()}${formatRate(rate)}${effectiveCompact() ? "" : " tok/s"}`,
           reading: `~${formatRate(rate)} tok/s`,
           title: [
             ctx.t("badge.currentLine", {
-              tokens: formatTokens(familyLiveTokens(state.lives)),
+              tokens: formatTokens(familyLiveTokens(state.lives, liveOpts())),
               elapsed: elapsed.toFixed(1),
             }),
             liveModelLine(state),
@@ -226,7 +233,7 @@ export function TpsBadge(props: TpsBadgeProps) {
     const totals = totalsMemo()
     if (totals.steps === 0) return undefined
 
-    const suffix = totals.approxMs > totals.ms / 2 ? "~" : ""
+    const suffix = totals.approxMs > totals.ms / 2 ? approxMark() : ""
     const tps = rateOf(totals.tokens, totals.ms)
     const more = familyMore(state)
     const incomplete = historyIncomplete(state.history, more)
@@ -235,6 +242,10 @@ export function TpsBadge(props: TpsBadgeProps) {
       ctx.plural("fact.countedSteps", totals.steps, {
         tokens: formatTokens(totals.tokens),
         duration: formatDuration(totals.ms),
+      }),
+      ctx.t("badge.exactCounts", {
+        tokens: formatExactNumber(totals.tokens, lang()),
+        duration: formatExactMs(totals.ms, lang()),
       }),
     ]
     const subLine = subagentsLine(state)
@@ -386,7 +397,7 @@ export function TpsBadge(props: TpsBadgeProps) {
     const breakdown = perModelLines.length ? { heading: ctx.t("badge.ttftByModel"), lines: perModelLines } : undefined
     const metric = (value: string, lines: string[]): Metric => ({
       name: ctx.t("metric.ttftName"),
-      label: props.compact ? value : `TTFT ${value}`,
+      label: effectiveCompact() ? value : `TTFT ${value}`,
       reading: value,
       title: [...lines, ...detailLines].join("\n"),
       breakdown,
@@ -395,7 +406,7 @@ export function TpsBadge(props: TpsBadgeProps) {
     if (state.running) {
       if (state.live.firstTextAt > 0 && state.live.startedAt > 0) {
         const measured = Math.max(0, state.live.firstTextAt - state.live.startedAt)
-        const mark = measured > LONG_WAIT_MS ? "~" : ""
+        const mark = measured > prefs().longWaitMs ? approxMark() : ""
         const value = `${mark}${formatSeconds(measured)}`
         return metric(value, [ctx.t("badge.ttftCurrent")])
       }
@@ -404,7 +415,7 @@ export function TpsBadge(props: TpsBadgeProps) {
       // count that as TTFT. Keep the previous successful value instead.
       if (state.live.firstOutputAt > 0 && state.live.firstTextAt === 0) {
         if (!state.ttft) return undefined
-        const mark = state.ttft.approx || state.ttft.longWait ? "~" : ""
+        const mark = state.ttft.approx || state.ttft.longWait ? approxMark() : ""
         const value = `${mark}${formatSeconds(state.ttft.ms)}`
         return metric(value, [
           ctx.t("badge.ttftToolOnly"),
@@ -416,7 +427,7 @@ export function TpsBadge(props: TpsBadgeProps) {
 
       if (state.live.startedAt > 0) {
         const elapsed = Math.max(0, Date.now() - state.live.startedAt)
-        const mark = elapsed > LONG_WAIT_MS ? "~" : ""
+        const mark = elapsed > prefs().longWaitMs ? approxMark() : ""
         const value = `${mark}${formatSeconds(elapsed)}…`
         return metric(value, [ctx.t("badge.ttftWaiting")])
       }
@@ -427,7 +438,7 @@ export function TpsBadge(props: TpsBadgeProps) {
     const done = state.ttft
     if (!done) return undefined
 
-    const mark = done.approx || done.longWait ? "~" : ""
+    const mark = done.approx || done.longWait ? approxMark() : ""
     const value = `${mark}${formatSeconds(done.ms)}`
     const notes = [
       ...(done.stale ? [ctx.t("note.stale")] : []),
@@ -474,7 +485,8 @@ export function TpsBadge(props: TpsBadgeProps) {
       <button
         type="button"
         class="opencode-tps-badge"
-        data-compact={props.compact}
+        data-compact={effectiveCompact()}
+        data-show-pulse={prefs().showPulse ? "true" : "false"}
         aria-label={ctx.t("panel.title")}
         aria-description={ctx.t("badge.clickHint")}
         onClick={() => ctx.layout.toggle(tpsPanelKey(ctx.id), props.session)}

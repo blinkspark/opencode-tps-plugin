@@ -1,6 +1,19 @@
 import { Index, Show, type Accessor, type JSX } from "solid-js"
 import { usePlugin, type Context, type IconName } from "@opencode/plugin/gui"
-import { formatDuration, formatRate, formatTokens, modelLabel, ringStroke, uiLangFromLocale, type StepBars, type Totals } from "./metrics"
+import {
+  formatDuration,
+  formatExactMs,
+  formatExactNumber,
+  formatExactRate,
+  formatRate,
+  formatTokens,
+  modelLabel,
+  ringStroke,
+  uiLangFromLocale,
+  type StepBar,
+  type StepBars,
+  type Totals,
+} from "./metrics"
 
 /** The session card and the header tooltip explain the same denominator. */
 export function waitNotes(ctx: Context, totals: Totals): string[] {
@@ -31,6 +44,7 @@ export function MetricCard(props: {
   kind: keyof typeof glyphs
   label: string
   value?: string
+  exactValue?: string
   live?: boolean
   visual?: JSX.Element
   children: JSX.Element
@@ -46,7 +60,7 @@ export function MetricCard(props: {
         <Show when={props.live}><span class="opencode-tps-panel-pulse" aria-hidden="true" /></Show>
       </div>
       <div class="opencode-tps-panel-reading">
-        <strong class="opencode-tps-panel-card-value" data-empty={!props.value}>
+        <strong class="opencode-tps-panel-card-value" data-empty={!props.value} title={props.exactValue}>
           {/* The formatters use fixed units, including compound durations like 1h 5m. */}
           <Index each={(props.value ?? "—").split(/(tok\/s|ms|[hms%])/)}>
             {(part, i) => <span classList={{ "opencode-tps-panel-unit": i % 2 === 1 }}>{part()}</span>}
@@ -83,7 +97,15 @@ export function RuntimeBar(props: { share: { model: number; tool: number } }) {
   )
 }
 
-export function StepChart(props: { chart: Accessor<StepBars>; recent?: boolean; clock: (at: number) => string }) {
+export function StepChart(props: {
+  chart: Accessor<StepBars>
+  recent?: boolean
+  clock: (at: number) => string
+  type?: "bar" | "line"
+  showApprox?: boolean
+  interactive?: boolean
+  onSelectStep?: (target: { sessionID: string; id: string }) => void
+}) {
   const ctx = usePlugin()
   const chart = () => props.chart()
   const title = () => props.recent ? ctx.t("hero.recentTitle", { count: chart().total }) : ctx.t("charts.title")
@@ -91,6 +113,43 @@ export function StepChart(props: { chart: Accessor<StepBars>; recent?: boolean; 
   const peak = () => ctx.t("charts.peak", { rate: formatRate(chart().maxRate) })
   // The labels sit outside the SVG so they stay legible on narrow panels.
   const viewBox = () => `0 ${chart().plotTop - 1} ${chart().width} ${chart().plotBottom - chart().plotTop + 1}`
+  const lang = () => uiLangFromLocale(ctx.locale.locale())
+  const barTitle = (bar: StepBar) => {
+    const flags = [
+      bar.longWait ? ctx.t("chart.flagLongWait") : "",
+      bar.slow ? ctx.t("chart.flagSlow") : "",
+      bar.invisible ? ctx.t("chart.flagInvisible") : "",
+      bar.fromHistory ? ctx.t("chart.sourceHistory") : ctx.t("chart.sourceLive"),
+    ].filter(Boolean).join(" · ")
+    return [
+      ctx.t("chart.barTitle", {
+        clock: props.clock(bar.at), model: modelLabel(bar.model, lang()),
+        prefix: bar.approx ? "~" : "", rate: formatRate(bar.rate), tokens: formatTokens(bar.tokens),
+      }),
+      ctx.t("chart.barDetail", {
+        rate: formatExactRate(bar.rate, lang()),
+        tokens: formatExactNumber(bar.tokens, lang()),
+        gen: formatExactMs(bar.genMs, lang()),
+        wait: formatExactMs(bar.waitMs, lang()),
+        session: bar.sessionID || "—",
+        flags,
+      }),
+    ].join("\n")
+  }
+  const select = (bar: StepBar) => props.onSelectStep?.({ sessionID: bar.sessionID, id: bar.id })
+  const keySelect = (event: KeyboardEvent, bar: StepBar) => {
+    if (event.key !== "Enter" && event.key !== " ") return
+    event.preventDefault()
+    select(bar)
+  }
+  const interactiveProps = (bar: StepBar) => props.onSelectStep ? {
+    tabindex: props.interactive === false ? -1 : 0,
+    role: "button" as const,
+    "aria-label": barTitle(bar),
+    onClick: () => select(bar),
+    onKeyDown: (event: KeyboardEvent) => keySelect(event, bar),
+  } : {}
+  const linePoints = () => chart().bars.map((bar) => `${bar.x + bar.w / 2},${bar.y + bar.h / 2}`).join(" ")
   return (
     <div class="opencode-tps-panel-plot" classList={{ "opencode-tps-panel-hero": props.recent }}>
       <div class="opencode-tps-panel-section-head">
@@ -102,21 +161,38 @@ export function StepChart(props: { chart: Accessor<StepBars>; recent?: boolean; 
       </div>
       <svg class="opencode-tps-panel-chart" viewBox={viewBox()}
         preserveAspectRatio="none" role="img" aria-label={ctx.t(props.recent ? "viz.recentChart" : "viz.stepChart")}>
-        {/* Fixed slots: updates rewrite attributes instead of replacing nodes. */}
-        <Index each={chart().bars}>
-          {(bar) => {
-            const width = () => Math.min(32, bar().w * 0.86)
-            return (
-              <rect x={bar().x + (bar().w - width()) / 2} y={bar().y} width={width()} height={bar().h}
-                rx={Math.min(2, width() / 3)} data-approx={bar().approx} data-last={bar().last}>
-                <title>{ctx.t("chart.barTitle", {
-                  clock: props.clock(bar().at), model: modelLabel(bar().model, uiLangFromLocale(ctx.locale.locale())),
-                  prefix: bar().approx ? "~" : "", rate: formatRate(bar().rate), tokens: formatTokens(bar().tokens),
-                })}</title>
-              </rect>
-            )
-          }}
-        </Index>
+        <Show when={props.type === "line"} fallback={
+          <Index each={chart().bars}>
+            {(bar) => {
+              const width = () => Math.min(32, bar().w * 0.86)
+              return (
+                <rect x={bar().x + (bar().w - width()) / 2} y={bar().y} width={width()} height={bar().h}
+                  rx={Math.min(2, width() / 3)}
+                  data-approx={props.showApprox === false ? false : bar().approx}
+                  data-longwait={bar().longWait || undefined} data-slow={bar().slow || undefined}
+                  data-invisible={bar().invisible || undefined} data-last={bar().last}
+                  {...interactiveProps(bar())}>
+                  <title>{barTitle(bar())}</title>
+                </rect>
+              )
+            }}
+          </Index>
+        }>
+          <polyline points={linePoints()} fill="none" stroke="currentColor" stroke-width="1.6"
+            stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke" pointer-events="none" />
+          <Index each={chart().bars}>
+            {(bar) => (
+              <circle cx={bar().x + bar().w / 2} cy={bar().y + bar().h / 2}
+                r={Math.max(2.5, Math.min(6, bar().w * 0.22))}
+                data-approx={props.showApprox === false ? false : bar().approx}
+                data-longwait={bar().longWait || undefined} data-slow={bar().slow || undefined}
+                data-invisible={bar().invisible || undefined} data-last={bar().last}
+                {...interactiveProps(bar())}>
+                <title>{barTitle(bar())}</title>
+              </circle>
+            )}
+          </Index>
+        </Show>
         <line x1={8} x2={chart().width - 8} y1={chart().averageY} y2={chart().averageY}
           stroke="currentColor" stroke-dasharray="4 3" vector-effect="non-scaling-stroke" pointer-events="none" />
       </svg>

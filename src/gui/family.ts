@@ -1,7 +1,15 @@
 import { createEffect, createMemo, createRoot, createSignal, onCleanup, untrack, type Accessor } from "solid-js"
 import type { MountedSession } from "@opencode/plugin/gui"
-import { BACKFILL_CONCURRENCY, fetchHistory, MAX_DESCENDANTS, readWithRetry } from "./history"
+import {
+  abortBackfill,
+  fetchHistory,
+  MAX_DESCENDANTS,
+  readWithRetry,
+  setServerConcurrency,
+  type HistoryFailureReason,
+} from "./history"
 import { sumTokenUsage } from "./metrics"
+import type { ResolvedGlobalPreferences } from "./preferences"
 import { seedLoadedFamily, seedTranscript } from "./seed"
 import * as tracker from "./tracker"
 
@@ -24,11 +32,16 @@ interface SharedFamily {
       }
     | undefined
   >
+  retryFailed: () => void
 }
 
 const sharedFamilies = new Map<string, SharedFamily>()
 
-function acquireShared(server: Server, rootID: string, countReasoning: boolean): SharedFamily {
+function acquireShared(
+  server: Server,
+  rootID: string,
+  preferences: Accessor<ResolvedGlobalPreferences>,
+): SharedFamily {
   const sharedKey = tracker.key(server.id, rootID)
   const existing = sharedFamilies.get(sharedKey)
   if (existing) {
@@ -38,9 +51,13 @@ function acquireShared(server: Server, rootID: string, countReasoning: boolean):
 
   let entry!: SharedFamily
   createRoot((dispose) => {
+    const [retryVersion, setRetryVersion] = createSignal(0)
+    let handledRetryVersion = 0
+    let previousHistoryLimit = untrack(preferences).historyLimit
+
     const ids = createMemo(() => {
       tracker.membershipVersionFor(server.id, rootID)
-      return tracker.familyIDsOf(server.id, rootID)
+      return preferences().includeSubagents ? tracker.familyIDsOf(server.id, rootID) : [rootID]
     })
     createEffect(() => tracker.attach(server.data, server.id))
     createEffect(() => {
@@ -51,15 +68,46 @@ function acquireShared(server: Server, rootID: string, countReasoning: boolean):
       for (const id of ids()) tracker.reconcileActivity(server.id, id, data)
     })
     createEffect(() => {
-      seedLoadedFamily(server.data, server.id, ids(), countReasoning)
+      seedLoadedFamily(server.data, server.id, ids(), preferences().countReasoning)
     })
 
     createEffect(() => {
       if (server.data.session.missing(rootID)) return
+      const prefs = preferences()
+      const retry = retryVersion()
+      setServerConcurrency(server.id, prefs.backfillConcurrency)
       const members = ids().slice(0, MAX_DESCENDANTS + 1)
       const client = () => server.client
+
+      const manualRetry = retry !== handledRetryVersion
+      if (manualRetry) {
+        handledRetryVersion = retry
+        for (const id of members) {
+          if (tracker.historyStatus(server.id, id) === "failed") {
+            abortBackfill(tracker.key(server.id, id))
+            tracker.setHistory(server.id, id, "idle")
+          }
+        }
+        if (tracker.discoveryStatus(server.id, rootID) === "failed") {
+          abortBackfill(`tree:${tracker.key(server.id, rootID)}`)
+          tracker.setDiscovery(server.id, rootID, "idle")
+        }
+      }
+
+      if (prefs.historyLimit > previousHistoryLimit) {
+        for (const id of members) {
+          if (tracker.historyStatus(server.id, id) === "partial") {
+            tracker.setHistory(server.id, id, "idle")
+          }
+        }
+      }
+      previousHistoryLimit = prefs.historyLimit
+
+      if (!prefs.autoBackfill && !manualRetry) return
+
       const startHistory = (id: string, priority: "root" | "history") => {
         if (tracker.historyStatus(server.id, id) !== "idle") return Promise.resolve(undefined)
+        let detailReason: HistoryFailureReason | undefined
         return readWithRetry(
           tracker.key(server.id, id),
           (signal) =>
@@ -67,12 +115,17 @@ function acquireShared(server: Server, rootID: string, countReasoning: boolean):
               client,
               id,
               (messages) => {
-                tracker.batchSeeds(() => seedTranscript(messages, server.id, id, countReasoning, true))
+                tracker.batchSeeds(() => seedTranscript(messages, server.id, id, prefs.countReasoning, true))
               },
               signal,
-              { scope: server.id, priority },
+              {
+                scope: server.id,
+                priority,
+                maxMessages: prefs.historyLimit,
+                onResult: (result) => { detailReason = result.reason },
+              },
             ),
-          (status) => tracker.setHistory(server.id, id, status),
+          (status, reason) => tracker.setHistory(server.id, id, status, reason ?? (status === "partial" ? detailReason : undefined)),
         )
       }
 
@@ -80,12 +133,17 @@ function acquireShared(server: Server, rootID: string, countReasoning: boolean):
       // subtree must not delay the session the user is looking at.
       void startHistory(rootID, "root")
 
+      if (!prefs.includeSubagents) return
+
       const discovery = tracker.discoveryStatus(server.id, rootID)
       if (discovery === "idle") {
+        let discoveryReason: HistoryFailureReason | undefined
         void readWithRetry(
           `tree:${tracker.key(server.id, rootID)}`,
-          (signal) => tracker.discoverFamily(server.id, rootID, client, signal),
-          (status) => tracker.setDiscovery(server.id, rootID, status),
+          (signal) => tracker.discoverFamily(server.id, rootID, client, signal, (_result, reason) => {
+            discoveryReason = reason
+          }),
+          (status, reason) => tracker.setDiscovery(server.id, rootID, status, reason ?? discoveryReason),
         )
         return
       }
@@ -101,7 +159,7 @@ function acquireShared(server: Server, rootID: string, countReasoning: boolean):
       })
       const queue = members.filter((id) => id !== rootID && tracker.historyStatus(server.id, id) === "idle")
       if (queue.length === 0) return
-      const workers = Array.from({ length: Math.min(BACKFILL_CONCURRENCY, queue.length) }, async () => {
+      const workers = Array.from({ length: Math.min(prefs.backfillConcurrency, queue.length) }, async () => {
         while (!stopped && queue.length > 0) {
           const id = queue.shift()!
           if (tracker.historyStatus(server.id, id) !== "idle") continue
@@ -114,6 +172,9 @@ function acquireShared(server: Server, rootID: string, countReasoning: boolean):
     const snapshot = createMemo(() => {
       tracker.membershipVersionFor(server.id, rootID)
       tracker.versionFor(server.id, rootID)
+      // Metric settings are applied by tracker.configure; reading them here
+      // keeps this memo in the same update batch as the settings change.
+      tracker.currentMetricSettings()
       return tracker.snapshotFamily(server.id, rootID, ids())
     })
     const entries = createMemo(() => snapshot().entries)
@@ -131,11 +192,21 @@ function acquireShared(server: Server, rootID: string, countReasoning: boolean):
       return {
         ...sum,
         rate: sum.read / total,
-        incomplete: values.some((value) => !value?.cache) || tracker.discoveryStatus(server.id, rootID) !== "complete",
+        incomplete: values.some((value) => !value?.cache) ||
+          (preferences().includeSubagents && tracker.discoveryStatus(server.id, rootID) !== "complete"),
       }
     })
 
-    entry = { key: sharedKey, refs: 1, dispose, ids, snapshot, entries, cache } as SharedFamily
+    entry = {
+      key: sharedKey,
+      refs: 1,
+      dispose,
+      ids,
+      snapshot,
+      entries,
+      cache,
+      retryFailed: () => setRetryVersion((value) => value + 1),
+    } as SharedFamily
   })
   sharedFamilies.set(sharedKey, entry)
   return entry
@@ -153,15 +224,18 @@ function releaseShared(entry: SharedFamily) {
  * reference-counted across the header badge and details panel. Views follow
  * route changes reactively and release the previous family.
  */
-export function useFamily(props: { session: MountedSession; countReasoning: boolean }) {
-  const [entry, setEntry] = createSignal(acquireShared(props.session.server, props.session.id, props.countReasoning))
+export function useFamily(props: {
+  session: MountedSession
+  preferences: Accessor<ResolvedGlobalPreferences>
+}) {
+  const [entry, setEntry] = createSignal(acquireShared(props.session.server, props.session.id, props.preferences))
 
   createEffect(() => {
     const server = props.session.server
     const id = props.session.id
     if (tracker.key(server.id, id) === entry().key) return
     const previous = entry()
-    const next = acquireShared(server, id, props.countReasoning)
+    const next = acquireShared(server, id, props.preferences)
     setEntry(next)
     releaseShared(previous)
   })
@@ -171,5 +245,6 @@ export function useFamily(props: { session: MountedSession; countReasoning: bool
     snapshot: (() => entry().snapshot()) as Accessor<tracker.Snapshot>,
     entries: (() => entry().entries()) as Accessor<tracker.Snapshot["entries"]>,
     cache: (() => entry().cache()) as Accessor<ReturnType<SharedFamily["cache"]>>,
+    retryFailed: () => entry().retryFailed(),
   }
 }

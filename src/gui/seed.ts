@@ -67,8 +67,19 @@ export function seedTranscript(
     const end = message.time?.streamed ?? message.time?.completed
     if (!end) continue
 
-    const produced = tokenCount(message.tokens.output) + (countReasoning ? tokenCount(message.tokens.reasoning) : 0)
-    tracker.seedStep(serverID, sessionID, message.id, produced, message.time?.created ?? 0, end, message.model)
+    // Raw output/reasoning are retained by the tracker; the active setting
+    // only controls the current projection, so toggling it needs no reseed.
+    void countReasoning
+    tracker.seedStep(
+      serverID,
+      sessionID,
+      message.id,
+      tokenCount(message.tokens.output),
+      message.time?.created ?? 0,
+      end,
+      message.model,
+      tokenCount(message.tokens.reasoning),
+    )
   }
 }
 

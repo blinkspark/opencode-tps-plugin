@@ -19,7 +19,11 @@ export const UNKNOWN_MODEL = "unknown"
 export interface Sample {
   at: number
   chars: number
+  kind?: "text" | "reasoning" | "tool"
 }
+
+/** Largest selectable live window; samples are retained up to this span. */
+export const MAX_LIVE_WINDOW_MS = 5_000
 
 /** The model identity carried by step events and assistant messages. */
 export interface ModelRef {
@@ -55,6 +59,35 @@ export interface StepEntry {
   sessionID?: string
   /** No visible text/reasoning/tool output; the whole step is the only window. */
   invisible?: boolean
+  /** Output tokens before the reasoning setting is applied. */
+  outputTokens?: number
+  /** Reasoning tokens before the reasoning setting is applied. */
+  reasoningTokens?: number
+  /** Timing inputs needed to project this step under another metric setting. */
+  timing?: StoredStepTiming
+}
+
+/** Raw timing kept with a completed step so metric settings can be reapplied. */
+export interface StoredStepTiming {
+  startedAt: number
+  firstOutputAt: number
+  streamedAt: number
+  end: number
+  textFirstCountedAt: number
+  reasoningFirstCountedAt: number
+  toolFirstCountedAt: number
+  textLastDeltaAt: number
+  reasoningLastDeltaAt: number
+  textLastActivityAt: number
+  allLastActivityAt: number
+  textDeltas: number
+  reasoningDeltas: number
+  sawReasoningOutput: boolean
+}
+
+export interface StepMetricSettings {
+  countReasoning: boolean
+  longWaitMs: number
 }
 
 export interface Totals {
@@ -108,6 +141,7 @@ export interface RunInfo extends RunTrack {
 }
 
 export interface StepTimingInput {
+  longWaitMs?: number
   startedAt: number
   /** First output of any kind (text, reasoning, or tool-call arguments). */
   firstOutputAt: number
@@ -150,6 +184,22 @@ export function formatTokens(value: number): string {
   if (rounded >= 1_000_000) return `${Math.round(rounded / 1_000_000)}M`
   if (rounded >= 10_000) return `${Math.round(rounded / 1_000)}k`
   return String(rounded)
+}
+
+export function formatExactNumber(value: number, lang: UiLang = "en", maximumFractionDigits = 0): string {
+  if (!Number.isFinite(value)) return "0"
+  return new Intl.NumberFormat(lang === "zh" ? "zh-CN" : "en-US", {
+    maximumFractionDigits,
+    minimumFractionDigits: 0,
+  }).format(value)
+}
+
+export function formatExactRate(value: number, lang: UiLang = "en"): string {
+  return formatExactNumber(value, lang, 3)
+}
+
+export function formatExactMs(ms: number, lang: UiLang = "en"): string {
+  return `${formatExactNumber(Math.round(Math.max(0, ms)), lang)} ms`
 }
 
 export function formatPercent(value: number): string {
@@ -337,20 +387,26 @@ export function rateOf(tokens: number, ms: number): number {
   return tokens / (Math.max(1, ms) / 1_000)
 }
 
+export interface LiveRateOptions {
+  windowMs?: number
+  countReasoning?: boolean
+}
+
 export function liveRate(
   samples: readonly Sample[],
   firstCountedAt: number,
   ratio: number,
   now: number,
+  opts: LiveRateOptions = {},
 ): number | undefined {
   if (firstCountedAt === 0) return undefined
 
-  const from = Math.max(firstCountedAt, now - WINDOW_MS)
+  const from = Math.max(firstCountedAt, now - (opts.windowMs ?? WINDOW_MS))
   let chars = 0
   let count = 0
 
   for (const sample of samples) {
-    if (sample.at >= from) {
+    if (sample.at >= from && (opts.countReasoning !== false || sample.kind !== "reasoning")) {
       chars += sample.chars
       count += 1
     }
@@ -373,6 +429,21 @@ export interface LiveWindowLike {
   toolChars: number
   startedAt: number
   firstOutputAt: number
+  textChars?: number
+  reasoningChars?: number
+  textFirstCountedAt?: number
+  reasoningFirstCountedAt?: number
+  toolFirstCountedAt?: number
+}
+
+function selectedFirstCountedAt(live: LiveWindowLike, countReasoning: boolean): number {
+  if (live.textFirstCountedAt === undefined && live.reasoningFirstCountedAt === undefined && live.toolFirstCountedAt === undefined) {
+    return live.firstCountedAt
+  }
+  const choices = [live.textFirstCountedAt ?? 0, live.toolFirstCountedAt ?? 0]
+  if (countReasoning) choices.push(live.reasoningFirstCountedAt ?? 0)
+  const positive = choices.filter((value) => value > 0)
+  return positive.length ? Math.min(...positive) : 0
 }
 
 /**
@@ -381,19 +452,20 @@ export interface LiveWindowLike {
  * ratio; the span runs from the earliest counted output (clipped to the
  * sliding window). With one member this is exactly `liveRate`.
  */
-export function familyLiveRate(lives: readonly LiveWindowLike[], now: number): number | undefined {
-  const active = lives.filter((live) => live.firstCountedAt > 0)
+export function familyLiveRate(lives: readonly LiveWindowLike[], now: number, opts: LiveRateOptions = {}): number | undefined {
+  const countReasoning = opts.countReasoning !== false
+  const active = lives.filter((live) => selectedFirstCountedAt(live, countReasoning) > 0)
   if (active.length === 0) return undefined
 
   const from = Math.max(
-    Math.min(...active.map((live) => live.firstCountedAt)),
-    now - WINDOW_MS,
+    Math.min(...active.map((live) => selectedFirstCountedAt(live, countReasoning))),
+    now - (opts.windowMs ?? WINDOW_MS),
   )
   let tokens = 0
   let count = 0
   for (const live of active) {
     for (const sample of live.samples) {
-      if (sample.at >= from) {
+      if (sample.at >= from && (countReasoning || sample.kind !== "reasoning")) {
         tokens += sample.chars / live.ratio
         count += 1
       }
@@ -406,8 +478,14 @@ export function familyLiveRate(lives: readonly LiveWindowLike[], now: number): n
 }
 
 /** Estimated tokens produced so far by the running members, family-wide. */
-export function familyLiveTokens(lives: readonly LiveWindowLike[]): number {
-  return lives.reduce((sum, live) => sum + (live.stepChars + live.toolChars) / live.ratio, 0)
+export function familyLiveTokens(lives: readonly LiveWindowLike[], opts: LiveRateOptions = {}): number {
+  const countReasoning = opts.countReasoning !== false
+  return lives.reduce((sum, live) => {
+    const stepChars = live.textChars !== undefined || live.reasoningChars !== undefined
+      ? (live.textChars ?? 0) + (countReasoning ? (live.reasoningChars ?? 0) : 0)
+      : live.stepChars
+    return sum + (stepChars + live.toolChars) / live.ratio
+  }, 0)
 }
 
 /** Earliest first-output time among running members; 0 when none produced yet. */
@@ -478,7 +556,7 @@ export function measureStep(input: StepTimingInput): StepMeasurement {
           ? Math.max(0, firstOutputAt - startedAt)
           : 0
       : 0
-  const longWait = waitMs > LONG_WAIT_MS
+  const longWait = waitMs > (input.longWaitMs ?? LONG_WAIT_MS)
 
   let genMs: number
   if (reliable) {
@@ -498,6 +576,52 @@ export function measureStep(input: StepTimingInput): StepMeasurement {
   }
 
   return { genMs, waitMs, approx: !reliable, longWait, reliable, invisible }
+}
+
+/** Reapply the current reasoning/long-wait settings to a retained step. */
+export function projectStepEntry(entry: StepEntry, settings: StepMetricSettings): StepEntry {
+  const outputTokens = entry.outputTokens ?? entry.tokens
+  const reasoningTokens = entry.reasoningTokens ?? 0
+  const tokens = outputTokens + (settings.countReasoning ? reasoningTokens : 0)
+  let genMs = entry.genMs
+  let waitMs = entry.waitMs
+  let approx = entry.approx
+  let longWait = entry.longWait
+  let invisible = entry.invisible ?? false
+
+  if (entry.timing) {
+    const timing = entry.timing
+    const firstChoices = [timing.textFirstCountedAt, timing.toolFirstCountedAt]
+    if (settings.countReasoning) firstChoices.push(timing.reasoningFirstCountedAt)
+    const positive = firstChoices.filter((value) => value > 0)
+    const measured = measureStep({
+      startedAt: timing.startedAt,
+      firstOutputAt: timing.firstOutputAt,
+      firstCountedAt: positive.length ? Math.min(...positive) : 0,
+      lastDeltaAt: settings.countReasoning
+        ? Math.max(timing.textLastDeltaAt, timing.reasoningLastDeltaAt)
+        : timing.textLastDeltaAt,
+      lastActivityAt: settings.countReasoning ? timing.allLastActivityAt : timing.textLastActivityAt,
+      streamedAt: timing.streamedAt,
+      countedDeltas: timing.textDeltas + (settings.countReasoning ? timing.reasoningDeltas : 0),
+      ignoredReasoning: settings.countReasoning && reasoningTokens > 0 && !timing.sawReasoningOutput,
+      end: timing.end,
+      longWaitMs: settings.longWaitMs,
+    })
+    genMs = measured.genMs
+    waitMs = measured.waitMs
+    approx = measured.approx
+    longWait = measured.longWait
+    invisible = measured.invisible
+  }
+
+  if (
+    entry.tokens === tokens && entry.genMs === genMs && entry.waitMs === waitMs &&
+    entry.approx === approx && entry.longWait === longWait && invisible === (entry.invisible ?? false)
+  ) {
+    return entry
+  }
+  return { ...entry, tokens, genMs, waitMs, approx, longWait, invisible }
 }
 
 export function totalsOf(entries: Iterable<StepEntry>): Totals {
@@ -716,12 +840,20 @@ export function stepSeries(entries: Iterable<StepEntry>): StepPoint[] {
   return points.sort(compareSteps)
 }
 
+export function stepKey(target: { sessionID?: string; id: string }): string {
+  return `${target.sessionID ?? ""}\n${target.id}`
+}
+
 export interface StepBar {
   x: number
   y: number
   w: number
   h: number
   approx: boolean
+  longWait: boolean
+  invisible: boolean
+  fromHistory: boolean
+  slow: boolean
   /** The newest sampled point; charts highlight it. */
   last: boolean
   id: string
@@ -729,6 +861,8 @@ export interface StepBar {
   at: number
   model: string
   tokens: number
+  genMs: number
+  waitMs: number
   rate: number
 }
 
@@ -789,7 +923,7 @@ function sampledIndices(points: readonly StepPoint[], count: number): number[] {
  * every point in `points`, never just the drawn subset. */
 export function stepBars(
   points: readonly StepPoint[],
-  opts: { width: number; height: number; maxBars: number },
+  opts: { width: number; height: number; maxBars: number; slowIDs?: ReadonlySet<string> },
 ): StepBars {
   const { width, height, maxBars } = opts
   const bottom = height - 18
@@ -828,12 +962,18 @@ export function stepBars(
         w: Math.max(1, barWidth - 1),
         h: Math.max(0, barHeight),
         approx: point.approx,
+        longWait: point.longWait,
+        invisible: point.invisible,
+        fromHistory: point.fromHistory,
+        slow: opts.slowIDs?.has(stepKey(point)) ?? false,
         last: index === sampled.length - 1,
         id: point.id,
         sessionID: point.sessionID,
         at: point.at,
         model: point.model,
         tokens: point.tokens,
+        genMs: point.genMs,
+        waitMs: point.waitMs,
         rate: point.rate,
       }
     }),
@@ -997,6 +1137,58 @@ export function stepsToCsv(points: readonly StepPoint[]): string {
         point.invisible ? "invisible" : "",
       ].join(","),
     )
+  }
+  return lines.join("\n") + "\n"
+}
+
+function markdownField(value: string | number): string {
+  return String(value).replaceAll("|", "\\|").replaceAll("\n", " ")
+}
+
+/** JSON step export, oldest first, with the same flags as the CSV export. */
+export function stepsToJson(points: readonly StepPoint[], slowIDs?: ReadonlySet<string>): string {
+  return JSON.stringify({
+    steps: points.map((point) => ({
+      at: new Date(point.at).toISOString(),
+      session: point.sessionID,
+      model: point.model,
+      tokens: point.tokens,
+      genMs: Math.round(point.genMs),
+      waitMs: Math.round(point.waitMs),
+      rateTps: Math.round(point.rate * 100) / 100,
+      approx: point.approx,
+      longWait: point.longWait,
+      fromHistory: point.fromHistory,
+      invisible: point.invisible,
+      slow: slowIDs?.has(stepKey(point)) ?? false,
+    })),
+  }, null, 2) + "\n"
+}
+
+/** Markdown-table step export, oldest first. */
+export function stepsToMarkdown(points: readonly StepPoint[], slowIDs?: ReadonlySet<string>): string {
+  const lines = [
+    "| Time | Model | Session | TPS | Tokens | Gen ms | Wait ms | Flags |",
+    "| --- | --- | --- | ---: | ---: | ---: | ---: | --- |",
+  ]
+  for (const point of points) {
+    const flags = [
+      point.approx ? "~" : "",
+      point.longWait ? "long-wait" : "",
+      point.fromHistory ? "history" : "",
+      point.invisible ? "invisible" : "",
+      slowIDs?.has(stepKey(point)) ? "slow" : "",
+    ].filter(Boolean).join(" ")
+    lines.push([
+      new Date(point.at).toISOString(),
+      markdownField(point.model),
+      markdownField(point.sessionID),
+      `${point.approx ? "~" : ""}${Math.round(point.rate * 100) / 100}`,
+      point.tokens,
+      Math.round(point.genMs),
+      Math.round(point.waitMs),
+      flags,
+    ].map((value) => ` ${value} `).join("|") + "|")
   }
   return lines.join("\n") + "\n"
 }
