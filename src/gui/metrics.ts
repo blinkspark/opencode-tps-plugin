@@ -705,6 +705,8 @@ export interface StepBar {
 export interface StepBars {
   width: number
   height: number
+  plotTop: number
+  plotBottom: number
   maxRate: number
   average: number
   averageY: number
@@ -732,6 +734,8 @@ export function stepBars(
   return {
     width,
     height,
+    plotTop: top,
+    plotBottom: bottom,
     maxRate,
     average,
     averageY: bottom - (average / scale) * (bottom - top),

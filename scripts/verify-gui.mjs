@@ -26,16 +26,48 @@ async function mount({ tree = {}, loaded = {}, read, status = () => "idle" } = {
   let now = 100_000
   const intervals = new Set()
   const registrations = {}
+  const [locale, setLocale] = solid.createSignal("en")
+  const [opened, setOpened] = solid.createSignal(true)
+  const saved = []
+  const copied = []
+  let menu
+  const button = (props) => {
+    const node = document.createElement("button")
+    node.className = props.class ?? ""
+    node.onclick = props.onClick
+    web.insert(node, () => props.children ?? props.label)
+    return node
+  }
   const ctx = {
-    id: "test", options: {}, locale: { locale: () => "en" },
+    id: "test", options: {}, locale: { locale },
     add: (key, value) => { registrations[key] = value },
-    t: (key, args = {}) => plugin.i18n.en[key].replace(/{{([^}]+)}}/g, (_, name) => args[name]),
-    plural: (key, count, args) => ctx.t(`${key}.${count === 1 ? "one" : "other"}`, { ...args, count }),
-    ui: { Tooltip: (props) => props.children, Button: (props) => props.children, IconButton: () => "" },
+    t: (key, args = {}) => plugin.i18n[locale()][key].replace(/{{([^}]+)}}/g, (_, name) => {
+      assert.ok(name in args, `missing ${name} in ${key}`)
+      return args[name]
+    }),
+    plural: (key, count, args) => ctx.t(`${key}.${locale() === "en" && count === 1 ? "one" : "other"}`, { ...args, count }),
+    ui: {
+      Tooltip: (props) => {
+        const node = document.createElement("span")
+        web.insert(node, props.children)
+        const tip = document.createElement("span")
+        tip.hidden = true
+        web.insert(tip, props.value)
+        node.appendChild(tip)
+        return node
+      },
+      Button: button, IconButton: button, Icon: () => "",
+      Menu: (props) => { menu = props; return () => props.label },
+    },
+    system: { save: async (file) => saved.push(file), copy: async (text) => copied.push(text) },
+    toast: { show() {} },
   }
   const gui = {
     Plugin: { define: (plugin) => plugin }, Style: "style", Slot: "slot", Panel: "panel",
-    usePlugin: () => ctx, usePanel: () => ({ visible: () => true, placement: () => "bottom" }),
+    usePlugin: () => ctx, usePanel: () => ({
+      visible: () => true, placement: () => "side", reserve: () => false,
+      sidebar: { opened, width: () => 180, toggle: () => setOpened((value) => !value) },
+    }),
   }
   const exports = {}
   load((name) => name === "@opencode/plugin/gui" ? gui : require(name), exports,
@@ -68,7 +100,13 @@ async function mount({ tree = {}, loaded = {}, read, status = () => "idle" } = {
   const closePanel = web.render(() => registrations.panel().render(input), main)
   await settle()
   return {
-    reads, header, main, server, go, route,
+    reads, header, main, server, go, route, setLocale, menu, saved, copied,
+    select(label) {
+      const item = [...main.querySelectorAll("nav button")].find((btn) => btn.textContent === label)
+      assert.ok(item, `missing section ${label}`)
+      item.click()
+      assert.equal(item.getAttribute("aria-current"), "page")
+    },
     card: (index) => main.querySelectorAll(".opencode-tps-panel-cards .opencode-tps-panel-card")[index].textContent,
     emit(type, sessionID = "root", extra = {}) {
       const handler = events.get(type)
@@ -97,21 +135,67 @@ async function mount({ tree = {}, loaded = {}, read, status = () => "idle" } = {
   t.emit("session.step.started")
   t.advance(5000)
   assert.match(t.card(0), /5.0s elapsed/)
-  assert.match(t.card(3), /6.0s/)
+  const runValue = t.main.querySelector('[data-metric="runtime"] strong')
+  assert.equal(runValue.textContent, "6.0s")
   const oldScans = scans
-  const nodes = [...t.main.querySelectorAll(".opencode-tps-panel-card, .opencode-tps-panel-hero rect")]
+  const nodes = [...t.main.querySelectorAll(".opencode-tps-panel-card, .opencode-tps-panel-hero rect, .opencode-tps-panel-share-bar, .opencode-tps-panel-donut")]
   for (let i = 0; i < 10; i++) t.emit("session.text.delta", "root", { delta: "abcd" })
   assert.match(t.card(0), /tok\/s/)
+  assert.equal(t.header.querySelectorAll('.opencode-tps-item[data-live="true"]').length, 1)
+  assert.equal(t.main.querySelectorAll(".opencode-tps-panel-pulse").length, 1)
   assert.equal(scans, oldScans, "deltas do not rescan loaded transcripts")
   assert.ok(nodes.length > 6 && nodes.every((node) => node.isConnected), "cards and bars keep DOM identity")
   t.advance(4000)
   assert.match(t.card(0), /—No new output/)
-  assert.match(t.card(3), /10s/)
+  assert.equal(t.main.querySelectorAll(".opencode-tps-panel-pulse").length, 0)
+  assert.ok(t.header.querySelector('[data-fallback="true"]'))
+  assert.equal(runValue.textContent, "10s")
   t.emit("server.connected")
   await settle()
   setStatus("idle") // The host's session.active() reply arrives after connection.
   t.advance(10_000)
   assert.match(t.card(3), /Run time1.0s/)
+  t.close()
+}
+
+{
+  const t = await mount({ tree: { root: ["worker"] }, read: ({ sessionID }) =>
+    page([{ ...message(sessionID), model: { ...model, id: sessionID } }]) })
+  t.emit("session.step.started")
+  t.advance(350)
+  t.emit("session.text.delta", "root", { delta: "hello" })
+  t.advance(800)
+  t.emit("session.step.ended", "root", { tokens: usage() })
+  assert.equal(t.header.querySelectorAll(".opencode-tps-item").length, 5)
+  assert.match(t.header.querySelector(".opencode-tps-tooltip-models").textContent, /test\/worker/)
+  const nav = t.main.querySelector("nav")
+  t.main.querySelector(".opencode-tps-panel-toggle").click()
+  assert.equal(nav.isConnected, true)
+  t.select("Models")
+  assert.equal(t.main.querySelectorAll("tbody tr").length, 3)
+  assert.match(t.main.querySelector("tbody").textContent, /350ms \(steps: 1\)/)
+  t.setLocale("zh-CN")
+  assert.match(t.main.querySelector("thead").textContent, /模型/)
+  assert.match(t.main.querySelector("tbody").textContent, /350ms（1 步）/)
+  assert.match(t.header.querySelector(".opencode-tps-tooltip-models").textContent, /按模型/)
+  t.select("步历史")
+  assert.equal(t.main.querySelectorAll("time").length, 3)
+  assert.match(t.main.querySelector("ol").textContent, /worker/)
+  t.select("图表")
+  assert.equal(t.main.querySelectorAll("rect").length, 3)
+  assert.match(t.main.textContent, /峰值/)
+  t.select("口径说明")
+  assert.match(t.main.querySelector("dl").textContent, /首个文本/)
+  t.select("概览")
+  assert.match(t.card(0), /实时 TPS—/)
+  assert.match(t.card(1), /上一轮平均.*tok\/s/)
+  t.main.querySelector(".opencode-tps-panel-copy-label").click()
+  assert.match(t.menu.label, /导出/)
+  for (const item of t.menu.items) item.onSelect()
+  await settle()
+  assert.match(t.copied[0], /TPS 会话统计/)
+  assert.equal(t.saved[0].content, t.copied[0])
+  assert.match(t.saved[1].content, /worker/)
   t.close()
 }
 

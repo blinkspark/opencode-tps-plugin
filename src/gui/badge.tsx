@@ -41,7 +41,9 @@ type Metric = {
   /** Segment name for assistive tech; the visible label alone (`42`) says nothing. */
   name: string
   label: string
+  reading?: string
   title: string
+  breakdown?: { heading: string; lines: string[] }
   live?: boolean
   fallback?: boolean
 }
@@ -54,7 +56,19 @@ function MetricItem(props: { metric: Accessor<Metric> }) {
       placement="top"
       value={
         <span class="opencode-tps-tooltip-value">
-          {props.metric().title}
+          <strong class="opencode-tps-tooltip-head">
+            {props.metric().name}
+            <span>{props.metric().reading ?? props.metric().label}</span>
+          </strong>
+          <span>{props.metric().title}</span>
+          <Show when={props.metric().breakdown}>
+            {(models) => (
+              <span class="opencode-tps-tooltip-models">
+                <strong>{models().heading}</strong>
+                {models().lines.join("\n")}
+              </span>
+            )}
+          </Show>
         </span>
       }
     >
@@ -130,7 +144,7 @@ export function TpsBadge(props: TpsBadgeProps) {
             gen: formatSeconds(done.genMs),
             note: ctx.t(
               done.approx
-                ? done.fromHistory
+                ? done.fromHistory || done.invisible
                   ? "metric.estFullStep"
                   : "metric.estWindow"
                 : "metric.estExclWait",
@@ -151,6 +165,7 @@ export function TpsBadge(props: TpsBadgeProps) {
         return {
           name: ctx.t("metric.liveName"),
           label: `~${formatRate(rate)}${props.compact ? "" : " tok/s"}`,
+          reading: `~${formatRate(rate)} tok/s`,
           title: [
             ctx.t("badge.currentLine", {
               tokens: formatTokens(familyLiveTokens(state.lives)),
@@ -216,7 +231,6 @@ export function TpsBadge(props: TpsBadgeProps) {
     const incomplete = historyIncomplete(state.history, more)
 
     const lines = [
-      ctx.t("badge.sessionAvgLine", { suffix, rate: formatRate(tps) }),
       ctx.plural("fact.countedSteps", totals.steps, {
         tokens: formatTokens(totals.tokens),
         duration: formatDuration(totals.ms),
@@ -243,29 +257,31 @@ export function TpsBadge(props: TpsBadgeProps) {
     // Grouping allocates per-model arrays; skip it for the common one-model
     // session, where the breakdown would be discarded anyway.
     const grouped = byModel()
+    const models: string[] = []
     if (grouped.length > 1) {
-      lines.push(ctx.t("badge.byModelAvg"))
       for (const { key, totals: item } of grouped.slice(0, MAX_MODEL_ROWS)) {
         const itemSuffix = item.approxMs > item.ms / 2 ? "~" : ""
-        lines.push(
-          `  ${ctx.t("badge.modelRow", {
+        models.push(
+          ctx.t("badge.modelRow", {
             model: modelLabel(key, lang()),
             suffix: itemSuffix,
             rate: formatRate(rateOf(item.tokens, item.ms)),
             tokens: formatTokens(item.tokens),
             steps: item.steps,
-          })}`,
+          }),
         )
       }
       if (grouped.length > MAX_MODEL_ROWS) {
-        lines.push(ctx.plural("badge.moreModels", grouped.length - MAX_MODEL_ROWS))
+        models.push(ctx.plural("badge.moreModels", grouped.length - MAX_MODEL_ROWS))
       }
     }
 
     return {
       name: ctx.t("metric.sessionName"),
       label: `${suffix}${formatRate(tps)}`,
+      reading: `${suffix}${formatRate(tps)} tok/s`,
       title: lines.join("\n"),
+      breakdown: models.length ? { heading: ctx.t("badge.byModelAvg"), lines: models } : undefined,
     }
   }
 
@@ -312,27 +328,29 @@ export function TpsBadge(props: TpsBadgeProps) {
       }))
       .filter((row) => row.unionMs > 0)
       .sort((left, right) => right.unionMs - left.unionMs)
+    const models: string[] = []
     if (modelRows.length > 1) {
-      lines.push(ctx.t("badge.byModelRun"))
       for (const { entry, modelMs, toolMs, unionMs } of modelRows.slice(0, MAX_MODEL_ROWS)) {
-        lines.push(
-          `  ${ctx.t("badge.modelRunRow", {
+        models.push(
+          ctx.t("badge.modelRunRow", {
             model: modelLabel(entry.key, lang()),
             m: `${bound}${formatDuration(modelMs)}`,
             t: `${bound}${formatDuration(toolMs)}`,
             u: `${bound}${formatDuration(unionMs)}`,
-          })}`,
+          }),
         )
       }
       if (modelRows.length > MAX_MODEL_ROWS) {
-        lines.push(ctx.plural("badge.moreModels", modelRows.length - MAX_MODEL_ROWS))
+        models.push(ctx.plural("badge.moreModels", modelRows.length - MAX_MODEL_ROWS))
       }
     }
 
     return {
       name: ctx.t("metric.runName"),
       label: formatCompactDuration(total),
+      reading: `${bound}${formatDuration(total)}`,
       title: lines.join("\n"),
+      breakdown: models.length ? { heading: ctx.t("badge.byModelRun"), lines: models } : undefined,
     }
   }
 
@@ -359,16 +377,15 @@ export function TpsBadge(props: TpsBadgeProps) {
         .filter((row) => row.info.steps > 0)
         .sort((left, right) => right.info.steps - left.info.steps)
       if (rows.length > 1) {
-        perModelLines.push(ctx.t("badge.ttftByModel"))
         for (const { model, info } of rows.slice(0, MAX_MODEL_ROWS)) {
           perModelLines.push(
-            `  ${ctx.t("badge.ttftModelRow", {
+            ctx.t("badge.ttftModelRow", {
               model: modelLabel(model, lang()),
               avg: formatSeconds(info.totalMs / info.steps),
               steps: info.steps,
               note:
                 info.longWaitSteps > 0 ? ctx.plural("fact.ttftAvgLongWait", info.longWaitSteps) : "",
-            })}`,
+            }),
           )
         }
         if (rows.length > MAX_MODEL_ROWS) {
@@ -376,18 +393,22 @@ export function TpsBadge(props: TpsBadgeProps) {
         }
       }
     }
-    const detailLines = [...(averageLine ? [averageLine] : []), ...perModelLines]
+    const detailLines = averageLine ? [averageLine] : []
+    const breakdown = perModelLines.length ? { heading: ctx.t("badge.ttftByModel"), lines: perModelLines } : undefined
+    const metric = (value: string, lines: string[]): Metric => ({
+      name: ctx.t("metric.ttftName"),
+      label: props.compact ? value : `TTFT ${value}`,
+      reading: value,
+      title: [...lines, ...detailLines].join("\n"),
+      breakdown,
+    })
 
     if (state.running) {
       if (state.live.firstTextAt > 0 && state.live.startedAt > 0) {
         const measured = Math.max(0, state.live.firstTextAt - state.live.startedAt)
         const mark = measured > LONG_WAIT_MS ? "~" : ""
         const value = `${mark}${formatSeconds(measured)}`
-        return {
-          name: ctx.t("metric.ttftName"),
-          label: props.compact ? value : `TTFT ${value}`,
-          title: [ctx.t("badge.ttftCurrent"), ...detailLines].join("\n"),
-        }
+        return metric(value, [ctx.t("badge.ttftCurrent")])
       }
 
       // Tool-only steps start output without any text/reasoning token; do not
@@ -396,28 +417,19 @@ export function TpsBadge(props: TpsBadgeProps) {
         if (!state.ttft) return undefined
         const mark = state.ttft.approx || state.ttft.longWait ? "~" : ""
         const value = `${mark}${formatSeconds(state.ttft.ms)}`
-        return {
-          name: ctx.t("metric.ttftName"),
-          label: props.compact ? value : `TTFT ${value}`,
-          title: [
-            ctx.t("badge.ttftToolOnly"),
-            ...(state.ttft.model
-              ? [ctx.t("badge.ttftCarriedModel", { model: modelLabel(state.ttft.model, lang()) })]
-              : []),
-            ...detailLines,
-          ].join("\n"),
-        }
+        return metric(value, [
+          ctx.t("badge.ttftToolOnly"),
+          ...(state.ttft.model
+            ? [ctx.t("badge.ttftCarriedModel", { model: modelLabel(state.ttft.model, lang()) })]
+            : []),
+        ])
       }
 
       if (state.live.startedAt > 0) {
         const elapsed = Math.max(0, Date.now() - state.live.startedAt)
         const mark = elapsed > LONG_WAIT_MS ? "~" : ""
         const value = `${mark}${formatSeconds(elapsed)}…`
-        return {
-          name: ctx.t("metric.ttftName"),
-          label: props.compact ? value : `TTFT ${value}`,
-          title: [ctx.t("badge.ttftWaiting"), ...detailLines].join("\n"),
-        }
+        return metric(value, [ctx.t("badge.ttftWaiting")])
       }
 
       return undefined
@@ -433,19 +445,12 @@ export function TpsBadge(props: TpsBadgeProps) {
       ...(done.longWait ? [ctx.t("note.longWait")] : []),
       ...(done.approx ? [ctx.t("note.approx")] : []),
     ]
-    const lines = [
+    return metric(value, [
       notes.length > 0
         ? ctx.t("badge.ttftFirstWithNotes", { value, notes: notes.join(noteJoin()) })
         : ctx.t("badge.ttftFirst", { value }),
       ...(done.model ? [ctx.t("metric.prevModel", { model: modelLabel(done.model, lang()) })] : []),
-      ...detailLines,
-    ]
-
-    return {
-      name: ctx.t("metric.ttftName"),
-      label: props.compact ? value : `TTFT ${value}`,
-      title: lines.join("\n"),
-    }
+    ])
   }
 
   const cacheView = (): Metric | undefined => {
@@ -480,8 +485,9 @@ export function TpsBadge(props: TpsBadgeProps) {
       <button
         type="button"
         class="opencode-tps-badge"
+        data-compact={props.compact}
         aria-label={ctx.t("panel.title")}
-        title={ctx.t("badge.clickHint")}
+        aria-description={ctx.t("badge.clickHint")}
         onClick={() => ctx.layout.toggle(tpsPanelKey(ctx.id), props.session)}
       >
         <Show when={mergeMetric()}>{(metric) => <MetricItem metric={metric} />}</Show>

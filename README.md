@@ -32,7 +32,8 @@ Five segments, one row:
 - Per model: once a session uses more than one model, the session-average, run-time and TTFT tooltips add a breakdown by `provider/model` (up to 6 rows, sorted by tokens, steps or run time). Cache hit rate is session-cumulative and cannot be split per model.
 - End of each step: the live value switches to the previous-step average and **stays** until the next generation, dimmed; the session average keeps accumulating.
 - Stats survive session or tab switches: the global tracker buckets events by `sessionID` and keeps its state inside the plugin.
-- Click the badge to open the **TPS details panel** in the side region: full five-metric values with their notes, an untruncated per-model table, the per-step history (tokens, generation window, wait, estimate flags), charts (per-step TPS, run-time share, TTFT by model), and copy/export (session summary and per-step CSV) actions. The panel has its own collapsible inner sidebar for these sections and follows session switches. Panel and tooltip copy follows the app language (English/Chinese).
+- Click the badge to open **TPS details**. Overview separates live TPS and the previous average into two of six cards, followed by the last 60 steps. Use **Models** for the full breakdown, **Steps** for tokens, generation time, waits and flags, and **Charts** for per-step TPS, run-time share and TTFT by model.
+- **Copy summary** copies the current session summary. **Export** saves it as Markdown or saves the step history as CSV. The panel follows the session, app theme and language (English/Chinese). Cards use one to three columns; narrow panels replace the collapsible sidebar with a horizontal navigation bar.
 
 Plugin id: `blinkspark-tps-meter`. Tested on OpenCode Desktop `2.2.5`.
 
@@ -112,6 +113,7 @@ The GUI part is bundled into a single CJS file; the rest is a normal OpenCode pl
 src/index.ts                 server side (Plugin.define, id: blinkspark-tps-meter)
 src/gui.tsx                  GUI entry: registers styles and the session.header slot
 src/gui/badge.tsx            view: five segments, merge logic, tooltips
+src/gui/dashboard.tsx        metric cards, shared charts and empty states
 src/gui/detail-panel.tsx     side-region details panel: sections, charts, copy/export
 src/gui/i18n.ts              bilingual copy catalog (en/zh) for the host translator
 src/gui/seed.ts              shared transcript seeding for badge and panel
@@ -217,7 +219,8 @@ The session average (the second number) likewise counts only successfully comple
 - 分模型：一个会话用过多个模型后，会话平均、运行时间与 TTFT 的 tooltip 会按 `provider/model` 列出各自数值（最多 6 行，按 token、步数或运行时间排序）；缓存命中率是会话累计值，无法按模型拆分。
 - 每步结束：实时值切回上一轮平均值，并**一直保留**到下一次生成，颜色变淡；会话平均同时累计。
 - 切换会话或 tab 后统计不会丢失：事件由全局 tracker 按 `sessionID` 分桶记录，状态保存在插件内。
-- 点击徽标在侧区打开 **TPS 详情面板**：五项指标的完整数值与注记、不限行数的分模型表、每步历史（token、生成窗口、等待、估算标记）、图表（每步 TPS、运行时间构成、分模型 TTFT），以及复制 / 导出（会话摘要与每步 CSV）。面板带可折叠的内部侧栏切换章节，并随会话切换自动跟随；面板与提示文案跟随应用语言（English/中文）。
+- 点击徽标打开 **TPS 详情**。概览用六张卡片展示指标，实时 TPS 和上一轮平均各占一张，下方展示最近 60 步的趋势。**分模型**列出全部模型，**步历史**展示 token、生成时间、等待和估算标记，**图表**展示每步 TPS、运行时间构成和分模型 TTFT。
+- 点击**复制摘要**可复制当前会话统计，**导出**菜单可保存 Markdown 摘要或 CSV 步明细。面板跟随会话、应用主题和语言（中文 / English）切换。卡片根据可用宽度排成一至三列，窄面板自动将可折叠侧栏切换为横向导航。
 
 插件 id：`blinkspark-tps-meter`。测试于 OpenCode Desktop `2.2.5`。
 
@@ -297,6 +300,7 @@ GUI 部分会打包成单个 CJS 文件，其余部分按普通 OpenCode 插件�
 src/index.ts                 服务端（Plugin.define，id: blinkspark-tps-meter）
 src/gui.tsx                  GUI 入口：注册样式和 session.header 槽位
 src/gui/badge.tsx            视图：五段、合并逻辑、悬停提示
+src/gui/dashboard.tsx        指标卡片、共用图表及空状态
 src/gui/detail-panel.tsx     侧区详情面板：章节、图表、复制/导出
 src/gui/i18n.ts              中英双语文案目录（en/zh），供宿主翻译器读取
 src/gui/seed.ts              徽标和面板共用的历史播种

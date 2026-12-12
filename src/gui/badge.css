@@ -1,36 +1,132 @@
+/* The Desktop window sets color-scheme independently of the OS. Keep the
+   palette local: styles contributed by a plugin share the host document. */
+.opencode-tps-badge,
+.opencode-tps-panel {
+  --tps-ink: var(--v2-text-text-base, currentColor);
+  --tps-muted: var(--v2-text-text-muted, color-mix(in srgb, currentColor 76%, transparent));
+  --tps-line: var(--v2-border-border-base, color-mix(in srgb, currentColor 13%, transparent));
+  --tps-hover: color-mix(in srgb, var(--tps-ink) 6%, transparent);
+  --tps-accent: light-dark(#0e7490, #22d3ee);
+  --tps-tint: color-mix(in srgb, var(--tps-accent) 9%, transparent);
+  font-variant-numeric: tabular-nums;
+}
+
 .opencode-tps-badge {
   appearance: none;
   font: inherit;
-  padding: 0;
+  padding: 3px 5px;
   border: 0;
+  border-radius: 5px;
   background: none;
   display: inline-flex;
-  align-items: baseline;
-  gap: 6px;
-  margin-inline-start: 6px;
+  align-items: center;
+  margin-inline-start: 2px;
   cursor: pointer;
-  color: inherit;
+  color: var(--tps-muted);
   font-size: 11px;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
-  line-height: 1;
+  line-height: 14px;
   white-space: nowrap;
   user-select: none;
 }
 
-/* The host tooltip wraps its trigger in a div. Keep each metric inline and
-   preserve the compact header layout. The container gap above keeps the
-   spacing even if the host trigger markup changes; the dot below needs only
-   its trailing margin then. */
-.opencode-tps-badge > [data-component="tooltip-v2-trigger"] {
+.opencode-tps-badge:hover,
+.opencode-tps-badge:focus-visible {
+  background: var(--tps-hover);
+  color: var(--tps-ink);
+}
+
+.opencode-tps-badge:focus-visible,
+.opencode-tps-panel button:focus-visible {
+  outline: 2px solid var(--tps-accent);
+  outline-offset: -1px;
+}
+
+/* The trigger can be either a host wrapper or the metric itself. */
+.opencode-tps-badge > * {
   display: inline-flex;
-  align-items: baseline;
+  align-items: center;
+}
+
+.opencode-tps-badge > * + *::before {
+  content: "·";
+  margin-inline: 6px;
+  opacity: 0.65;
+}
+
+.opencode-tps-badge[data-compact="true"] > * + *::before {
+  margin-inline: 4px;
+}
+
+.opencode-tps-item[data-live="true"] {
+  color: var(--tps-accent);
+  font-weight: 650;
+}
+
+.opencode-tps-badge:not([data-compact="true"]) .opencode-tps-item[data-live="true"]::before,
+.opencode-tps-panel-pulse {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--tps-accent);
+  box-shadow: 0 0 0 3px var(--tps-tint);
+  margin-inline: 2px 6px;
+  vertical-align: 0.1em;
+  animation: opencode-tps-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes opencode-tps-pulse {
+  50% { opacity: 0.45; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .opencode-tps-badge:not([data-compact="true"]) .opencode-tps-item[data-live="true"]::before,
+  .opencode-tps-panel-pulse {
+    animation: none;
+  }
+}
+
+.opencode-tps-item[data-fallback="true"] {
+  opacity: 0.72;
 }
 
 .opencode-tps-tooltip-value {
-  display: block;
-  max-width: min(520px, calc(100vw - 32px));
+  display: grid;
+  gap: 5px;
+  padding: 4px 5px;
+  max-width: min(400px, calc(100vw - 48px));
+  line-height: 1.55;
+  text-align: start;
+  font-weight: 450;
+  font-variant-numeric: tabular-nums;
   white-space: pre-line;
   overflow-wrap: anywhere;
+}
+
+.opencode-tps-tooltip-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 20px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.opencode-tps-tooltip-head > span {
+  white-space: nowrap;
+}
+
+.opencode-tps-tooltip-models {
+  border-top: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+  padding-top: 5px;
+}
+
+.opencode-tps-tooltip-models strong {
+  display: block;
+  font-weight: 600;
 }
 
 /* Segment name for assistive tech only; visible labels stay bare (`42`, `87%`). */
@@ -44,25 +140,4 @@
   clip: rect(0, 0, 0, 0);
   white-space: nowrap;
   border: 0;
-}
-
-.opencode-tps-item {
-  opacity: 0.65;
-}
-
-.opencode-tps-item[data-live="true"] {
-  opacity: 0.95;
-}
-
-/* Previous-step value shown only because the live window is empty. */
-.opencode-tps-item[data-fallback="true"] {
-  opacity: 0.45;
-}
-
-.opencode-tps-badge
-  > [data-component="tooltip-v2-trigger"]
-  + [data-component="tooltip-v2-trigger"]::before {
-  content: "·";
-  margin-inline-end: 6px;
-  opacity: 0.5;
 }

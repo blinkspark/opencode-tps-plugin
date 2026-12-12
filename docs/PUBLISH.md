@@ -36,6 +36,7 @@ package.json
 src/gui.tsx
 src/gui/badge.css
 src/gui/badge.tsx
+src/gui/dashboard.tsx
 src/gui/detail-panel.tsx
 src/gui/detail.css
 src/gui/family.ts
