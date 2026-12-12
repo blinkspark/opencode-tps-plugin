@@ -1,5 +1,6 @@
 import { Show, createEffect, createMemo, createSignal, onCleanup, type Accessor } from "solid-js"
 import { usePlugin, type MountedSession } from "@opencode/plugin/gui"
+import { waitNotes } from "./dashboard"
 import { tpsPanelKey } from "./detail-panel"
 import { historyIncomplete, type HistoryStatus } from "./history"
 import { useFamily } from "./family"
@@ -238,19 +239,7 @@ export function TpsBadge(props: TpsBadgeProps) {
     ]
     const subLine = subagentsLine(state)
     if (subLine) lines.push(subLine)
-    const excludedWait = Math.max(0, totals.waitMs - totals.invisibleWaitMs)
-    if (totals.longWaitSteps > 0 && excludedWait > 0) {
-      lines.push(
-        ctx.plural("fact.longWaitExcluded", totals.longWaitSteps, { wait: formatDuration(excludedWait) }),
-      )
-    }
-    if (totals.invisibleSteps > 0) {
-      lines.push(
-        ctx.plural("fact.invisibleSteps", totals.invisibleSteps, {
-          wait: formatDuration(totals.invisibleWaitMs),
-        }),
-      )
-    }
+    lines.push(...waitNotes(ctx, totals))
     if (totals.approxMs > 0) lines.push(ctx.t("fact.partialApprox"))
     if (incomplete) lines.push(historyNote(state.history))
 
@@ -466,7 +455,7 @@ export function TpsBadge(props: TpsBadgeProps) {
           write: formatTokens(write),
           new: formatTokens(input),
         }),
-        ...(multi() ? [ctx.t("cache.sessionOnly")] : []),
+        ...(multi() || famState().models.length > 1 || famState().ttftByModel.size > 1 ? [ctx.t("cache.sessionOnly")] : []),
         ...(summed.incomplete ? [ctx.t("cache.incomplete")] : []),
       ].join("\n"),
     }

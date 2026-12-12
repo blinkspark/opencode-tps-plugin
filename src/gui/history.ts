@@ -71,6 +71,7 @@ export async function fetchDescendantIDs(
   signal?: AbortSignal,
   onParent?: (childID: string, parentID: string, info: SessionInfo) => void,
   cap: number = MAX_DESCENDANTS,
+  onComplete?: (parentID: string) => void,
 ): Promise<{ ids: string[]; truncated: boolean }> {
   const ids = [rootID]
   const visited = new Set(ids)
@@ -109,7 +110,11 @@ export async function fetchDescendantIDs(
       }
 
       const next = response.cursor.next ?? undefined
-      if (!next) break
+      if (!next) {
+        // Only an exhausted cursor proves that an absent child was removed.
+        onComplete?.(current)
+        break
+      }
       if (cursors.has(next) || cursors.size >= cap + 1) {
         truncated = true
         break

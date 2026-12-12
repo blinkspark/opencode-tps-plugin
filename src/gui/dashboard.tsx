@@ -1,6 +1,21 @@
 import { For, Index, Show, type JSX } from "solid-js"
-import { usePlugin, type IconName } from "@opencode/plugin/gui"
-import { formatRate, formatTokens, modelLabel, ringStroke, uiLangFromLocale, type StepBars } from "./metrics"
+import { usePlugin, type Context, type IconName } from "@opencode/plugin/gui"
+import { formatDuration, formatRate, formatTokens, modelLabel, ringStroke, uiLangFromLocale, type StepBars, type Totals } from "./metrics"
+
+/** The session card and the header tooltip explain the same denominator. */
+export function waitNotes(ctx: Context, totals: Totals): string[] {
+  const notes: string[] = []
+  if (totals.ordinaryWaitMs > 0) {
+    notes.push(ctx.t("fact.ordinaryWaitExcluded", { wait: formatDuration(totals.ordinaryWaitMs) }))
+  }
+  if (totals.longWaitSteps > 0) {
+    notes.push(ctx.plural("fact.longWaitExcluded", totals.longWaitSteps, { wait: formatDuration(totals.longWaitMs) }))
+  }
+  if (totals.invisibleSteps > 0) {
+    notes.push(ctx.plural("fact.invisibleSteps", totals.invisibleSteps, { wait: formatDuration(totals.invisibleWaitMs) }))
+  }
+  return notes
+}
 
 // Small 16px metric glyphs, drawn with the same stroke as the toolbar icons.
 const glyphs = {

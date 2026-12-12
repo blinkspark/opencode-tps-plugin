@@ -161,7 +161,7 @@ A step with **no visible output at all** (reasoning tokens reported but nothing 
 
 The session average and run time are backfilled from the full assistant transcript: the messages already loaded in the client (about the last 20/40 on Desktop) are seeded immediately, and the older ones are then read page by page through `session.message.list` on the server's raw client — **without loading them into the chat view**. The read is limited to 10 pages of 200 messages; while older messages may still be missing (the read is in flight, truncated or failed), the run-time tooltip keeps a `≥` bound and the session-average tooltip says so, dropping both once complete. A failed read is retried up to three times with backoff (per session, for the rest of the plugin lifetime — switching tabs away and back does not re-arm the budget); after that the bound stays until the plugin is reloaded. When more than half of the accumulated time is estimated, the session average is marked `~` too.
 
-A committed revert (`session.revert.committed`) discards the locally accumulated steps, run time and TTFT for that session and starts a fresh backfill: the removed messages no longer describe the transcript.
+A committed revert (`session.revert.committed`) discards the locally accumulated steps, run time and TTFT for that session and starts a fresh backfill: the removed messages no longer describe the transcript. A revert that happens while disconnected is reconciled the same way: only a complete backfill can prove a message is gone, and it then removes that message's steps, run intervals and TTFT samples (a partial or failed read keeps them and stays marked incomplete). Late or replayed deltas and tool settlements for finished steps are ignored for the current step, and descendant discovery drops members the server no longer returns while keeping newer live usage counters.
 
 Tool-only steps have no text / reasoning tokens; TTFT keeps the value from the previous successful step that produced text and the tooltip notes that the previous step only called tools. The generation window still starts at the tool arguments, so average speed is unaffected.
 
@@ -350,7 +350,7 @@ dist/gui-experimental.cjs    构建产物（GUI 部分必须是单个 CJS 文件
 
 会话平均和运行时间会从完整的 assistant 历史回填：先立即统计客户端已加载的消息（桌面端约最近 20/40 条），再通过服务端的原始 client 分页读取更早的消息（`session.message.list`），**不会把历史加载进聊天窗口**。读取上限为 10 页、每页 200 条；当更早的消息可能仍缺失时（正在补全、被截断或读取失败），运行时间会保留 `≥`，会话平均的悬停说明也会注明，补全完成后两者都去掉。失败后会自动退避重试，最多 3 次（按会话计算、插件存续期内有效，切走再切回不会重新计数）；之后只有重新加载插件才会再次读取。累计耗时中超过一半来自估算时，会话平均也会标 `~`。
 
-提交回退（`session.revert.committed`）会使被移除消息对应的统计失效：该会话本地累计的 step、运行时间与 TTFT 会被清空，并重新读取历史回填。
+提交回退（`session.revert.committed`）会使被移除消息对应的统计失效：该会话本地累计的 step、运行时间与 TTFT 会被清空，并重新读取历史回填。断线期间发生的回退同样会被核对：只有完整回填才能证明某条消息已被移除，并随之去掉它的 step、运行区间和 TTFT 样本（读取部分完成或失败时保留原记录并维持不完整提示）。已结束步骤迟到或重播的增量与工具结算不会再改写当前步骤；后代发现会移除服务端已不再返回的成员，同时保留更新的实时用量计数。
 
 纯工具调用的 step 没有 text / reasoning token，TTFT 会沿用上一次有文本输出的成功 step 的值，并在 tooltip 注明「上一步只有工具调用，沿用更早一次的值」；该 step 的生成窗口仍从工具参数开始，因此不影响平均速度。
 

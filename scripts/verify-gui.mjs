@@ -108,10 +108,18 @@ async function mount({ tree = {}, loaded = {}, read, status = () => "idle" } = {
       assert.equal(item.getAttribute("aria-current"), "page")
     },
     card: (index) => main.querySelectorAll(".opencode-tps-panel-cards .opencode-tps-panel-card")[index].textContent,
-    emit(type, sessionID = "root", extra = {}) {
+    timers: () => intervals.size,
+    emit(type, sessionID = "root", extra = {}, created = now) {
       const handler = events.get(type)
       assert.ok(handler, `missing event ${type}`)
-      handler({ type, created: now, data: { sessionID, assistantMessageID: "live", started: now, model, ...extra } })
+      handler({ type, created, data: { sessionID, assistantMessageID: "live", started: created, model, ...extra } })
+    },
+    async summary() {
+      main.querySelector(".opencode-tps-panel-copy-label").click()
+      menu.items[0].onSelect()
+      await settle()
+      assert.equal(saved.at(-1).content, copied.at(-1), "clipboard and Markdown agree")
+      return copied.at(-1)
     },
     advance(ms) { now += ms; for (const tick of [...intervals]) tick() },
     close() {
@@ -305,6 +313,186 @@ async function mount({ tree = {}, loaded = {}, read, status = () => "idle" } = {
   await settle()
   assert.equal(t.reads.length, 129)
   assert.match(t.card(3), /≥/)
+  t.close()
+}
+
+// A reconnect may be the only evidence of a revert. A partial page cannot
+// establish deletion, and a cached client window can outlive the server copy.
+{
+  const gone = { ...message("gone", 400), time: { created: 3000, streamed: 5000, completed: 8000 },
+    content: [{ type: "tool", name: "read", id: "call", time: { ran: 5000, completed: 8000 } }] }
+  const [loaded, setLoaded] = solid.createSignal([gone, message("kept")])
+  let response = page(loaded())
+  const t = await mount({ loaded: { get root() { return loaded() } }, read: () => response })
+  assert.match(t.card(2), /420 tok/)
+  response = page([message("kept")], "stalled")
+  t.emit("server.connected")
+  await settle()
+  assert.match(t.card(2), /420 tok/)
+  assert.match(t.card(3), /≥6.0s/)
+  response = page([message("kept")])
+  t.emit("server.connected")
+  await settle()
+  setLoaded([message("kept"), { ...gone }])
+  assert.match(t.card(2), /20 tok .*1 step/)
+  assert.match(t.card(3), /Run time1.0sModel calls 1.0sTool calls 0s/)
+  t.select("Steps")
+  assert.equal(t.main.querySelectorAll("li").length, 1)
+  t.menu.items[1].onSelect()
+  await settle()
+  assert.equal(t.saved[0].content.trim().split("\n").length, 2)
+  assert.doesNotMatch(t.saved[0].content, /,400,/)
+  t.close()
+}
+
+{
+  const t = await mount({ read: () => page([]) })
+  const step = (id, wait, output) => {
+    const data = { assistantMessageID: id, model: { ...model, id } }
+    t.emit("session.step.started", "root", data)
+    t.advance(wait)
+    t.emit("session.text.delta", "root", { ...data, delta: "hello" })
+    t.advance(1000)
+    t.emit("session.step.streamed", "root", data)
+    t.emit("session.step.ended", "root", { ...data, tokens: usage(0, 0, output) })
+  }
+  step("kept", 200, 20)
+  step("removed", 900, 400)
+  const gate = Promise.withResolvers()
+  t.server.client.message.list = async () => gate.promise
+  t.emit("server.connected")
+  await settle()
+  step("concurrent", 400, 60)
+  gate.resolve(page([{ ...message("kept"), model: { ...model, id: "kept" },
+    time: { created: 100000, streamed: 101200, completed: 101200 } }]))
+  await settle()
+  assert.match(t.card(2), /80 tok \/ 2.0s · 2 steps/, "keeps live windows and a new step during the read")
+  assert.match(t.card(3), /Run time2.6s/)
+  assert.match(t.card(4), /TTFT400msAverage 300ms \(2 steps\)/)
+  t.select("Models")
+  assert.doesNotMatch(t.main.textContent, /test\/removed/)
+  assert.match(t.main.textContent, /test\/kept/)
+  t.close()
+}
+
+{
+  const tree = { root: ["child"], child: ["leaf"] }
+  const t = await mount({ tree, read: ({ sessionID }) => page([{ ...message(sessionID),
+    time: sessionID === "root" ? { created: 1000, streamed: 2000 } : { created: 2000, streamed: 5000 } }]) })
+  assert.match(t.card(2), /60 tok/)
+  assert.match(t.card(3), /4.0s/)
+  tree.root = []
+  t.emit("server.connected")
+  await settle()
+  assert.match(t.card(2), /20 tok .*1 step/)
+  assert.match(t.card(3), /Run time1.0s/)
+  assert.match(t.card(5), /rate0%/)
+  assert.doesNotMatch(await t.summary(), /subagent|60 tok/)
+  assert.equal(t.reads.filter((id) => id === "child").length, 1, "detached child is not read again")
+  t.close()
+}
+
+// Old discovery data must not overwrite a live counter, including the first
+// time the host sees a child and the time before all its branches are read.
+for (const known of [false, true]) {
+  const t = await mount({ tree: { root: known ? ["child"] : [] } })
+  const gate = Promise.withResolvers()
+  t.server.client.session.list = async ({ parentID }) => parentID === "root"
+    ? page([{ id: "child", parentID, tokens: usage(0, 900) }]) : gate.promise
+  t.emit("server.connected")
+  await settle()
+  t.emit("session.usage.updated", "child", { tokens: usage(900, 900) })
+  gate.resolve(page([]))
+  await settle()
+  assert.match(t.card(5), /rate47%/)
+  const headerItems = t.header.querySelectorAll(".opencode-tps-item")
+  assert.match(headerItems[headerItems.length - 1].textContent, /47%/)
+  assert.match(await t.summary(), /Cache hit rate: 47%/)
+  t.close()
+}
+
+{
+  const t = await mount({ tree: { root: ["child"] } })
+  const gate = Promise.withResolvers()
+  t.server.client.session.list = async () => gate.promise
+  t.emit("server.connected")
+  await settle()
+  t.emit("session.created", "new", { parentID: "root" })
+  gate.resolve(page([]))
+  await settle()
+  assert.ok(t.reads.includes("new"))
+  t.select("Steps")
+  assert.match(t.main.textContent, /new/)
+  assert.doesNotMatch(t.main.textContent, /child/)
+  t.close()
+}
+
+{
+  const t = await mount({ read: () => page([]) })
+  t.emit("session.step.started")
+  t.advance(400)
+  t.emit("session.text.delta", "root", { delta: "hello" })
+  t.advance(800)
+  t.emit("session.step.ended", "root", { tokens: usage() })
+  t.emit("session.idle")
+  t.advance(45_000)
+  for (const type of ["session.text.delta", "session.reasoning.delta"]) {
+    t.emit(type, "root", { delta: "late" }, 100_400)
+    t.emit(type, "root", { delta: "late" })
+  }
+  assert.match(t.card(0), /No step in progress/)
+  assert.equal(t.timers(), 0)
+  t.emit("session.text.delta", "root", { assistantMessageID: "mid-stream", delta: "hello" })
+  assert.match(t.card(0), /tok\/s/, "a stream whose start was missed is still visible")
+  t.close()
+}
+
+{
+  const t = await mount({ read: () => page([message("z", 10), message("a", 180)]) })
+  assert.match(t.card(1), /~10 tok\/s/)
+  assert.match(t.main.querySelector("rect[data-last=true] title").textContent, /~10 tok\/s/)
+  t.select("Steps")
+  assert.match(t.main.querySelector("li").textContent, /~10 tok\/s/)
+  t.menu.items[1].onSelect()
+  await settle()
+  assert.match(t.saved[0].content.trim().split("\n").at(-1), /,10,1000,0,10,/)
+  t.emit("session.step.started", "root", { model: { ...model, id: "second" } })
+  t.advance(500)
+  t.select("Models")
+  assert.equal(t.main.querySelectorAll("tbody tr").length, 2)
+  assert.doesNotMatch(t.main.textContent, /only one model/)
+  t.close()
+}
+
+{
+  const t = await mount({ read: () => page([]) })
+  assert.match(await t.summary(), /Session average: —/)
+  t.setLocale("zh-CN")
+  assert.match(await t.summary(), /会话平均：—/)
+  const emit = (name, id, extra) => t.emit(`session.${name}`, "root", { assistantMessageID: id, ...extra })
+  emit("step.started", "hidden")
+  t.advance(12000)
+  emit("step.ended", "hidden", { tokens: { ...usage(0, 0, 0), reasoning: 10 } })
+  emit("step.started", "normal")
+  t.advance(500)
+  emit("text.delta", "normal", { delta: "hi" })
+  t.advance(1000)
+  emit("step.ended", "normal", { tokens: usage() })
+  for (const text of [t.card(2), t.header.textContent]) {
+    assert.match(text, /普通等待.*500ms/)
+    assert.match(text, /无可见输出.*12s/)
+    assert.doesNotMatch(text, /长等待.*500ms/)
+  }
+  emit("step.started", "tools")
+  t.advance(11500)
+  emit("tool.input.started", "tools")
+  t.advance(500)
+  emit("step.streamed", "tools")
+  emit("step.ended", "tools", { tokens: usage() })
+  assert.match(t.card(2), /1 步含长等待，已扣除 12s/)
+  assert.match(await t.summary(), /TTFT.*500ms.*沿用/)
+  t.setLocale("en")
+  assert.match(await t.summary(), /TTFT.*500ms.*carried over/)
   t.close()
 }
 

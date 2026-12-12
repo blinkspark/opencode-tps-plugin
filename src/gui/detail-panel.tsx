@@ -1,6 +1,6 @@
 import { For, Index, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
 import { usePanel, usePlugin, type MountedSession } from "@opencode/plugin/gui"
-import { CacheRing, EmptyState, MetricCard, RuntimeBar, StepChart } from "./dashboard"
+import { CacheRing, EmptyState, MetricCard, RuntimeBar, StepChart, waitNotes } from "./dashboard"
 import { useFamily } from "./family"
 import { historyIncomplete, type HistoryStatus } from "./history"
 import {
@@ -165,6 +165,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
       runToolMs: runTool(),
       ttftMs: state.ttft?.ms,
       ttftApprox: state.ttft ? state.ttft.approx || state.ttft.longWait : undefined,
+      ttftStale: state.ttft?.stale,
       ttftAvgMs: state.ttftAverage.steps > 0 ? state.ttftAverage.totalMs / state.ttftAverage.steps : undefined,
       ttftAvgSteps: state.ttftAverage.steps > 0 ? state.ttftAverage.steps : undefined,
       cacheRead: cache?.read,
@@ -276,13 +277,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
       const notes = [ctx.plural("fact.countedSteps", total.steps, {
         tokens: formatTokens(total.tokens), duration: formatDuration(total.ms),
       })]
-      const excluded = Math.max(0, total.waitMs - total.invisibleWaitMs)
-      if (total.longWaitSteps > 0 && excluded > 0) {
-        notes.push(ctx.plural("fact.longWaitExcluded", total.longWaitSteps, { wait: formatDuration(excluded) }))
-      }
-      if (total.invisibleSteps > 0) {
-        notes.push(ctx.plural("fact.invisibleSteps", total.invisibleSteps, { wait: formatDuration(total.invisibleWaitMs) }))
-      }
+      notes.push(...waitNotes(ctx, total))
       if (total.approxMs > 0) notes.push(ctx.t("fact.partialApprox"))
       return {
         value: `${total.approxMs > total.ms / 2 ? "~" : ""}${formatRate(rateOf(total.tokens, total.ms))} tok/s`,
@@ -389,7 +384,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
                 {ctx.t("fact.cacheCounts", {
                   read: formatTokens(cache().read), write: formatTokens(cache().write), new: formatTokens(cache().input),
                 })}
-                <Show when={grouped().length > 1}><span>{ctx.t("cache.sessionOnly")}</span></Show>
+                <Show when={detailRows().length > 1}><span>{ctx.t("cache.sessionOnly")}</span></Show>
                 <Show when={cache().incomplete}><span class="opencode-tps-panel-warning">{ctx.t("cache.incomplete")}</span></Show>
               </>}
             </Show>
@@ -437,7 +432,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
             </Index>
           </tbody>
         </table>
-        <Show when={grouped().length === 1}>
+        <Show when={detailRows().length === 1}>
           <p class="opencode-tps-panel-note">{ctx.t("models.singleModel")}</p>
         </Show>
       </Show>

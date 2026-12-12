@@ -16,12 +16,14 @@ export function seedTranscript(
   serverID: string,
   sessionID: string,
   countReasoning: boolean,
+  fromServer = false,
 ) {
   // Typed host payloads should always carry these fields, but one malformed
   // historical message must not abort seeding the whole page.
   const tokenCount = (value: number) => (Number.isFinite(value) ? Math.max(0, value) : 0)
   for (const message of messages) {
     if (message.type !== "assistant") continue
+    if (!tracker.acceptMessage(serverID, sessionID, message.id, fromServer)) continue
 
     // Run time counts failed and interrupted work too: the time was spent.
     // The stream end is the model window; `completed` can include tool time.
@@ -35,6 +37,7 @@ export function seedTranscript(
         modelEnd,
         false,
         message.model,
+        message.id,
       )
     }
 
@@ -53,6 +56,7 @@ export function seedTranscript(
         part.time.completed,
         true,
         message.model,
+        message.id,
       )
     }
 

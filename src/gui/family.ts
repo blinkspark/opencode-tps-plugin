@@ -1,7 +1,7 @@
-import { batch, createEffect, createMemo, onCleanup, untrack } from "solid-js"
+import { createEffect, createMemo, onCleanup, untrack } from "solid-js"
 import type { MountedSession } from "@opencode/plugin/gui"
-import { fetchDescendantIDs, fetchHistory, MAX_DESCENDANTS, readWithRetry } from "./history"
-import { sumTokenUsage, type TokenUsageLike } from "./metrics"
+import { fetchHistory, MAX_DESCENDANTS, readWithRetry } from "./history"
+import { sumTokenUsage } from "./metrics"
 import { seedLoadedFamily, seedTranscript } from "./seed"
 import * as tracker from "./tracker"
 
@@ -35,16 +35,9 @@ export function useFamily(props: { session: MountedSession; countReasoning: bool
     const client = () => server.client
     const discovery = tracker.discoveryStatus(server.id, rootID)
     if (discovery === "idle") {
-      void readWithRetry(`tree:${tracker.key(server.id, rootID)}`, async (signal) => {
-        const links: Array<[string, string, TokenUsageLike]> = []
-        const result = await fetchDescendantIDs(client, rootID, signal, (child, parent, info) => {
-          links.push([child, parent, info.tokens])
-        })
-        if (!signal.aborted) batch(() => {
-          for (const [child, parent, tokens] of links) tracker.registerParent(server.id, child, parent, tokens)
-        })
-        return result.truncated ? "partial" : "complete"
-      }, (status) => tracker.setDiscovery(server.id, rootID, status))
+      void readWithRetry(`tree:${tracker.key(server.id, rootID)}`,
+        (signal) => tracker.discoverFamily(server.id, rootID, client, signal),
+        (status) => tracker.setDiscovery(server.id, rootID, status))
       return
     }
     if (discovery === "loading") return
@@ -60,7 +53,7 @@ export function useFamily(props: { session: MountedSession; countReasoning: bool
         if (tracker.historyStatus(server.id, id) !== "idle") continue
         await readWithRetry(tracker.key(server.id, id), (signal) =>
           fetchHistory(client, id, (messages) => {
-            tracker.batchSeeds(() => seedTranscript(messages, server.id, id, countReasoning))
+            tracker.batchSeeds(() => seedTranscript(messages, server.id, id, countReasoning, true))
           }, signal), (status) => tracker.setHistory(server.id, id, status))
       }
     }
@@ -77,7 +70,7 @@ export function useFamily(props: { session: MountedSession; countReasoning: bool
     const store = server.data.session
     if (store.missing(root)) return undefined
     const values = snapshot().familyIDs.map((id) =>
-      store.missing(id) ? undefined : store.get(id)?.tokens ?? tracker.cachedUsage(server.id, id),
+      store.missing(id) ? undefined : tracker.memberUsage(server.id, id, store.get(id)?.tokens),
     )
     const sum = sumTokenUsage(values)
     if (!sum) return undefined

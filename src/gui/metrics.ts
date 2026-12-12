@@ -62,8 +62,11 @@ export interface Totals {
   ms: number
   waitMs: number
   approxMs: number
+  /** Only waits split out of the visible generation window. */
+  ordinaryWaitMs: number
+  longWaitMs: number
   longWaitSteps: number
-  /** Long-wait time from steps with no visible output, so it is in the denominator. */
+  /** Full duration of steps with no visible output, included in the denominator. */
   invisibleWaitMs: number
   invisibleSteps: number
   steps: number
@@ -502,6 +505,8 @@ export function totalsOf(entries: Iterable<StepEntry>): Totals {
   let ms = 0
   let waitMs = 0
   let approxMs = 0
+  let ordinaryWaitMs = 0
+  let longWaitMs = 0
   let longWaitSteps = 0
   let invisibleWaitMs = 0
   let invisibleSteps = 0
@@ -512,15 +517,19 @@ export function totalsOf(entries: Iterable<StepEntry>): Totals {
     ms += step.genMs
     waitMs += step.waitMs
     if (step.approx) approxMs += step.genMs
-    if (step.longWait) longWaitSteps += 1
     if (step.invisible) {
       invisibleSteps += 1
       invisibleWaitMs += step.waitMs
+    } else if (step.longWait) {
+      longWaitSteps += 1
+      longWaitMs += step.waitMs
+    } else {
+      ordinaryWaitMs += step.waitMs
     }
     steps += 1
   }
 
-  return { tokens, ms, waitMs, approxMs, longWaitSteps, invisibleWaitMs, invisibleSteps, steps }
+  return { tokens, ms, waitMs, approxMs, ordinaryWaitMs, longWaitMs, longWaitSteps, invisibleWaitMs, invisibleSteps, steps }
 }
 
 /** Session totals split by model key, so tooltips can show one row per model. */
@@ -552,11 +561,22 @@ export function hasMultipleModels(entries: Iterable<StepEntry>): boolean {
   return false
 }
 
+type StepOrder = Pick<StepEntry, "at" | "id" | "sessionID">
+
+/** Use the same chronological order even when parallel streams end together. */
+function compareSteps(left: StepOrder, right: StepOrder): number {
+  if (left.at !== right.at) return left.at - right.at
+  if (left.id !== right.id) return left.id < right.id ? -1 : 1
+  const a = left.sessionID ?? ""
+  const b = right.sessionID ?? ""
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
 export function latestStep(entries: Iterable<StepEntry>): StepEntry | undefined {
   let latest: StepEntry | undefined
 
   for (const step of entries) {
-    if (!latest || step.at >= latest.at) latest = step
+    if (!latest || compareSteps(step, latest) > 0) latest = step
   }
 
   return latest
@@ -682,10 +702,7 @@ export function stepSeries(entries: Iterable<StepEntry>): StepPoint[] {
     fromHistory: step.fromHistory,
     invisible: step.invisible ?? false,
   }))
-  points.sort(
-    (left, right) => left.at - right.at || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
-  )
-  return points
+  return points.sort(compareSteps)
 }
 
 export interface StepBar {
@@ -932,6 +949,7 @@ export interface SessionSummary {
   runToolMs: number
   ttftMs?: number
   ttftApprox?: boolean
+  ttftStale?: boolean
   ttftAvgMs?: number
   ttftAvgSteps?: number
   cacheRead?: number
@@ -946,20 +964,21 @@ export interface SessionSummary {
 /** Plain-text summary for the clipboard / a saved .md file. */
 export function formatSessionSummary(summary: SessionSummary, lang: UiLang = "zh"): string {
   const bound = summary.runBound ? "≥" : ""
+  const average = summary.steps > 0 ? `${summary.avgSuffix}${formatRate(summary.avgRate)} tok/s` : "—"
   const stepWord = (count: number) => (lang === "en" ? (count === 1 ? "step" : "steps") : "步")
   const lines =
     lang === "en"
       ? [
           "# TPS session summary",
           "",
-          `- Session average: ${summary.avgSuffix}${formatRate(summary.avgRate)} tok/s`,
+          `- Session average: ${average}`,
           `- Counted: ${formatTokens(summary.tokens)} tok / ${formatDuration(summary.ms)} · ${summary.steps} ${stepWord(summary.steps)}`,
           `- Session run: ${bound}${formatDuration(summary.runTotalMs)} (model calls ${bound}${formatDuration(summary.runModelMs)}, tool calls ${bound}${formatDuration(summary.runToolMs)})`,
         ]
       : [
           "# TPS 会话统计",
           "",
-          `- 会话平均：${summary.avgSuffix}${formatRate(summary.avgRate)} tok/s`,
+          `- 会话平均：${average}`,
           `- 已统计：${formatTokens(summary.tokens)} tok / ${formatDuration(summary.ms)} · ${summary.steps} 步`,
           `- 本会话运行：${bound}${formatDuration(summary.runTotalMs)}（模型调用 ${bound}${formatDuration(summary.runModelMs)}，工具调用 ${bound}${formatDuration(summary.runToolMs)}）`,
         ]
@@ -971,10 +990,11 @@ export function formatSessionSummary(summary: SessionSummary, lang: UiLang = "zh
     )
   }
   if (summary.ttftMs !== undefined) {
+    const value = `${summary.ttftApprox ? "~" : ""}${formatSeconds(summary.ttftMs)}`
     lines.push(
       lang === "en"
-        ? `- Previous TTFT: ${summary.ttftApprox ? "~" : ""}${formatSeconds(summary.ttftMs)}`
-        : `- 上一轮 TTFT：${summary.ttftApprox ? "~" : ""}${formatSeconds(summary.ttftMs)}`,
+        ? `- Previous TTFT: ${value}${summary.ttftStale ? " (carried over from the last step with text or reasoning)" : ""}`
+        : `- 上一轮 TTFT：${value}${summary.ttftStale ? "（沿用最近一次有文本或推理输出的步骤）" : ""}`,
     )
   }
   if (summary.ttftAvgMs !== undefined && summary.ttftAvgSteps) {
@@ -991,7 +1011,9 @@ export function formatSessionSummary(summary: SessionSummary, lang: UiLang = "zh
   ) {
     const total = summary.cacheRead + summary.cacheWrite + summary.cacheInput
     const percent = total > 0 ? formatPercent(clamp(summary.cacheRead / total, 0, 1)) : "0%"
-    const counts = `read ${formatTokens(summary.cacheRead)} · write ${formatTokens(summary.cacheWrite)} · new ${formatTokens(summary.cacheInput)}`
+    const counts = lang === "en"
+      ? `read ${formatTokens(summary.cacheRead)} · write ${formatTokens(summary.cacheWrite)} · new ${formatTokens(summary.cacheInput)}`
+      : `读取 ${formatTokens(summary.cacheRead)} · 写入 ${formatTokens(summary.cacheWrite)} · 新增 ${formatTokens(summary.cacheInput)}`
     lines.push(lang === "en" ? `- Cache hit rate: ${percent} (${counts})` : `- 缓存命中率：${percent}（${counts}）`)
   }
   if (summary.models.length > 1) {

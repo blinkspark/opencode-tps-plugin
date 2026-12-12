@@ -34,6 +34,7 @@ const {
   groupTtftByModel,
   hasMultipleModels,
   insertSpan,
+  latestStep,
   liveRowStatus,
   measureStep,
   mergeModelDetails,
@@ -191,6 +192,15 @@ const invisibleTotals = totalsOf([
 ])
 assert.equal(invisibleTotals.invisibleSteps, 1)
 assert.equal(invisibleTotals.invisibleWaitMs, 60_000)
+const mixedWaits = totalsOf([
+  { ...invisible, tokens: 10 },
+  { ...n, tokens: 20 },
+  entries[1],
+])
+assert.equal(mixedWaits.longWaitSteps, 1, "only excluded long waits count toward the exclusion note")
+assert.equal(mixedWaits.longWaitMs, 108_000)
+assert.equal(mixedWaits.ordinaryWaitMs, 800)
+assert.equal(mixedWaits.invisibleWaitMs, 60_000)
 
 // ---- 5. Tool-only step: window starts at the tool input, not the request --
 // TTFT itself is not computed here: tracker only uses firstTextAt for that.
@@ -843,6 +853,44 @@ emit("session.step.ended", staleAt + 3_000, {
 const staleSnap = tracker.snapshot("srv", staleSES.sessionID)
 assert.equal(staleSnap.entries.size, 2)
 assert.equal(staleSnap.run.modelMs, 2_000, "stale streamed must not discard the second model span")
+
+// A delayed settlement closes the original call exactly once, without
+// creating a generation window on the next, fully hidden step.
+for (const result of ["success", "failed"]) {
+  const sessionID = `late_${result}`
+  const old = { sessionID, assistantMessageID: "old", id: "call" }
+  const next = { sessionID, assistantMessageID: "next" }
+  const current = () => tracker.snapshot("srv", sessionID)
+  emit("session.step.started", 1000, { ...old, started: 1000 })
+  emit("session.tool.called", 1500, old)
+  emit("session.step.streamed", 1700, old)
+  emit("session.step.ended", 1800, { ...old, tokens: tokens(10) })
+  emit("session.step.started", 2000, { ...next, started: 2000 })
+  emit(`session.tool.${result}`, 2300, old)
+  emit(`session.tool.${result}`, 2600, old)
+  assert.equal(current().run.toolMs, 800)
+  assert.equal(current().live.firstOutputAt, 0)
+  assert.equal(current().live.lastActivityAt, 0)
+  emit("session.step.ended", 4000, { ...next, tokens: tokens(10) })
+  assert.equal(current().entries.get("next").invisible, true)
+  assert.equal(current().entries.get("next").genMs, 2000)
+}
+
+{
+  const attempt = { sessionID: "retry_replay", assistantMessageID: "same" }
+  const current = () => tracker.snapshot("srv", attempt.sessionID)
+  emit("session.step.started", 1000, { ...attempt, started: 1000 })
+  emit("session.retry.scheduled", 2000, attempt)
+  emit("session.text.delta", 2200, { ...attempt, delta: "late" })
+  assert.equal(current().running, false, "deltas cannot restart a failed attempt during backoff")
+  emit("session.step.started", 3000, { ...attempt, started: 3000 })
+  emit("session.text.delta", 1500, { ...attempt, delta: "stale" })
+  emit("session.reasoning.delta", 3350, { ...attempt, delta: "ok" })
+  emit("session.step.ended", 4000, { ...attempt, tokens: tokens(0) })
+  assert.equal(current().ttft.ms, 350, "a new attempt with the same ID accepts fresh deltas")
+  emit("session.reasoning.delta", 4500, { ...attempt, delta: "late" })
+  assert.equal(current().running, false, "a step with no billed output still has a terminal event")
+}
 
 // A next step whose predecessor never ended closes that predecessor at its
 // last activity, not at the new start hours later.
@@ -1546,6 +1594,15 @@ const unordered = [
   { id: "a", tokens: 100, genMs: 1_000, waitMs: 500, approx: true, longWait: false, fromHistory: true, at: 1_000 },
 ]
 const series = stepSeries(unordered)
+const tied = [
+  { ...unordered[0], sessionID: "z" },
+  { ...unordered[0], sessionID: "a" },
+  { ...unordered[0], id: "a", sessionID: "z" },
+]
+for (const order of [tied, tied.toReversed()]) {
+  assert.equal(latestStep(order), tied[0])
+  assert.deepEqual(stepSeries(order).map((point) => `${point.id}/${point.sessionID}`), ["a/z", "b/a", "b/z"])
+}
 assert.deepEqual(series.map((point) => point.id), ["a", "b"], "the step series is chronological")
 assert.equal(series[0].rate, 100)
 assert.equal(series[0].model, UNKNOWN_MODEL, "a step without a model joins the unknown bucket")

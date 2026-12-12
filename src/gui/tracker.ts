@@ -1,6 +1,6 @@
 import { batch, createRoot, createSignal, getOwner, runWithOwner, type Owner } from "solid-js"
 import type { MountedSession } from "@opencode/plugin/gui"
-import { MAX_DESCENDANTS, abortBackfill, aggregateHistoryStatus, disposeBackfills, type HistoryStatus } from "./history"
+import { MAX_DESCENDANTS, abortBackfill, aggregateHistoryStatus, disposeBackfills, fetchDescendantIDs, type BackfillResult, type HistoryStatus } from "./history"
 import {
   DEFAULT_CHARS_PER_TOKEN,
   LONG_WAIT_MS,
@@ -109,19 +109,27 @@ interface ModelRuntime {
   toolMs: number
 }
 
-interface RuntimeState {
-  spans: Span[]
-  totalMs: number
-  model: Span[]
-  modelMs: number
-  tool: Span[]
-  toolMs: number
-  open: Map<string, OpenSpan>
+interface OwnedSpan extends OpenSpan {
+  messageID: string
+}
+
+interface RuntimeState extends ModelRuntime {
+  open: Map<string, OwnedSpan>
   capped: number
   /** Per-model intervals, merged independently of the session-wide union. */
   byModel: Map<string, ModelRuntime>
   /** Keys of transcript intervals already merged, so re-reads stay cheap. */
   seeded: Set<string>
+}
+
+/** Keep the inputs to the interval union and live averages. A union alone
+ * cannot tell which portion of two overlapping calls survives a revert. */
+interface MessageStats {
+  runs?: Array<OwnedSpan & { end: number; seedKey?: string }>
+  closed?: boolean
+  finishedAt?: number
+  /** Successful live completion, null if there was no measurable first token. */
+  ttft?: TtftInfo | null
 }
 
 interface SessionState {
@@ -131,6 +139,11 @@ interface SessionState {
   running: boolean
   live: LiveState
   entries: Map<string, StepEntry>
+  messages: Map<string, MessageStats>
+  /** Existing messages not yet confirmed by this server read. */
+  unverified?: Set<string>
+  /** An older client window may outlive the authoritative read. */
+  removed: Set<string>
   ttft: TtftInfo | undefined
   ttftAverage: TtftAverage
   ttftByModel: Map<string, TtftAverage>
@@ -145,7 +158,7 @@ interface SessionState {
    */
   settledForms: Set<string>
   /** Tool calls that started but have not settled yet. */
-  runningTools: Set<string>
+  runningTools: Map<string, { messageID: string; model: string }>
   /** Tool calls paused at question forms (call ID → open form IDs). */
   pausedTools: Map<string, Set<string>>
 }
@@ -156,7 +169,6 @@ const MAX_SESSIONS = 128
 
 const sessions = new Map<string, SessionState>()
 const pins = new Map<string, number>()
-const usage = new Map<string, TokenUsageLike>()
 let entriesVersion = 0
 
 /**
@@ -164,7 +176,23 @@ let entriesVersion = 0
  * `session.created` events and from backfill discovery; used to aggregate a
  * session's subagent descendants into its snapshot (see `snapshotFamily`).
  */
-const parents = new Map<string, Map<string, string>>()
+interface MemberUsage {
+  revision: number
+  tokens: TokenUsageLike
+  live: boolean
+}
+
+interface ParentLink {
+  parentID: string
+  revision: number
+  usage?: MemberUsage
+}
+
+const parents = new Map<string, Map<string, ParentLink>>()
+let familyRevision = 0
+// Usage can arrive before the first parent list returns. Keep unlinked values
+// only for the lifetime of overlapping reads on that server.
+const discovering = new Map<string, { readers: number; pending: Map<string, MemberUsage> }>()
 
 /** Last merged family snapshot per root, valid until the next bump. */
 const familyCache = new Map<string, { signature: string; version: number; steps: string; snapshot: Snapshot }>()
@@ -260,7 +288,7 @@ export function dispose() {
   for (const serverID of Array.from(attachments.keys())) detach(serverID)
   sessions.clear()
   pins.clear()
-  usage.clear()
+  discovering.clear()
   parents.clear()
   familyCache.clear()
   owner = null
@@ -284,25 +312,71 @@ export function key(serverID: string, sessionID: string): string {
   return `${serverID}\n${sessionID}`
 }
 
-export function cachedUsage(serverID: string, id: string) {
-  return usage.get(key(serverID, id))
+export function memberUsage(serverID: string, id: string, synced?: TokenUsageLike) {
+  const usage = parents.get(serverID)?.get(id)?.usage
+  return usage?.live ? usage.tokens : synced ?? usage?.tokens
 }
 
-/** Record a child→parent link (idempotent); bumps so mounted views re-read. */
-export function registerParent(serverID: string, childID: string, parentID: string, tokens?: TokenUsageLike) {
-  if (!childID || !parentID || childID === parentID) return
+function parentLinks(serverID: string) {
   let links = parents.get(serverID)
   if (!links) {
-    links = new Map()
+    links = new Map<string, ParentLink>()
     parents.set(serverID, links)
   }
-  if (tokens) usage.set(key(serverID, childID), tokens)
-  if (links.get(childID) === parentID && !tokens) return
-  links.set(childID, parentID)
+  return links
+}
+
+function registerParent(serverID: string, childID: string, parentID: string) {
+  if (!childID || !parentID || childID === parentID) return
+  const links = parentLinks(serverID)
+  const previous = links.get(childID)
+  const usage = previous?.usage ?? discovering.get(serverID)?.pending.get(childID)
+  links.set(childID, { parentID, revision: ++familyRevision, usage })
+  if (previous?.parentID === parentID) return
   batch(() => {
     refreshMembers()
     bump()
   })
+}
+
+/** Commit a successful tree read together. A partial branch can add members
+ * but cannot prove deletions. Live creations and counters win over older reads. */
+export async function discoverFamily(
+  serverID: string,
+  rootID: string,
+  client: () => MountedSession["server"]["client"],
+  signal: AbortSignal,
+): Promise<BackfillResult> {
+  const revision = ++familyRevision
+  const active = discovering.get(serverID) ?? { readers: 0, pending: new Map<string, MemberUsage>() }
+  active.readers++
+  discovering.set(serverID, active)
+  const found = new Map<string, { parentID: string; tokens: TokenUsageLike }>()
+  const complete = new Set<string>()
+  try {
+    const result = await fetchDescendantIDs(client, rootID, signal,
+      (child, parentID, info) => found.set(child, { parentID, tokens: info.tokens }),
+      MAX_DESCENDANTS, (id) => complete.add(id))
+    if (signal.aborted) return "failed"
+    const links = parentLinks(serverID)
+    for (const [child, link] of links) {
+      if (link.revision < revision && complete.has(link.parentID) && !found.has(child)) links.delete(child)
+    }
+    for (const [child, { parentID, tokens }] of found) {
+      const previous = links.get(child)
+      if (previous && previous.revision > revision && previous.parentID !== parentID) continue
+      const newer = previous?.usage ?? active.pending.get(child)
+      links.set(child, {
+        parentID,
+        revision: Math.max(previous?.revision ?? 0, revision),
+        usage: newer && newer.revision > revision ? newer : { tokens, revision, live: false },
+      })
+    }
+    // setDiscovery publishes the new links and status in one refresh.
+    return result.truncated ? "partial" : "complete"
+  } finally {
+    if (--active.readers === 0 && discovering.get(serverID) === active) discovering.delete(serverID)
+  }
 }
 
 /** The host's family() includes siblings for a routed child. Walk only our
@@ -310,7 +384,7 @@ export function registerParent(serverID: string, childID: string, parentID: stri
 export function familyIDsOf(serverID: string, rootID: string): string[] {
   const links = parents.get(serverID)
   if (!links?.size) return [rootID]
-  return collectFamily(rootID, Array.from(links, ([id, parentID]) => ({ id, parentID })), Infinity).ids
+  return collectFamily(rootID, Array.from(links, ([id, link]) => ({ id, parentID: link.parentID })), Infinity).ids
 }
 
 /** Read without subscribing: the backfill effect must not loop on its own bump. */
@@ -321,6 +395,12 @@ export function historyStatus(serverID: string, sessionID: string): HistoryStatu
 export function setHistory(serverID: string, sessionID: string, status: HistoryStatus) {
   const state = ensure(key(serverID, sessionID))
   if (state.history === status) return
+  if (status === "loading") {
+    state.unverified ??= new Set(state.messages.keys())
+  } else {
+    if (status === "complete" && state.unverified?.size) reconcileMessages(state, state.unverified)
+    state.unverified = undefined
+  }
   state.history = status
   notify(state)
   if (status === "idle") refreshMembers()
@@ -333,8 +413,10 @@ export function discoveryStatus(serverID: string, sessionID: string) {
 export function setDiscovery(serverID: string, sessionID: string, status: HistoryStatus) {
   const state = ensure(key(serverID, sessionID))
   state.discovery = status
-  notify(state)
-  if (status !== "loading") refreshMembers()
+  batch(() => {
+    notify(state)
+    if (status !== "loading") refreshMembers()
+  })
 }
 
 function freshLive(ratio = DEFAULT_CHARS_PER_TOKEN, model?: string, stepID = ""): LiveState {
@@ -383,6 +465,77 @@ const EMPTY: Snapshot = {
   descendantCount: 0,
 }
 
+function freshRuntime(): RuntimeState {
+  return {
+    spans: [], totalMs: 0, model: [], modelMs: 0, tool: [], toolMs: 0,
+    open: new Map(), capped: 0, byModel: new Map(), seeded: new Set(),
+  }
+}
+
+function messageStats(state: SessionState, id: string): MessageStats {
+  let message = state.messages.get(id)
+  if (!message) {
+    message = {}
+    state.messages.set(id, message)
+  }
+  return message
+}
+
+/** Only server pages can confirm a message or restore a removed ID. */
+export function acceptMessage(serverID: string, sessionID: string, id: string, fromServer: boolean) {
+  const state = ensure(key(serverID, sessionID))
+  if (fromServer) {
+    state.unverified?.delete(id)
+    state.removed.delete(id)
+  } else if (state.removed.has(id)) return false
+  return true
+}
+
+function reconcileMessages(state: SessionState, missing: Set<string>) {
+  if (state.running) missing.delete(state.live.stepID)
+  for (const tool of state.runningTools.values()) missing.delete(tool.messageID)
+  missing.delete("") // A missed start can leave a span without an owner.
+  if (!missing.size) return
+  for (const id of missing) {
+    state.removed.add(id)
+    state.messages.delete(id)
+    state.entries.delete(id)
+  }
+  state.entriesVersion = ++entriesVersion
+  const open = state.runtime.open
+  state.runtime = freshRuntime()
+  state.runtime.open = open
+  state.ttft = undefined
+  state.ttftAverage = { totalMs: 0, steps: 0, longWaitSteps: 0 }
+  state.ttftByModel.clear()
+  // Rebuild in completion order so a tool-only finish is the operation that
+  // marks an earlier sample stale, exactly as it did when observed live.
+  const ordered = Array.from(state.messages.values()).sort(
+    (left, right) => (left.finishedAt ?? 0) - (right.finishedAt ?? 0),
+  )
+  for (const message of ordered) {
+    for (const span of message.runs ?? []) {
+      if (span.seedKey) state.runtime.seeded.add(span.seedKey)
+      accumulateRun(state, span, span.end)
+    }
+    if (message.ttft !== undefined) recordTtft(state, message.ttft)
+  }
+}
+
+function markMessageClosed(state: SessionState, id: string, at?: number) {
+  if (!id) return
+  const stats = messageStats(state, id)
+  stats.closed = true
+  if (at) stats.finishedAt = at
+}
+
+/** Associate a mid-stream event with its message when `step.started` was missed. */
+function noteLiveMessage(state: SessionState, id?: string) {
+  if (!id) return
+  messageStats(state, id)
+  if (!state.live.stepID) state.live.stepID = id
+}
+
 function ensure(id: string): SessionState {
   let state = sessions.get(id)
 
@@ -390,28 +543,19 @@ function ensure(id: string): SessionState {
     state = {
       entriesVersion: ++entriesVersion,
       entries: new Map(),
+      messages: new Map(),
+      removed: new Set(),
       ttft: undefined,
       ttftAverage: { totalMs: 0, steps: 0, longWaitSteps: 0 },
       ttftByModel: new Map(),
       live: freshLive(),
       running: false,
       touched: Date.now(),
-      runtime: {
-        spans: [],
-        totalMs: 0,
-        model: [],
-        modelMs: 0,
-        tool: [],
-        toolMs: 0,
-        open: new Map(),
-        capped: 0,
-        byModel: new Map(),
-        seeded: new Set(),
-      },
+      runtime: freshRuntime(),
       history: "idle",
       forms: new Map(),
       settledForms: new Set(),
-      runningTools: new Set(),
+      runningTools: new Map(),
       pausedTools: new Map(),
     }
     sessions.set(id, state)
@@ -491,6 +635,7 @@ export function batchSeeds<T>(run: () => T): T {
  * replaces an approximate one, never the other way round.
  */
 function mergeStep(state: SessionState, step: StepEntry): boolean {
+  if (state.removed.has(step.id)) return false
   const previous = state.entries.get(step.id)
 
   if (previous) {
@@ -535,7 +680,16 @@ function modelKeys(state: SessionState): Set<string> {
   return keys
 }
 
-function recordTtft(state: SessionState, model: string | undefined, ms: number, longWait: boolean) {
+function recordTtft(state: SessionState, sample: TtftInfo | null) {
+  if (!sample) {
+    if (state.ttft) state.ttft = { ...state.ttft, stale: true }
+    return
+  }
+  state.ttft = sample
+  const { model, ms, longWait } = sample
+  state.ttftAverage.totalMs += ms
+  state.ttftAverage.steps += 1
+  if (longWait) state.ttftAverage.longWaitSteps += 1
   if (!model) return
   let average = state.ttftByModel.get(model)
   if (!average) {
@@ -732,6 +886,8 @@ export function seedStep(
   if (!(created > 0) || end < created) return
 
   const state = ensure(key(serverID, sessionID))
+  if (state.removed.has(id)) return
+  messageStats(state, id)
   const changed = mergeStep(state, {
     id,
     tokens,
@@ -744,6 +900,8 @@ export function seedStep(
     model: modelKey(model),
   })
 
+  // A transcript message is finished unless this is the step still streaming.
+  if (!state.running || state.live.stepID !== id) markMessageClosed(state, id, end)
   if (changed) notify(state)
 }
 
@@ -758,30 +916,36 @@ function markFirstText(live: LiveState, time: number) {
   live.firstTextAt = time
 }
 
-function openRun(state: SessionState, key: string, start: number, tool: boolean, model?: string) {
+function openRun(state: SessionState, key: string, start: number, tool: boolean, model?: string, messageID = "") {
   if (!(start > 0)) return
 
   const existing = state.runtime.open.get(key)
   if (existing) {
     if (start < existing.start) existing.start = start
     if (!existing.model && model) existing.model = model
+    if (!existing.messageID && messageID) existing.messageID = messageID
     return
   }
 
-  state.runtime.open.set(key, { start, tool, model })
+  state.runtime.open.set(key, { start, tool, model, messageID })
 }
 
-function closeRunSpan(state: SessionState, span: OpenSpan, end: number) {
-  if (!(end > span.start)) return
+/** Add one interval to every union. Returns what each union actually gained. */
+function accumulateRun(state: SessionState, span: OpenSpan, end: number) {
+  let totalAdded = 0
+  let trackAdded = 0
+  let perModelAdded = 0
+  if (!(end > span.start)) return { totalAdded, trackAdded, perModelAdded }
 
   let finish = end
   const capped = span.tool && finish - span.start > TOOL_RUN_CAP_MS
   if (capped) finish = span.start + TOOL_RUN_CAP_MS
 
-  state.runtime.totalMs += insertSpan(state.runtime.spans, span.start, finish)
+  totalAdded = insertSpan(state.runtime.spans, span.start, finish)
+  state.runtime.totalMs += totalAdded
 
   const track = span.tool ? state.runtime.tool : state.runtime.model
-  const trackAdded = insertSpan(track, span.start, finish)
+  trackAdded = insertSpan(track, span.start, finish)
   if (span.tool) state.runtime.toolMs += trackAdded
   else state.runtime.modelMs += trackAdded
 
@@ -789,12 +953,33 @@ function closeRunSpan(state: SessionState, span: OpenSpan, end: number) {
     const runtime = modelRuntime(state, span.model)
     runtime.totalMs += insertSpan(runtime.spans, span.start, finish)
     const perModel = span.tool ? runtime.tool : runtime.model
-    const perModelAdded = insertSpan(perModel, span.start, finish)
+    perModelAdded = insertSpan(perModel, span.start, finish)
     if (span.tool) runtime.toolMs += perModelAdded
     else runtime.modelMs += perModelAdded
   }
 
   if (capped && trackAdded > 0) state.runtime.capped += 1
+  return { totalAdded, trackAdded, perModelAdded }
+}
+
+/** Remember a closed interval under its message so a later reconciliation can
+ * drop it (and only it) when the server no longer returns that message. */
+function recordClosedRun(state: SessionState, span: OwnedSpan, end: number, seedKey?: string) {
+  if (!(end > span.start)) return
+  const stats = messageStats(state, span.messageID)
+  ;(stats.runs ??= []).push({
+    start: span.start,
+    tool: span.tool,
+    model: span.model,
+    messageID: span.messageID,
+    end,
+    seedKey,
+  })
+}
+
+function closeRunSpan(state: SessionState, span: OwnedSpan, end: number) {
+  accumulateRun(state, span, end)
+  recordClosedRun(state, span, end)
 }
 
 function closeRun(state: SessionState, key: string, end: number) {
@@ -839,8 +1024,11 @@ function resumeToolRun(state: SessionState, formID: string, callID: string, at: 
   // The paused entry proves the tool had not settled (toolEnd deletes it), so
   // resume even when `tool.called` was missed: reply→success is timeline we
   // can still count. Mark the tool running again for LRU/idle protection.
-  state.runningTools.add(callID)
-  openRun(state, `tool:${callID}`, at, true, state.live.model ?? UNKNOWN_MODEL)
+  const known = state.runningTools.get(callID)
+  const model = known?.model ?? state.live.model ?? UNKNOWN_MODEL
+  const messageID = known?.messageID || state.live.stepID || ""
+  state.runningTools.set(callID, { messageID, model })
+  openRun(state, `tool:${callID}`, at, true, model, messageID)
 }
 
 function forgetToolForms(state: SessionState, callID: string) {
@@ -855,13 +1043,17 @@ function clearToolWaits(state: SessionState) {
   state.pausedTools.clear()
 }
 
-function questionCallID(form: { metadata?: unknown }): string | undefined {
+function questionCall(form: { metadata?: unknown }): { id: string; messageID?: string } | undefined {
   const metadata = form.metadata
   if (!metadata || typeof metadata !== "object") return undefined
   const record = metadata as { kind?: unknown; tool?: unknown }
   if (record.kind !== "question" || !record.tool || typeof record.tool !== "object") return undefined
-  const id = (record.tool as { id?: unknown }).id
-  return typeof id === "string" && id.length > 0 ? id : undefined
+  const tool = record.tool as { id?: unknown; messageID?: unknown }
+  if (typeof tool.id !== "string" || tool.id.length === 0) return undefined
+  return {
+    id: tool.id,
+    messageID: typeof tool.messageID === "string" && tool.messageID.length > 0 ? tool.messageID : undefined,
+  }
 }
 
 /**
@@ -877,41 +1069,24 @@ export function seedRun(
   end: number,
   tool: boolean,
   model?: ModelRef,
+  messageID?: string,
 ) {
   if (!Number.isFinite(start) || !Number.isFinite(end)) return
   if (!(start > 0) || !(end > start)) return
 
   const state = ensure(key(serverID, sessionID))
+  const owner = messageID ?? ""
+  if (owner && state.removed.has(owner)) return
   if (state.runtime.seeded.has(seedKey)) return
   state.runtime.seeded.add(seedKey)
 
-  let finish = end
-  const capped = tool && finish - start > TOOL_RUN_CAP_MS
-  if (capped) finish = start + TOOL_RUN_CAP_MS
-
-  const totalAdded = insertSpan(state.runtime.spans, start, finish)
-  state.runtime.totalMs += totalAdded
-
-  const track = tool ? state.runtime.tool : state.runtime.model
-  const trackAdded = insertSpan(track, start, finish)
-  if (tool) state.runtime.toolMs += trackAdded
-  else state.runtime.modelMs += trackAdded
-
-  let perModelAdded = 0
-  const modelKeyValue = modelKey(model)
-  if (modelKeyValue) {
-    const runtime = modelRuntime(state, modelKeyValue)
-    runtime.totalMs += insertSpan(runtime.spans, start, finish)
-    const perModel = tool ? runtime.tool : runtime.model
-    perModelAdded = insertSpan(perModel, start, finish)
-    if (tool) runtime.toolMs += perModelAdded
-    else runtime.modelMs += perModelAdded
-  }
+  const span: OwnedSpan = { start, tool, model: modelKey(model), messageID: owner }
+  const { totalAdded, trackAdded, perModelAdded } = accumulateRun(state, span, end)
+  recordClosedRun(state, span, end, seedKey)
 
   // The session cap counts each long tool once (trackAdded), but a transcript
   // copy can still add per-model time after live observation attributed the
   // interval to unknown; that change must reach the UI too.
-  if (capped && trackAdded > 0) state.runtime.capped += 1
   if (totalAdded > 0 || trackAdded > 0 || perModelAdded > 0) notify(state)
 }
 
@@ -939,11 +1114,17 @@ function begin(
         ? Math.min(start, lastActivity)
         : start
   closeRun(state, "step", previousEnd)
+  // A new step supersedes the previous attempt (its end was missed). A retry
+  // reusing the same ID clears the flag again below for the fresh attempt.
+  if (state.live.stepID && state.live.stepID !== assistantMessageID) {
+    markMessageClosed(state, state.live.stepID, previousEnd)
+  }
   state.reconciling = false
   state.live = freshLive(state.live.ratio, modelValue, assistantMessageID ?? "")
+  if (assistantMessageID) messageStats(state, assistantMessageID).closed = false
   state.live.startedAt = start
   state.running = true
-  openRun(state, "step", start, false, modelValue)
+  openRun(state, "step", start, false, modelValue, assistantMessageID ?? "")
   notify(state)
 }
 
@@ -953,10 +1134,24 @@ function push(
   delta: string,
   at: number,
   kind: DeltaKind,
+  assistantMessageID?: string,
 ) {
   if (typeof delta !== "string" || delta.length === 0) return
 
   const state = ensure(key(serverID, sessionID))
+  if (assistantMessageID) {
+    if (state.removed.has(assistantMessageID)) return
+    const stats = state.messages.get(assistantMessageID)
+    // A finished or failed attempt can never produce again, even if the
+    // event is redelivered while the session is idle. A genuine retry clears
+    // `closed` in `begin` before its fresh deltas arrive; a retry whose
+    // start carried no ID adopts it from its first identified event instead.
+    const adopts = state.running && (!state.live.stepID || state.live.stepID === assistantMessageID)
+    if (stats?.closed && !adopts) return
+    if (state.live.stepID && state.live.stepID !== assistantMessageID) return
+    noteLiveMessage(state, assistantMessageID)
+    if (stats?.closed) stats.closed = false
+  }
   const live = state.live
   const time = at > 0 ? at : Date.now()
 
@@ -992,8 +1187,9 @@ function push(
 }
 
 /** Tool-call arguments are model output, so they belong to the step window. */
-function toolInputStart(serverID: string, sessionID: string, at: number) {
+function toolInputStart(serverID: string, sessionID: string, assistantMessageID: string | undefined, at: number) {
   const state = ensure(key(serverID, sessionID))
+  noteLiveMessage(state, assistantMessageID)
   const time = at > 0 ? at : Date.now()
   markFirstOutput(state.live, time)
   // Tool-argument tokens count in `produced`, so the generation window starts
@@ -1004,8 +1200,9 @@ function toolInputStart(serverID: string, sessionID: string, at: number) {
   notify(state)
 }
 
-function toolInputEnd(serverID: string, sessionID: string, text: string, at: number) {
+function toolInputEnd(serverID: string, sessionID: string, assistantMessageID: string | undefined, text: string, at: number) {
   const state = ensure(key(serverID, sessionID))
+  noteLiveMessage(state, assistantMessageID)
   const time = at > 0 ? at : Date.now()
   markFirstOutput(state.live, time)
   if (state.live.firstCountedAt === 0) state.live.firstCountedAt = time
@@ -1014,11 +1211,14 @@ function toolInputEnd(serverID: string, sessionID: string, text: string, at: num
   notify(state)
 }
 
-function toolStart(serverID: string, sessionID: string, id: string, at: number) {
+function toolStart(serverID: string, sessionID: string, id: string, assistantMessageID: string | undefined, at: number) {
   const state = ensure(key(serverID, sessionID))
+  noteLiveMessage(state, assistantMessageID)
   const time = at > 0 ? at : Date.now()
   markFirstOutput(state.live, time)
-  state.runningTools.add(id)
+  const owner = assistantMessageID || state.live.stepID || ""
+  const model = state.live.model ?? UNKNOWN_MODEL
+  state.runningTools.set(id, { messageID: owner, model })
   // Tool execution is part of the session's run time. `session.tool.called`
   // fires before any permission prompt, so that wait (and a question form)
   // stays inside the interval until it is cut out explicitly. Tool events
@@ -1026,32 +1226,46 @@ function toolStart(serverID: string, sessionID: string, id: string, at: number) 
   if (!state.pausedTools.has(id)) {
     // Fall back to the unknown bucket like steps/seeds do: a tool seen before
     // any `step.started` in this lifetime still belongs in a per-model row.
-    openRun(state, `tool:${id}`, time, true, state.live.model ?? UNKNOWN_MODEL)
+    openRun(state, `tool:${id}`, time, true, model, owner)
   }
   notify(state)
 }
 
-function toolEnd(serverID: string, sessionID: string, id: string, at: number) {
+function toolEnd(serverID: string, sessionID: string, id: string, assistantMessageID: string | undefined, at: number) {
   const state = ensure(key(serverID, sessionID))
   const time = at > 0 ? at : Date.now()
-  // A success seen without any earlier tool event still proves the step
-  // produced output; without this it would be misclassified as invisible.
-  markFirstOutput(state.live, time)
-  state.live.lastActivityAt = Math.max(state.live.lastActivityAt, time)
-  state.runningTools.delete(id)
-  state.pausedTools.delete(id)
-  forgetToolForms(state, id)
-  closeRun(state, `tool:${id}`, time)
-  notify(state)
+  const known = state.runningTools.get(id)
+  const open = state.runtime.open.get(`tool:${id}`)
+  const owner = assistantMessageID || known?.messageID || open?.messageID || ""
+  const isCurrent = !owner || !state.live.stepID || state.live.stepID === owner
+  const ownerClosed = owner ? state.messages.get(owner)?.closed : false
+  const settles = Boolean(known || open || state.pausedTools.has(id))
+
+  if (settles) {
+    // A late settlement still closes the original call's interval, but it is
+    // not output of the step that happens to be running now.
+    state.runningTools.delete(id)
+    state.pausedTools.delete(id)
+    forgetToolForms(state, id)
+    closeRun(state, `tool:${id}`, time)
+  }
+  if (isCurrent && !ownerClosed) {
+    // A success seen without any earlier tool event still proves the step
+    // produced output; without this it would be misclassified as invisible.
+    markFirstOutput(state.live, time)
+    state.live.lastActivityAt = Math.max(state.live.lastActivityAt, time)
+  }
+  if (settles || (isCurrent && !ownerClosed)) notify(state)
 }
 
-function streamed(serverID: string, sessionID: string, at: number) {
+function streamed(serverID: string, sessionID: string, assistantMessageID: string | undefined, at: number) {
   const state = ensure(key(serverID, sessionID))
   const time = at > 0 ? at : Date.now()
   // A stale/replayed streamed event from the previous step must not poison
   // this step's boundary: recording a pre-start timestamp would later make
   // `finish` close (and discard) the open span at a time before it began.
   if (state.live.startedAt > 0 && time < state.live.startedAt) return
+  noteLiveMessage(state, assistantMessageID)
   state.live.streamedAt = Math.max(state.live.streamedAt, time)
   state.live.lastActivityAt = Math.max(state.live.lastActivityAt, time)
   // The provider stream is over; tools may still run, but model time ends here.
@@ -1062,13 +1276,19 @@ function streamed(serverID: string, sessionID: string, at: number) {
 }
 
 /** Retry backoff is idle time: close the attempt and stop the live/TTFT clocks. */
-function retryScheduled(serverID: string, sessionID: string, at: number) {
+function retryScheduled(serverID: string, sessionID: string, assistantMessageID: string | undefined, at: number) {
   const state = sessions.get(key(serverID, sessionID))
   if (!state) return
 
   const time = at > 0 ? at : Date.now()
+  const owner = assistantMessageID || state.live.stepID || ""
   closeAllRuns(state, time)
   clearToolWaits(state)
+  if (owner) {
+    markMessageClosed(state, owner, time)
+    const stats = state.messages.get(owner)
+    if (stats) stats.ttft = undefined
+  }
   state.live = freshLive(state.live.ratio, state.live.model)
   state.running = false
   notify(state)
@@ -1164,31 +1384,33 @@ function finish(
     // `session.step.started` resets the live state, and only the successful
     // attempt records the first-token latency.
     if (!failed) {
-      if (live.firstTextAt > 0) {
-        const ms = Math.max(0, live.firstTextAt - live.startedAt)
-        const longWait = ms > LONG_WAIT_MS
-        state.ttft = {
-          ms,
-          at: end,
-          approx: hiddenReasoning,
-          longWait,
-          stale: false,
-          model: live.model,
-        }
-        // Tool-only steps never reach this branch, so they stay out of the
-        // average as well.
-        state.ttftAverage.totalMs += ms
-        state.ttftAverage.steps += 1
-        if (longWait) state.ttftAverage.longWaitSteps += 1
-        recordTtft(state, live.model, ms, longWait)
-      } else if (state.ttft) {
-        // Successful tool-only step: keep the last text-token latency but mark
-        // it so the tooltip does not pretend it belongs to this step.
-        state.ttft = { ...state.ttft, stale: true }
-      }
+      const ttftMs = live.firstTextAt > 0 ? Math.max(0, live.firstTextAt - live.startedAt) : undefined
+      const sample: TtftInfo | null = ttftMs !== undefined
+        ? {
+            ms: ttftMs,
+            at: end,
+            approx: hiddenReasoning,
+            longWait: ttftMs > LONG_WAIT_MS,
+            stale: false,
+            model: live.model,
+          }
+        : null
+      // Tool-only steps record null: they stay out of the average and mark
+      // the carried-over value stale, without pretending it is theirs.
+      const stats = assistantMessageID || live.stepID
+        ? messageStats(state, assistantMessageID || live.stepID)
+        : undefined
+      if (stats) stats.ttft = sample
+      recordTtft(state, sample)
+    } else if (assistantMessageID || live.stepID) {
+      const stats = state.messages.get(assistantMessageID || live.stepID)
+      if (stats) stats.ttft = undefined
     }
   }
 
+  // Terminal for this attempt: redelivered deltas for the same message are
+  // ignored from here on (a retry's `begin` is the only way back in).
+  markMessageClosed(state, assistantMessageID || live.stepID, end)
   state.live = freshLive(ratio, live.model)
   state.running = false
   notify(state)
@@ -1205,7 +1427,9 @@ function reset(serverID: string, sessionID: string) {
   // A page already in flight must not seed the transcript we are about to
   // drop, even if LRU dropped the state but left the read running.
   abortBackfill(id)
-  usage.delete(id)
+  const link = parents.get(serverID)?.get(sessionID)
+  if (link) link.usage = undefined
+  discovering.get(serverID)?.pending.delete(sessionID)
   refreshMembers()
 
   const state = sessions.get(id)
@@ -1217,23 +1441,15 @@ function reset(serverID: string, sessionID: string) {
 
   state.entries = new Map()
   state.entriesVersion = ++entriesVersion
+  state.messages.clear()
+  state.removed.clear()
+  state.unverified = undefined
   state.ttft = undefined
   state.ttftAverage = { totalMs: 0, steps: 0, longWaitSteps: 0 }
   state.ttftByModel = new Map()
   state.live = freshLive(state.live.ratio)
   state.running = false
-  state.runtime = {
-    spans: [],
-    totalMs: 0,
-    model: [],
-    modelMs: 0,
-    tool: [],
-    toolMs: 0,
-    open: new Map(),
-    capped: 0,
-    byModel: new Map(),
-    seeded: new Set(),
-  }
+  state.runtime = freshRuntime()
   clearToolWaits(state)
   state.settledForms.clear()
   state.reconciling = false
@@ -1245,8 +1461,8 @@ function removeSession(serverID: string, sessionID: string) {
   const id = key(serverID, sessionID)
   const links = parents.get(serverID)
   links?.delete(sessionID)
-  for (const [child, parent] of links ?? []) if (parent === sessionID) links?.delete(child)
-  usage.delete(id)
+  for (const [child, link] of links ?? []) if (link.parentID === sessionID) links?.delete(child)
+  discovering.get(serverID)?.pending.delete(sessionID)
   abortBackfill(id)
   abortBackfill(`tree:${id}`)
   sessions.delete(id)
@@ -1268,6 +1484,9 @@ export function reconcileActivity(serverID: string, sessionID: string, data: Dat
   const state = sessions.get(key(serverID, sessionID))
   if (!state?.reconciling || data.session?.status?.(sessionID) === "running") return
   state.reconciling = false
+  for (const span of state.runtime.open.values()) {
+    if (span.messageID) markMessageClosed(state, span.messageID)
+  }
   state.runtime.open.clear()
   clearToolWaits(state)
   state.live = freshLive(state.live.ratio)
@@ -1281,6 +1500,7 @@ function reconnect(serverID: string, data: Data) {
     abortBackfill(id)
     abortBackfill(`tree:${id}`)
     state.history = "idle"
+    state.unverified = undefined
     state.discovery = undefined
     state.reconciling = state.running || state.runningTools.size > 0 || state.runtime.open.size > 0
     reconcileActivity(serverID, id.slice(serverID.length + 1), data)
@@ -1307,6 +1527,7 @@ function stop(serverID: string, sessionID: string, at?: number) {
   }
   closeAllRuns(state, end)
   clearToolWaits(state)
+  if (state.live.stepID) markMessageClosed(state, state.live.stepID, end)
   state.live = freshLive(state.live.ratio, state.live.model)
   state.running = false
   // Keep `ttft`: it describes the last completed step, and it must survive
@@ -1325,15 +1546,20 @@ function formCreated(
   form: { id: string; metadata?: unknown },
   at: number,
 ) {
-  const callID = questionCallID(form)
-  if (!callID) return
+  const call = questionCall(form)
+  if (!call) return
   // A redelivered created event for an already-settled form would pause the
   // resumed tool span at its original timestamp and lose reply→success.
   if (sessions.get(key(serverID, sessionID))?.settledForms.has(form.id)) return
 
   const state = ensure(key(serverID, sessionID))
-  state.forms.set(form.id, callID)
-  pauseToolRun(state, form.id, callID, at > 0 ? at : Date.now())
+  const owner = call.messageID || state.live.stepID || ""
+  if (owner) noteLiveMessage(state, owner)
+  if (!state.runningTools.has(call.id)) {
+    state.runningTools.set(call.id, { messageID: owner, model: state.live.model ?? UNKNOWN_MODEL })
+  }
+  state.forms.set(form.id, call.id)
+  pauseToolRun(state, form.id, call.id, at > 0 ? at : Date.now())
   notify(state)
 }
 
@@ -1385,19 +1611,37 @@ export function attach(data: Data, serverID: string) {
   }) as typeof data.on
 
   const stale = (event: { created: number; data: { sessionID: string; assistantMessageID?: string } }) => {
-    const live = sessions.get(key(serverID, event.data.sessionID))?.live
-    if (!live) return false
-    if (event.created > 0 && event.created < live.startedAt) return true
-    return Boolean(live.stepID && event.data.assistantMessageID && live.stepID !== event.data.assistantMessageID)
+    const state = sessions.get(key(serverID, event.data.sessionID))
+    if (!state) return false
+    const { live } = state
+    const id = event.data.assistantMessageID
+    if (id) {
+      if (state.removed.has(id)) return true
+      if (state.messages.get(id)?.closed && !(state.running && (!live.stepID || live.stepID === id))) return true
+    }
+    if (event.created > 0 && live.startedAt > 0 && event.created < live.startedAt) return true
+    return Boolean(live.stepID && id && live.stepID !== id)
   }
   const register = () => {
     on("server.connected", () => batch(() => reconnect(serverID, data)))
     on("session.deleted", (event) => batch(() => removeSession(serverID, event.data.sessionID)))
     on("session.usage.updated", (event) => {
-      const id = key(serverID, event.data.sessionID)
-      if (!parents.get(serverID)?.has(event.data.sessionID)) return
-      usage.set(id, event.data.tokens)
-      bump()
+      const { sessionID, tokens } = event.data
+      const usage = { tokens, revision: ++familyRevision, live: true }
+      const link = parents.get(serverID)?.get(sessionID)
+      if (link) {
+        link.usage = usage
+        bump()
+      } else {
+        // Keep it even if no discovery read is in flight yet: the next one
+        // commits this newer counter instead of its older snapshot.
+        let active = discovering.get(serverID)
+        if (!active) {
+          active = { readers: 0, pending: new Map() }
+          discovering.set(serverID, active)
+        }
+        active.pending.set(sessionID, usage)
+      }
     })
     // Subagent sessions are created as children of the calling session; the
     // link lets a parent's snapshot aggregate the child's stats.
@@ -1406,7 +1650,11 @@ export function attach(data: Data, serverID: string) {
     })
     on("session.step.started", (event) => {
       const current = sessions.get(key(serverID, event.data.sessionID))
-      if (current && (event.data.started < current.live.startedAt ||
+      const stats = current?.messages.get(event.data.assistantMessageID)
+      if (current && (current.removed.has(event.data.assistantMessageID) ||
+        // A replayed start of a finished attempt, unlike a retry's fresh one.
+        (stats?.closed && stats.finishedAt !== undefined && event.data.started <= stats.finishedAt) ||
+        event.data.started < current.live.startedAt ||
         (current.live.stepID === event.data.assistantMessageID && current.live.startedAt === event.data.started) ||
         current.entries.get(event.data.assistantMessageID)?.fromHistory === false)) return
       begin(
@@ -1420,41 +1668,46 @@ export function attach(data: Data, serverID: string) {
     on("session.text.started", (event) => {
       if (stale(event)) return
       const state = ensure(key(serverID, event.data.sessionID))
+      noteLiveMessage(state, event.data.assistantMessageID)
       markFirstText(state.live, event.created)
       notify(state)
     })
     on("session.reasoning.started", (event) => {
       if (stale(event)) return
       const state = ensure(key(serverID, event.data.sessionID))
+      noteLiveMessage(state, event.data.assistantMessageID)
       markFirstText(state.live, event.created)
       state.live.sawReasoningOutput = true
       notify(state)
     })
     on("session.text.delta", (event) => {
       if (stale(event)) return
-      push(serverID, event.data.sessionID, event.data.delta, event.created, "text")
+      push(serverID, event.data.sessionID, event.data.delta, event.created, "text", event.data.assistantMessageID)
     })
     on("session.reasoning.delta", (event) => {
       if (stale(event)) return
-      push(serverID, event.data.sessionID, event.data.delta, event.created, "reasoning")
+      push(serverID, event.data.sessionID, event.data.delta, event.created, "reasoning", event.data.assistantMessageID)
     })
     on("session.tool.input.started", (event) => {
       if (stale(event)) return
-      toolInputStart(serverID, event.data.sessionID, event.created)
+      toolInputStart(serverID, event.data.sessionID, event.data.assistantMessageID, event.created)
     })
     on("session.tool.input.ended", (event) => {
       if (stale(event)) return
-      toolInputEnd(serverID, event.data.sessionID, event.data.text, event.created)
+      toolInputEnd(serverID, event.data.sessionID, event.data.assistantMessageID, event.data.text, event.created)
     })
     on("session.tool.called", (event) => {
       if (stale(event)) return
-      toolStart(serverID, event.data.sessionID, event.data.id, event.created)
+      toolStart(serverID, event.data.sessionID, event.data.id, event.data.assistantMessageID, event.created)
     })
+    // Tool completion bypasses `stale` on purpose: a settlement belonging to
+    // the previous step must still close its interval, just without touching
+    // the current step (handled inside `toolEnd`).
     on("session.tool.success", (event) => {
-      toolEnd(serverID, event.data.sessionID, event.data.id, event.created)
+      toolEnd(serverID, event.data.sessionID, event.data.id, event.data.assistantMessageID, event.created)
     })
     on("session.tool.failed", (event) => {
-      toolEnd(serverID, event.data.sessionID, event.data.id, event.created)
+      toolEnd(serverID, event.data.sessionID, event.data.id, event.data.assistantMessageID, event.created)
     })
     on("form.created", (event) => {
       formCreated(serverID, event.data.form.sessionID, event.data.form, event.created)
@@ -1467,11 +1720,11 @@ export function attach(data: Data, serverID: string) {
     })
     on("session.step.streamed", (event) => {
       if (stale(event)) return
-      streamed(serverID, event.data.sessionID, event.created)
+      streamed(serverID, event.data.sessionID, event.data.assistantMessageID, event.created)
     })
     on("session.retry.scheduled", (event) => {
       if (stale(event)) return
-      retryScheduled(serverID, event.data.sessionID, event.created)
+      retryScheduled(serverID, event.data.sessionID, event.data.assistantMessageID, event.created)
     })
     on("session.step.ended", (event) => {
       if (stale(event)) return
