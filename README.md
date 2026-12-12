@@ -96,6 +96,8 @@ npm run verify     # offline metrics, tracker and GUI bundle tests; run build fi
 npm run watch      # rebuild and reload the local GUI on changes
 ```
 
+See the [optimization roadmap (in Chinese)](https://github.com/blinkspark/opencode-tps-plugin/blob/main/docs/OPTIMIZATION.md) for reproduced issues, performance measurements and proposed improvements.
+
 ## Publishing
 
 ```bash
@@ -282,6 +284,8 @@ npm run typecheck
 npm run verify     # 离线回归：指标、tracker 和 GUI 构建产物；先执行 build
 npm run watch      # 监听构建，变更时重载本地 GUI
 ```
+
+已复现的问题、性能观测数据和后续改进建议见[项目优化建议](https://github.com/blinkspark/opencode-tps-plugin/blob/main/docs/OPTIMIZATION.md)。
 
 ## 发布
 
