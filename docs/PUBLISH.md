@@ -16,13 +16,13 @@
 ## 1. 发布前检查
 
 ```bash
-cd /e/dev/tps-plugin
+cd /e/dev/opencode-tps-plugin
 
 git status                     # 应为 clean
 npm run typecheck
 npm run build
-npm run verify                 # 离线回归：指标计算 + tracker 事件模拟
-npm pack --dry-run             # 检查发布内容
+npm run verify                 # 离线回归：指标、tracker、已构建的 GUI 与模拟宿主
+npm pack --dry-run --json | node scripts/verify-pack.mjs
 ```
 
 `npm pack --dry-run` 预期包含：
@@ -36,8 +36,13 @@ package.json
 src/gui.tsx
 src/gui/badge.css
 src/gui/badge.tsx
+src/gui/detail-panel.tsx
+src/gui/detail.css
+src/gui/family.ts
 src/gui/history.ts
+src/gui/i18n.ts
 src/gui/metrics.ts
+src/gui/seed.ts
 src/gui/tracker.ts
 src/index.ts
 ```
@@ -102,7 +107,7 @@ npm publish
 `prepublishOnly` 会自动执行：
 
 ```
-npm run build && npm run typecheck && npm run verify
+npm run build && npm run typecheck && npm run verify && git diff --exit-code -- dist/gui-experimental.cjs
 ```
 
 `publishConfig` 自动确保：
@@ -138,30 +143,28 @@ opencode api plugin.list
 opencode api plugin.gui --param id=blinkspark-tps-meter
 ```
 
-然后重启 OpenCode Desktop，确认：
+然后在 OpenCode Desktop 中确认：
 
 - Settings → Extensions → Plugins 中出现 `blinkspark-tps-meter`
 - 会话标题栏出现 `tok/s`
-- 生成结束后数值保留并变淡
-
-打 tag：
-
-```bash
-git tag v0.1.7
-git push origin v0.1.7
-```
+- 结束后保留上一轮平均；等待首 token 或工具执行时标题栏回退值变淡
+- 打开详情面板，等待首 token 时计时变化，无实时输出时显示 `—`
 
 ## 6. 版本迭代
 
-npm 不允许覆盖已发布版本。每次发布前升版本：
+npm 不允许覆盖已发布版本。先提交已验证的源码和 `dist/`，再单独准备版本提交和带注释的标签。以下以补丁版本为例：
 
 ```bash
-npm version patch -m "chore: release %s"   # 或 minor / major
-npm publish
-git push --follow-tags
+npm version patch --no-git-tag-version
+version=$(node -p 'require("./package.json").version')
+# 同步本文件中的版本示例，再执行第 1 节检查，确认差异仅为发版元数据
+git add package.json package-lock.json docs/PUBLISH.md
+git commit -m "chore: release $version"
+git tag -a "v$version" -m "v$version"
+git push origin main "v$version"
 ```
 
-`npm version` 会自动修改 `package.json`、创建 release commit 和 git tag。
+标签只创建一次。确认 CI 通过后由发布人手动执行第 4 节的 `npm publish`，再按第 5 节验证。若标签已推送后需要改代码，准备新版本，不移动旧标签。
 
 > 因为 `dist/` 也入库，发布前确认 `npm run build` 后 `git status` 干净；如果 `dist` 有变化，先提交再发布。
 

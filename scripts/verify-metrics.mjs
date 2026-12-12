@@ -99,6 +99,13 @@ assert.ok(m.genMs < 5_000, "genMs must exclude the 149s wait")
 assert.ok(newTps > 50, "avg must not be ~1.8 tok/s anymore")
 assert.ok(newTps > oldTps * 10, "avg must be far above the old full-step value")
 
+const flush = measureStep({
+  startedAt: 1_000, firstOutputAt: 121_000, firstCountedAt: 121_000, lastDeltaAt: 121_000,
+  lastActivityAt: 121_000, streamedAt: 121_000, countedDeltas: 1, ignoredReasoning: false, end: 121_200,
+})
+assert.equal(flush.genMs, 250, "same-ms visible flush excludes its 120s wait")
+assert.equal(flush.invisible, false)
+
 // ---- 2. totalsOf keeps waiting out of the denominator --------------------
 const entries = [
   { id: "a", tokens: 100, genMs: 1_000, waitMs: 0, approx: false, longWait: false, fromHistory: false, at: 1 },
@@ -320,6 +327,9 @@ writeFileSync(
     .replace('from "./history"', 'from "./history.ts"'),
 )
 writeFileSync(join(trackerDir, "history.ts"), readFileSync(join(repoRoot, "src/gui/history.ts"), "utf8"))
+writeFileSync(join(trackerDir, "seed.ts"), readFileSync(join(repoRoot, "src/gui/seed.ts"), "utf8")
+  .replace('from "./tracker"', 'from "./tracker.ts"'))
+const { seedTranscript } = await import(pathToFileURL(join(trackerDir, "seed.ts")).href)
 
 const tracker = await import(pathToFileURL(join(trackerDir, "tracker.ts")).href)
 const history = await import(pathToFileURL(join(trackerDir, "history.ts")).href)
@@ -1253,40 +1263,8 @@ const seen = []
 let seedPages = 0
 const seed = (messages) => {
   seedPages += 1
-  for (const message of messages) {
-    seen.push(message.id)
-    const end = message.time.streamed
-    tracker.seedStep(
-      "srv",
-      fullSES.sessionID,
-      message.id,
-      message.tokens.output,
-      message.time.created,
-      end,
-      message.model,
-    )
-    tracker.seedRun(
-      "srv",
-      fullSES.sessionID,
-      `step:${message.id}:${end}`,
-      message.time.created,
-      end,
-      false,
-      message.model,
-    )
-    for (const part of message.content) {
-      if (part.type !== "tool" || !part.time.ran || !part.time.completed) continue
-      tracker.seedRun(
-        "srv",
-        fullSES.sessionID,
-        `tool:${message.id}:${part.id}:${part.time.completed}`,
-        part.time.ran,
-        part.time.completed,
-        true,
-        message.model,
-      )
-    }
-  }
+  seen.push(...messages.map((message) => message.id))
+  seedTranscript(messages, "srv", fullSES.sessionID, true)
 }
 
 assert.equal(tracker.historyStatus("srv", fullSES.sessionID), "idle")
@@ -1749,6 +1727,11 @@ const sampledBars = stepBars(manyPoints, { width: 640, height: 96, maxBars: 240 
 assert.ok(sampledBars.sampledCount <= 240, "sampling keeps the bar count bounded")
 assert.equal(sampledBars.bars[sampledBars.bars.length - 1].rate, 1_000, "the newest point is always sampled")
 assert.equal(sampledBars.bars[sampledBars.bars.length - 1].last, true)
+for (const count of [480, 150_000]) {
+  const slow = stepBars(Array(count).fill(point(0.5)), { width: 640, height: 180, maxBars: 240 })
+  assert.equal(slow.maxRate, 0.5)
+  assert.equal(slow.sampledCount, 240)
+}
 
 assert.equal(sparklinePoints([], 100, 32), "", "no values, no polyline")
 assert.equal(sparklinePoints([5], 100, 32), "0.0,2.0 100.0,2.0", "a single value spans the top edge")
@@ -2084,13 +2067,12 @@ assert.equal(doneFam.ttftAverage.totalMs, 1_300)
 assert.equal(doneFam.ttftByModel.get("p/m")?.steps, 2, "per-model TTFT merges by model key")
 assert.equal(doneFam.ttftByModel.get("p/m")?.totalMs, 1_300)
 
-// A descendant whose bucket was evicted after a completed family backfill
-// must not resurrect the loading bound (nothing is left to fetch for it).
+// An absent bucket has no data, even if the root transcript finished.
 tracker.setHistory("srvfam", "fam_root", "complete")
 tracker.setHistory("srvfam", "fam_child", "complete")
 tracker.setHistory("srvfam", "fam_grand", "complete")
 const evictedSnap = tracker.snapshotFamily("srvfam", "fam_root", ["fam_root", "fam_child", "fam_grand", "fam_evicted"])
-assert.equal(evictedSnap.history, "complete", "a missing descendant bucket counts complete once the root completed")
+assert.equal(evictedSnap.history, "loading", "a missing descendant is not counted as complete")
 const unbackfilledSnap = tracker.snapshotFamily("srv2", "other_root", ["other_root", "other_child"])
 assert.equal(unbackfilledSnap.history, "idle", "missing buckets count idle while the root never backfilled")
 
@@ -2120,57 +2102,28 @@ const makeFamClient = (childrenOf) => ({
     }),
   },
 })
-const seededOrder = []
 const parentLinks = []
-const memberResults = []
-const famResult = await history.fetchFamilyHistory(
+const famResult = await history.fetchDescendantIDs(
   makeFamClient(famChildren),
   "fam_root",
-  (sessionID, messages) => seededOrder.push([sessionID, messages.length]),
   undefined,
-  {
-    onParent: (childID, parentID) => parentLinks.push([childID, parentID]),
-    onSessionResult: (sessionID, result) => memberResults.push([sessionID, result]),
-  },
+  (childID, parentID) => parentLinks.push([childID, parentID]),
 )
-assert.equal(famResult, "complete")
-assert.deepEqual(
-  seededOrder,
-  [
-    ["fam_root", 1],
-    ["fam_child", 1],
-    ["fam_sib", 1],
-    ["fam_grand", 1],
-  ],
-  "discovery pages (the root lists two children over two pages) and the transcript read visit the subtree breadth-first",
-)
+assert.equal(famResult.truncated, false)
+assert.deepEqual(famResult.ids, ["fam_root", "fam_child", "fam_sib", "fam_grand"])
 assert.ok(parentLinks.some(([child, parent]) => child === "fam_grand" && parent === "fam_child"))
 assert.ok(parentLinks.some(([child, parent]) => child === "fam_sib" && parent === "fam_root"))
-assert.deepEqual(memberResults, [
-  ["fam_root", "complete"],
-  ["fam_child", "complete"],
-  ["fam_sib", "complete"],
-  ["fam_grand", "complete"],
-])
-
 const cappedSeed = []
-const cappedResult = await history.fetchFamilyHistory(makeFamClient(famChildren), "fam_root", (sessionID) =>
-  cappedSeed.push(sessionID),
-  undefined,
-  { cap: 1 },
-)
-assert.equal(cappedResult, "partial", "hitting the descendant cap keeps the read partial")
-assert.deepEqual(cappedSeed, ["fam_root", "fam_child"])
-
-const skipSeed = []
-await history.fetchFamilyHistory(makeFamClient(famChildren), "fam_root", (sessionID) => skipSeed.push(sessionID), undefined, {
-  skip: (sessionID) => sessionID === "fam_root",
-})
-assert.deepEqual(
-  skipSeed,
-  ["fam_child", "fam_sib", "fam_grand"],
-  "skip lets a late subagent catch up without re-reading done members",
-)
+const cappedResult = await history.fetchDescendantIDs(makeFamClient(famChildren), "fam_root", undefined,
+  (id) => cappedSeed.push(id), 1)
+assert.equal(cappedResult.truncated, true)
+assert.deepEqual(cappedSeed, ["fam_child"], "overflow members are not registered")
+let cycleCalls = 0
+const cycling = await history.fetchDescendantIDs({ session: { list: async ({cursor}) => {
+  assert.ok(++cycleCalls <= 3)
+  return { data: [], cursor: { next: cursor === "A" ? "B" : "A" } }
+} } }, "r")
+assert.equal(cycling.truncated, true)
 
 const stallClient = {
   session: {

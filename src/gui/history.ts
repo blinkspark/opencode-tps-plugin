@@ -1,4 +1,4 @@
-import type { OpenCodeClient, SessionMessageAssistant } from "@opencode/client/promise"
+import type { OpenCodeClient, SessionInfo, SessionMessageAssistant } from "@opencode/client/promise"
 
 export type BackfillResult = "complete" | "partial" | "failed"
 
@@ -69,7 +69,7 @@ export async function fetchDescendantIDs(
   client: OpenCodeClient | (() => OpenCodeClient),
   rootID: string,
   signal?: AbortSignal,
-  onParent?: (childID: string, parentID: string) => void,
+  onParent?: (childID: string, parentID: string, info: SessionInfo) => void,
   cap: number = MAX_DESCENDANTS,
 ): Promise<{ ids: string[]; truncated: boolean }> {
   const ids = [rootID]
@@ -81,6 +81,7 @@ export async function fetchDescendantIDs(
     if (signal?.aborted) throw new Error("aborted")
     const current = queue.shift()!
     let cursor: string | undefined
+    const cursors = new Set<string>()
 
     for (;;) {
       if (signal?.aborted) throw new Error("aborted")
@@ -99,12 +100,9 @@ export async function fetchDescendantIDs(
       if (requestSignal.aborted) throw new Error("aborted")
 
       for (const info of response.data) {
-        onParent?.(info.id, current)
         if (visited.has(info.id)) continue
-        if (ids.length - 1 >= cap) {
-          truncated = true
-          continue
-        }
+        if (ids.length - 1 >= cap) return { ids, truncated: true }
+        onParent?.(info.id, current, info)
         visited.add(info.id)
         ids.push(info.id)
         queue.push(info.id)
@@ -112,10 +110,11 @@ export async function fetchDescendantIDs(
 
       const next = response.cursor.next ?? undefined
       if (!next) break
-      if (next === cursor) {
+      if (cursors.has(next) || cursors.size >= cap + 1) {
         truncated = true
         break
       }
+      cursors.add(next)
       cursor = next
     }
   }
@@ -142,6 +141,7 @@ export async function fetchHistory(
   signal?: AbortSignal,
 ): Promise<BackfillResult> {
   let cursor: string | undefined
+  const cursors = new Set<string>()
 
   for (let page = 0; page < MAX_HISTORY_PAGES; page++) {
     if (signal?.aborted) throw new Error("aborted")
@@ -172,59 +172,45 @@ export async function fetchHistory(
 
     const next = response.cursor.next ?? undefined
     if (!next) return "complete"
-    if (next === cursor) return "partial"
+    if (cursors.has(next)) return "partial"
+    cursors.add(next)
     cursor = next
   }
 
   return "partial"
 }
 
-export interface FamilyHistoryOptions {
-  /** Called for every parent link discovery finds (live aggregation tree). */
-  onParent?: (childID: string, parentID: string) => void
-  /** Called as each member's read settles its bucket status. */
-  onSessionResult?: (sessionID: string, result: BackfillResult) => void
-  /** Skip members whose history is already complete (late subagent catch-up). */
-  skip?: (sessionID: string) => boolean
-  /** Descendant cap for discovery; defaults to MAX_DESCENDANTS. */
-  cap?: number
-}
-
-/**
- * Backfill a whole session family: discover descendants server-side, then
- * page-read each member's transcript into its own bucket. The result is
- * `partial` when discovery hit the cap or any member's read truncated, and
- * `complete` only when the whole family was read. A failed member read
- * reports `failed` for that member and rethrows, so the caller's retry
- * budget covers the family just like a single-session read.
- */
-export async function fetchFamilyHistory(
-  client: OpenCodeClient | (() => OpenCodeClient),
-  rootID: string,
-  seed: (sessionID: string, messages: readonly SessionMessageAssistant[]) => void,
-  signal?: AbortSignal,
-  options: FamilyHistoryOptions = {},
-): Promise<BackfillResult> {
-  const { ids, truncated } = await fetchDescendantIDs(client, rootID, signal, options.onParent, options.cap)
-
-  let partial = truncated
-  for (const id of ids) {
-    if (signal?.aborted) throw new Error("aborted")
-    if (options.skip?.(id)) continue
-    try {
-      const result = await fetchHistory(client, id, (messages) => seed(id, messages), signal)
-      options.onSessionResult?.(id, result)
-      if (result === "partial") partial = true
-    } catch (error) {
-      options.onSessionResult?.(id, "failed")
-      throw error
-    }
-  }
-
-  return partial ? "partial" : "complete"
-}
-
 const active = new Map<string, AbortController>()
+const retries = new Map<string, { attempts: number; timer?: ReturnType<typeof setTimeout> }>()
+
+/** Discovery and each transcript have independent cancellation and retry slots. */
+export function readWithRetry(
+  id: string,
+  run: (signal: AbortSignal) => Promise<BackfillResult>,
+  publish: (status: HistoryStatus) => void,
+) {
+  return backfillOnce(id, async (signal) => {
+    publish("loading")
+    try {
+      const result = await run(signal)
+      if (!signal.aborted) {
+        retries.delete(id)
+        publish(result)
+      }
+      return result
+    } catch (error) {
+      if (signal.aborted) return "failed"
+      console.warn("[opencode-tps-plugin] history backfill failed", error)
+      const retry = retries.get(id) ?? { attempts: 0 }
+      if (retry.attempts < HISTORY_RETRY_MAX) {
+        retries.set(id, retry)
+        retry.timer = setTimeout(() => publish("idle"), historyRetryDelay(retry.attempts++))
+      }
+      publish("failed")
+      return "failed"
+    }
+  })
+}
 
 /** One backfill per server+session, even with several cached headers mounted. */
 export function backfillOnce(
@@ -253,6 +239,8 @@ export function backfillOnce(
 
 /** Stop one session's read, e.g. after a revert invalidated its transcript. */
 export function abortBackfill(id: string) {
+  clearTimeout(retries.get(id)?.timer)
+  retries.delete(id)
   const controller = active.get(id)
   if (!controller) return
   active.delete(id)
@@ -261,6 +249,8 @@ export function abortBackfill(id: string) {
 
 /** Abort outstanding reads when the plugin is disposed (hot reload). */
 export function disposeBackfills() {
+  for (const retry of retries.values()) clearTimeout(retry.timer)
+  retries.clear()
   const controllers = Array.from(active.values())
   active.clear()
   for (const controller of controllers) controller.abort()

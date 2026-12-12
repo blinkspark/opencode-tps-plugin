@@ -1,4 +1,9 @@
 .opencode-tps-badge {
+  appearance: none;
+  font: inherit;
+  padding: 0;
+  border: 0;
+  background: none;
   display: inline-flex;
   align-items: baseline;
   gap: 6px;

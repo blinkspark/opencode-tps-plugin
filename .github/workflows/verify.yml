@@ -34,11 +34,6 @@ jobs:
       # The tarball must ship the entrypoints and nothing dev-only.
       - name: assert pack contents
         run: |
-          npm pack --dry-run --json > pack.json
-          grep -q '"path": "dist/gui-experimental.cjs"' pack.json
-          grep -q '"path": "src/index.ts"' pack.json
-          ! grep -q '"path": "scripts/' pack.json
-          ! grep -q '"path": "node_modules/' pack.json
-          rm pack.json
+          npm pack --dry-run --json | node scripts/verify-pack.mjs
       # The GUI bundle is committed; fail if a rebuild would change it.
       - run: git diff --exit-code -- dist/gui-experimental.cjs

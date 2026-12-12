@@ -80,9 +80,11 @@ export function seedLoadedFamily(
   familyIDs: readonly string[],
   countReasoning: boolean,
 ) {
-  for (const sessionID of familyIDs) {
-    const messages = data.session.message.list(sessionID)
-    if (messages.length === 0) continue
-    tracker.batchSeeds(() => seedTranscript(messages, serverID, sessionID, countReasoning))
-  }
+  tracker.batchSeeds(() => {
+    for (const sessionID of familyIDs) {
+      if (data.session.missing(sessionID)) continue
+      const messages = data.session.message.list(sessionID)
+      if (messages.length) seedTranscript(messages, serverID, sessionID, countReasoning)
+    }
+  })
 }

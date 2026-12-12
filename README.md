@@ -85,14 +85,14 @@ Point the config at the plugin directory itself; no publish is needed:
 }
 ```
 
-Requires Node.js (≥ 22.12 — Vite 7's floor; `verify` relies on type stripping, stable from 22.6) and npm:
+Use a current Node.js 22 or 24 release and npm:
 
 ```bash
 npm install
 npm run build      # writes dist/gui-experimental.cjs
 npm run typecheck
-npm run verify     # offline regression: metric math + tracker event simulation, no real requests
-npm run watch      # watch build; GUI hot reload is unreliable, restart Desktop to load a new bundle
+npm run verify     # offline metrics, tracker and GUI bundle tests; run build first
+npm run watch      # rebuild and reload the local GUI on changes
 ```
 
 ## Publishing
@@ -115,12 +115,15 @@ src/gui/badge.tsx            view: five segments, merge logic, tooltips
 src/gui/detail-panel.tsx     side-region details panel: sections, charts, copy/export
 src/gui/i18n.ts              bilingual copy catalog (en/zh) for the host translator
 src/gui/seed.ts              shared transcript seeding for badge and panel
+src/gui/family.ts            family membership, transcript queue and cumulative cache usage
 src/gui/tracker.ts           global event subscription, per-sessionID state machine
 src/gui/history.ts           silent paged read of the full assistant transcript
 src/gui/metrics.ts           pure math: windows, wait splitting, totals, formatting
 src/gui/badge.css            badge styles
 src/gui/detail.css           details panel styles
 scripts/verify-metrics.mjs   offline regression: metric math + tracker + history pagination (npm run verify)
+scripts/verify-gui.mjs       built GUI in Solid's browser runtime with a simulated host
+scripts/verify-pack.mjs      npm tarball manifest checks
 dist/gui-experimental.cjs    build output (the GUI part must be a single CJS file)
 ```
 
@@ -140,7 +143,9 @@ Per-model rows appear only when a session used more than one model. Steps withou
 
 **Subagent aggregation**: statistics are aggregated per session family. A parent session includes all descendant (subagent) sessions: steps (session average, charts, step list and CSV with a session column), run-time intervals (unioned across the family, so parallel subagents count wall-clock once), TTFT (the latest completed step wins; averages are summed), live TPS (all running members contribute) and cache tokens (summed across the family). Opening a subagent session shows that subagent's own subtree only. History backfill recursively discovers descendants through the parent-filtered session list, capped at 128 descendants; past the cap the read stays `partial` with the `≥` bound.
 
-`tokens.input` is uncached input, so the denominator adds `cache.read` and `cache.write` back. The cache rate is **cumulative for the session** and follows session switches; the first request is usually 0%.
+`tokens.input` is uncached input, so the denominator adds `cache.read` and `cache.write` back. For each member the plugin uses the synced usage or, if unavailable, its server-reported usage from discovery. Missing usage is noted. The first request is usually 0%.
+
+Step history, the previous average and CSV use stream end for ordering (settlement if missing). While a parent waits for a tool after streaming, a generating child's live TPS and first-token status remain visible. The details panel always has separate live and previous values: the live row shows `—` when no rate is available.
 
 The generation window prefers `session.step.streamed` (the moment the stream ends) and covers `session.tool.input.started` / `.ended`, because tool-argument tokens also count toward `tokens.output` and the runner does not publish `tool.input.delta`.
 
@@ -175,7 +180,7 @@ The session average (the second number) likewise counts only successfully comple
 - Failed attempts (including failures before an automatic retry) do not count toward the session average; errored / aborted assistant messages are skipped when reloading. If a step ultimately fails and never succeeds, it contributes nothing.
 - The tool part of run time caps a single tool at 30 minutes; background shells (`session.shell.*`) and compaction are not counted. Question-form waits are excluded live, and history skips `question` tool parts whole because form timestamps are not persisted. Permission prompts still count toward tool time (up to the cap): they happen after `tool.called` and there are no persisted timestamps to split them out.
 - Run-time history backfill can only see the `time.created` retained on the assistant message: retries overwrite the start time of the same message, so after a reload, failed attempts may be undercounted compared with live observation. If the plugin loads mid-step, the tooltip omits the first half until the step completes and is then filled in from the transcript. The rare old message without `time.streamed` falls back to `time.completed`, in which case model time includes tool execution.
-- The plugin keeps stats for about 128 sessions in memory (LRU eviction of idle sessions; busy sessions are never evicted, so the count can temporarily exceed 128 while many sessions run at once); older sessions are rebuilt from the transcript, including a fresh full-history read, when you switch back.
+- The session cache targets 128 sessions. Mounted families, busy sessions and in-flight reads are protected from eviction, so the count can temporarily exceed 128. Evicted histories are rebuilt when revisited.
 - Panel and tooltip copy follows the app language (English/Chinese); the visible labels are language-neutral numbers and units.
 - Per-model breakdown depends on the model field on events and messages; steps without it are grouped as unknown. Tool events have no model, so their time is attributed to the requesting step — an approximation if models switch during a long tool call. Sessions using only one model show no breakdown.
 - Cache hit rate depends on server-reported cumulative session tokens; the segment is hidden when the model or platform does not return cache fields, and it cannot be attributed to individual models.
@@ -265,14 +270,14 @@ OpenCode Desktop 只从全局 `opencode.json(c)` 加载 GUI 插件。
 }
 ```
 
-需要 Node.js（≥ 22.12，Vite 7 的下限；`verify` 依赖的类型剥离自 22.6 起稳定）与 npm：
+使用 Node.js 22 或 24 的最新维护版本及 npm：
 
 ```bash
 npm install
 npm run build      # 生成 dist/gui-experimental.cjs
 npm run typecheck
-npm run verify     # 离线回归：指标计算 + tracker 事件模拟，不发起真实请求
-npm run watch      # 监听构建；GUI 热重载不可靠，需要新 bundle 时重启 Desktop
+npm run verify     # 离线回归：指标、tracker 和 GUI 构建产物；先执行 build
+npm run watch      # 监听构建，变更时重载本地 GUI
 ```
 
 ## 发布
@@ -295,12 +300,15 @@ src/gui/badge.tsx            视图：五段、合并逻辑、悬停提示
 src/gui/detail-panel.tsx     侧区详情面板：章节、图表、复制/导出
 src/gui/i18n.ts              中英双语文案目录（en/zh），供宿主翻译器读取
 src/gui/seed.ts              徽标和面板共用的历史播种
+src/gui/family.ts            会话成员、转录回填队列和缓存用量汇总
 src/gui/tracker.ts           全局事件订阅，按 sessionID 分桶的状态机
 src/gui/history.ts           静默分页读取完整 assistant 历史
 src/gui/metrics.ts           纯计算：窗口、等待拆分、汇总、格式化
 src/gui/badge.css            徽标样式
 src/gui/detail.css           详情面板样式
 scripts/verify-metrics.mjs   离线回归：指标计算 + tracker + 历史分页（npm run verify）
+scripts/verify-gui.mjs       在 Solid 浏览器运行时中用模拟宿主测试 GUI 构建产物
+scripts/verify-pack.mjs      npm 发布包清单检查
 dist/gui-experimental.cjs    构建产物（GUI 部分必须是单个 CJS 文件）
 ```
 
@@ -320,7 +328,9 @@ dist/gui-experimental.cjs    构建产物（GUI 部分必须是单个 CJS 文件
 
 **subagent 聚合**：统计按会话家族汇总。父会话包含全部后代（subagent）会话：steps（会话平均、图表、步数列表与 CSV 含 session 列）、运行时间区间（家族并集，并行 subagent 只算一次墙钟）、TTFT（以最近完成的 step 为准，平均求和）、实时 TPS（所有运行中成员共同贡献）与缓存 token（家族求和）。打开 subagent 会话时只看它自己的子树。历史回填通过按 parent 过滤的会话列表递归发现后代，上限 128 个；超出时保持 partial 与 `≥` 下界标记。
 
-`tokens.input` 是非缓存输入，所以分母要把 `cache.read` 和 `cache.write` 加回来。缓存率是**会话累计**，切换会话会跟着变；首次请求通常是 0%。
+`tokens.input` 是非缓存输入，所以分母要把 `cache.read` 和 `cache.write` 加回来。每个会话优先使用客户端已同步的累计用量，未同步时使用服务端发现该会话时返回的用量；数据不全时会注明。首次请求通常是 0%。
+
+步历史、上一轮平均和 CSV 统一按流结束时间排序（缺失时用结算时间）。父会话结束生成并等待工具时，仍在生成的子会话可显示实时 TPS 和首 token 状态。详情面板的实时与上一轮数值始终分开，实时速率不可用时显示 `—`。
 
 生成窗口优先使用 `session.step.streamed`（stream 结束时刻），并覆盖 `session.tool.input.started` / `.ended`，因为工具参数的 token 也计入 `tokens.output`，但 runner 不会发布 `tool.input.delta`。
 
@@ -355,7 +365,7 @@ TTFT 主显示**上一轮**（最近一个**成功完成**且产出 text / reaso
 - 失败的 attempt（含自动重试前的失败）不计入会话平均；重新加载消息时出错 / 中止的 assistant message 也会跳过。若最终失败且从未成功，该 step 不贡献统计。
 - 运行时间的工具部分对单次工具封顶 30 分钟；后台 shell（`session.shell.*`）和 compaction 不计入。提问表单等待在实时路径上剔除；历史没有表单时间戳，回填时整段跳过 `question` 工具。权限确认发生在 `tool.called` 之后，仍计入工具时间（最多 30 分钟），且没有持久化时间戳可供拆分。
 - 运行时间的历史回填只能看到 assistant message 最终保留的 `time.created`：重试会覆盖同一 message 的起始时间，所以重新加载后可能比实时观测少算失败 attempt；插件在 step 中途加载时，该 step 完成前悬停不会包含前半段，完成后会由历史消息补齐。极少数没有 `time.streamed` 的旧消息会退回 `time.completed`，此时模型调用时间会包含工具执行时间。
-- 插件在内存中保留约 128 个会话的统计（只淘汰空闲会话；忙碌会话不会被淘汰，所以大量会话同时运行时数量可能暂时超过 128）；更早的会话切回来后会从历史消息重新补齐，包括一次新的完整历史读取。
+- 会话缓存目标为 128 个。已挂载视图的会话及其后代、忙碌会话和正在回填的会话不会被淘汰，因此总数可暂时超过 128。重新打开已淘汰的会话时会重读历史。
 - 面板与提示文案跟随应用语言（English/中文）；可见标签是语言无关的数字与单位。
 - 分模型统计依赖事件与消息里的 model 字段，缺失时归入“未知模型”；工具事件不带模型，其耗时归属发起调用的 step——长时间工具调用期间切换模型时会是近似值。只用一个模型的会话不显示分模型明细。
 - 缓存命中率依赖服务端上报的会话累计 token；模型或平台不返回 cache 字段时该段不显示，且无法按模型拆分。

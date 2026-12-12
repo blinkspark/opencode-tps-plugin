@@ -489,7 +489,7 @@ export function measureStep(input: StepTimingInput): StepMeasurement {
     const from = timingStart > 0 ? timingStart : firstOutputAt > 0 ? firstOutputAt : startedAt
     const span = observedEnd > from ? observedEnd - from : 0
     genMs =
-      from > 0 && span > 0
+      !invisible && from > 0
         ? Math.max(MIN_FALLBACK_MS, span)
         : Math.max(1, (streamedAt > 0 ? streamedAt : end) - startedAt)
   }
@@ -590,9 +590,8 @@ export function collectFamily(
   const ids = [rootID]
   const visited = new Set(ids)
   let truncated = false
-  const queue = [rootID]
-  while (queue.length > 0) {
-    const current = queue.shift()!
+  for (let index = 0; index < ids.length; index++) {
+    const current = ids[index]!
     for (const child of children.get(current) ?? []) {
       if (visited.has(child)) continue
       if (ids.length - 1 >= cap) {
@@ -601,7 +600,6 @@ export function collectFamily(
       }
       visited.add(child)
       ids.push(child)
-      queue.push(child)
     }
   }
   return { ids, truncated }
@@ -723,9 +721,12 @@ export function stepBars(
   const { width, height, maxBars } = opts
   const bottom = height - 18
   const top = 10
-  const maxRate = Math.max(...points.map((point) => point.rate), 1)
-  const stride = Math.max(1, Math.ceil(points.length / Math.max(1, maxBars)))
-  const sampled = points.filter((_, index) => index % stride === 0 || index === points.length - 1)
+  const maxRate = points.reduce((max, point) => Math.max(max, point.rate), 0)
+  const scale = maxRate || 1
+  const count = Math.min(points.length, Math.max(1, Math.floor(maxBars)))
+  const sampled = Array.from({ length: count }, (_, index) =>
+    points[count === 1 ? points.length - 1 : Math.round(index * (points.length - 1) / (count - 1))]!,
+  )
   const barWidth = Math.max(1, (width - 16) / Math.max(1, sampled.length))
   const average = points.length > 0 ? points.reduce((sum, point) => sum + point.rate, 0) / points.length : 0
   return {
@@ -733,11 +734,11 @@ export function stepBars(
     height,
     maxRate,
     average,
-    averageY: bottom - (average / maxRate) * (bottom - top),
+    averageY: bottom - (average / scale) * (bottom - top),
     sampledCount: sampled.length,
     total: points.length,
     bars: sampled.map((point, index) => {
-      const barHeight = (point.rate / maxRate) * (bottom - top)
+      const barHeight = (point.rate / scale) * (bottom - top)
       return {
         x: 8 + index * barWidth,
         y: bottom - barHeight,
@@ -757,7 +758,7 @@ export function stepBars(
 /** Polyline points for a tiny trend sparkline, scaled into [0,width] x [0,height]. */
 export function sparklinePoints(values: readonly number[], width: number, height: number): string {
   if (values.length === 0) return ""
-  const max = Math.max(...values, 1)
+  const max = values.reduce((peak, value) => Math.max(peak, value), 1)
   const pad = 2
   const y = (value: number) => height - pad - (value / max) * (height - pad * 2)
   const format = (value: number, x: number) => `${x.toFixed(1)},${y(value).toFixed(1)}`

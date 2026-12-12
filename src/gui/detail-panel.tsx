@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
+import { For, Index, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
 import { usePanel, usePlugin, type MountedSession } from "@opencode/plugin/gui"
 import { historyIncomplete, type HistoryStatus } from "./history"
 import {
@@ -24,7 +24,6 @@ import {
   rateOf,
   ringStroke,
   runtimeWithOpen,
-  sumTokenUsage,
   sparklinePoints,
   stepBars,
   stepSeries,
@@ -35,7 +34,7 @@ import {
   type SessionSummary,
   type UiLang,
 } from "./metrics"
-import { seedLoadedFamily } from "./seed"
+import { useFamily } from "./family"
 import * as tracker from "./tracker"
 
 export const TPS_PANEL_ID = "tps-details"
@@ -86,10 +85,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
       : history === "partial"
         ? ctx.t("history.partial")
         : ctx.t("history.loading")
-  // Panels aggregate the routed session with all its subagent descendants.
-  // Membership comes from the tracker's recorded parent links alone (see
-  // the badge for why the client session list is not read here).
-  const familyIDs = () => tracker.familyIDsOf(props.session.server.id, props.session.id)
+  const { snapshot, entries, cache: cacheInfo } = useFamily(props)
   const liveModelsLine = (state: tracker.Snapshot) => {
     const models = [...new Set(state.lives.map((live) => live.model).filter((model): model is string => Boolean(model)))]
     if (models.length === 0) return undefined
@@ -116,50 +112,39 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
     setStepLimit(STEP_PAGE)
   })
 
-  // The header badge normally owns attaching and seeding; both are idempotent,
-  // so doing them here too keeps a restored panel correct on its own.
-  createEffect(() => {
-    tracker.attach(props.session.server.data, props.session.server.id)
-  })
-  createEffect(() => {
-    // Re-run when parent links are learned so newly discovered descendants seed too.
-    tracker.version()
-    seedLoadedFamily(props.session.server.data, props.session.server.id, familyIDs(), props.countReasoning)
-  })
-
-  const snapshot = createMemo(() => {
-    tracker.version()
+  const busy = createMemo(() => snapshot().running || snapshot().run.open.length > 0)
+  const now = () => {
     tick()
-    return tracker.snapshotFamily(props.session.server.id, props.session.id, familyIDs())
-  })
+    return Date.now()
+  }
 
   // Elapsed counters only need the 200ms tick while this panel is on screen
   // and work is actually in flight; tracker events cover everything else.
   createEffect(() => {
     const shown = frame.visible() || frame.placement() === "mobile"
     if (!shown) return
-    const state = snapshot()
-    if (!state.running && state.run.open.length === 0) return
+    if (!busy()) return
+    setTick((value) => value + 1)
     const timer = setInterval(() => setTick((value) => value + 1), TICK_MS)
     onCleanup(() => clearInterval(timer))
   })
 
-  const totals = createMemo(() => totalsOf(snapshot().entries.values()))
+  const totals = createMemo(() => totalsOf(entries().values()))
+  const latest = createMemo(() => latestStep(entries().values()))
   const grouped = createMemo(() =>
-    groupTotalsByModel(snapshot().entries.values()).sort(
+    groupTotalsByModel(entries().values()).sort(
       (left, right) => right.totals.tokens - left.totals.tokens,
     ),
   )
-  const runRows = createMemo(() => modelRunRows(snapshot().models, Date.now()))
+  const runRows = createMemo(() => modelRunRows(snapshot().models, now()))
   const ttftRows = createMemo(() => groupTtftByModel(snapshot().ttftByModel))
   const detailRows = createMemo(() => mergeModelDetails(grouped(), runRows(), ttftRows()))
-  const series = createMemo(() => stepSeries(snapshot().entries.values()))
-  const seriesDesc = createMemo(() => series().slice().reverse())
-  const visibleSteps = createMemo(() => seriesDesc().slice(0, stepLimit()))
+  const series = createMemo(() => stepSeries(entries().values()))
+  const visibleSteps = createMemo(() => series().slice(-stepLimit()).reverse())
 
-  const runTotal = createMemo(() => runtimeWithOpen(snapshot().run, Date.now()))
-  const runModel = createMemo(() => runtimeWithOpen(trackOf(snapshot().run, "model"), Date.now()))
-  const runTool = createMemo(() => runtimeWithOpen(trackOf(snapshot().run, "tool"), Date.now()))
+  const runTotal = createMemo(() => runtimeWithOpen(snapshot().run, now()))
+  const runModel = createMemo(() => runtimeWithOpen(trackOf(snapshot().run, "model"), now()))
+  const runTool = createMemo(() => runtimeWithOpen(trackOf(snapshot().run, "tool"), now()))
   const runShare = createMemo(() => {
     const model = runModel()
     const tool = runTool()
@@ -174,30 +159,30 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
     return historyIncomplete(state.history, more)
   })
 
-  const cacheInfo = createMemo(() => {
-    tracker.version()
-    const data = props.session.server.data
-    if (data.session.missing(props.session.id)) return undefined
-    // Cache fields are per-session; sum the family before computing the rate.
-    const summed = sumTokenUsage(
-      snapshot().familyIDs.map((id) => (data.session.missing(id) ? undefined : data.session.get(id)?.tokens)),
-    )
-    if (!summed) return undefined
-    const { read, write, input } = summed
-    const total = input + read + write
-    if (total <= 0) return undefined
-    return { read, write, input, rate: clamp(read / total, 0, 1) }
+  const trend = createMemo<FactViz | undefined>(() => {
+    const points = series()
+    if (points.length < 2) return undefined
+    let { tokens, ms } = totals()
+    const rates: number[] = []
+    for (const step of points.slice(-24).reverse()) {
+      rates.push(rateOf(tokens, ms))
+      tokens -= step.tokens
+      ms -= step.genMs
+    }
+    return { kind: "spark", points: sparklinePoints(rates.reverse(), 100, 32) }
   })
 
   const overviewFacts = createMemo((): Fact[] => {
+    tracker.version()
+    const currentTime = now()
     const state = snapshot()
     const facts: Fact[] = []
 
     // Live rate and previous step are separate rows that always stay visible:
     // when the live window is empty the live row reports its status instead
     // of substituting the previous step's rate.
-    const done = latestStep(state.entries.values())
-    const liveRateValue = state.running ? familyLiveRate(state.lives, Date.now()) : undefined
+    const done = latest()
+    const liveRateValue = state.running ? familyLiveRate(state.lives, currentTime) : undefined
     const liveStatus = liveRowStatus({
       running: state.running,
       rate: liveRateValue,
@@ -205,7 +190,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
     })
     if (liveStatus === "live" && liveRateValue !== undefined) {
       const startedAt = familyStartedAt(state.lives)
-      const elapsed = startedAt > 0 ? Math.max(0, Date.now() - startedAt) / 1_000 : 0
+      const elapsed = startedAt > 0 ? Math.max(0, currentTime - startedAt) / 1_000 : 0
       facts.push({
         label: ctx.t("fact.liveLabel"),
         value: `~${formatRate(liveRateValue)} tok/s`,
@@ -223,7 +208,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
       })
     } else if (liveStatus === "waiting-first-token") {
       const startedAt = familyStartedAt(state.lives)
-      const elapsed = startedAt > 0 ? Math.max(0, Date.now() - startedAt) / 1_000 : 0
+      const elapsed = startedAt > 0 ? Math.max(0, currentTime - startedAt) / 1_000 : 0
       facts.push({
         label: ctx.t("fact.liveLabel"),
         value: "—",
@@ -293,18 +278,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
         value: `${suffix}${formatRate(rateOf(total.tokens, total.ms))} tok/s`,
         note: notes.join(noteJoin()),
       }
-      // Cumulative-average trajectory: converges towards the session average.
-      let accTokens = 0
-      let accMs = 0
-      const cumulative: number[] = []
-      for (const step of series()) {
-        accTokens += step.tokens
-        accMs += step.genMs
-        cumulative.push(rateOf(accTokens, accMs))
-      }
-      if (cumulative.length > 1) {
-        sessionFact.viz = { kind: "spark", points: sparklinePoints(cumulative.slice(-24), 100, 32) }
-      }
+      sessionFact.viz = trend()
       facts.push(sessionFact)
     } else {
       facts.push({ label: ctx.t("fact.sessionLabel"), value: "—", note: ctx.t("fact.noSteps") })
@@ -364,7 +338,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
             ? ctx.t("fact.ttftToolOnly")
             : live.startedAt > 0
               ? ctx.t("fact.ttftWaitingElapsed", {
-                  elapsed: formatSeconds(Math.max(0, Date.now() - live.startedAt)),
+                  elapsed: formatSeconds(Math.max(0, currentTime - live.startedAt)),
                 })
               : undefined
 
@@ -408,6 +382,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
         }),
       ]
       if (grouped().length > 1) notes.push(ctx.t("cache.sessionOnly"))
+      if (cache.incomplete) notes.push(ctx.t("cache.incomplete"))
       facts.push({
         label: ctx.t("fact.cacheLabel"),
         value: formatPercent(cache.rate),
@@ -450,11 +425,13 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
         tokens: item.totals.tokens,
         steps: item.totals.steps,
       })),
-      note: incomplete() ? historyNoteText(state.history) : undefined,
+      note: [incomplete() && historyNoteText(state.history), cache?.incomplete && ctx.t("cache.incomplete")]
+        .filter(Boolean).join("\n"),
     }
   })
 
   const chart = createMemo(() => {
+    if (section() !== "charts") return undefined
     const points = series()
     if (points.length === 0) return undefined
     return stepBars(points, { width: 640, height: 180, maxBars: 240 })
@@ -570,7 +547,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
         <span>{props.fact.label}</span>
       </div>
       <div class="opencode-tps-panel-card-value">{props.fact.value}</div>
-      <Show when={props.fact.viz}>{(viz) => <FactVizView viz={viz()} />}</Show>
+      <Show keyed when={props.fact.viz}>{(viz) => <FactVizView viz={viz} />}</Show>
       <Show when={props.fact.note}>
         <p class="opencode-tps-panel-card-note">{props.fact.note}</p>
       </Show>
@@ -619,9 +596,9 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
         </div>
       </Show>
       <div class="opencode-tps-panel-cards">
-        <For each={overviewFacts()}>
-          {(fact) => <FactCard fact={fact} />}
-        </For>
+        <Index each={overviewFacts()}>
+          {(fact) => <FactCard fact={fact()} />}
+        </Index>
       </div>
     </div>
   )
@@ -914,9 +891,9 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
         </Show>
         <div class="opencode-tps-panel-main">
           <Show when={!isSide()}>
-            <div class="opencode-tps-panel-chips" role="tablist" aria-label={ctx.t("panel.sections")}>
+            <nav class="opencode-tps-panel-chips" aria-label={ctx.t("panel.sections")}>
               {navButtons()}
-            </div>
+            </nav>
           </Show>
           <Show when={props.session.pending} fallback={<span />}>
             <p class="opencode-tps-panel-empty">{ctx.t("panel.sessionCreating")}</p>

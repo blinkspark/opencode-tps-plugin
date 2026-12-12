@@ -1,6 +1,6 @@
-import { createRoot, createSignal, getOwner, runWithOwner, type Owner } from "solid-js"
+import { batch, createRoot, createSignal, getOwner, runWithOwner, type Owner } from "solid-js"
 import type { MountedSession } from "@opencode/plugin/gui"
-import { abortBackfill, aggregateHistoryStatus, disposeBackfills, type HistoryStatus } from "./history"
+import { MAX_DESCENDANTS, abortBackfill, aggregateHistoryStatus, disposeBackfills, type HistoryStatus } from "./history"
 import {
   DEFAULT_CHARS_PER_TOKEN,
   LONG_WAIT_MS,
@@ -10,6 +10,7 @@ import {
   UNKNOWN_MODEL,
   WINDOW_MS,
   clamp,
+  collectFamily,
   insertSpan,
   measureStep,
   mergeTtftBuckets,
@@ -21,6 +22,7 @@ import {
   type Sample,
   type Span,
   type StepEntry,
+  type TokenUsageLike,
   unionRunInfos,
 } from "./metrics"
 
@@ -123,6 +125,9 @@ interface RuntimeState {
 }
 
 interface SessionState {
+  discovery?: HistoryStatus
+  entriesVersion: number
+  reconciling?: boolean
   running: boolean
   live: LiveState
   entries: Map<string, StepEntry>
@@ -150,6 +155,9 @@ type DeltaKind = "text" | "reasoning"
 const MAX_SESSIONS = 128
 
 const sessions = new Map<string, SessionState>()
+const pins = new Map<string, number>()
+const usage = new Map<string, TokenUsageLike>()
+let entriesVersion = 0
 
 /**
  * Parent links per server: child sessionID → parent sessionID. Learned from
@@ -159,7 +167,7 @@ const sessions = new Map<string, SessionState>()
 const parents = new Map<string, Map<string, string>>()
 
 /** Last merged family snapshot per root, valid until the next bump. */
-const familyCache = new Map<string, { signature: string; version: number; snapshot: Snapshot }>()
+const familyCache = new Map<string, { signature: string; version: number; steps: string; snapshot: Snapshot }>()
 
 interface Attachment {
   data: Data
@@ -181,6 +189,9 @@ let rootAlive = false
 let disposeRoot: () => void = () => {}
 let readVersion: () => number = () => 0
 let bump: () => void = () => {}
+let liveBump: () => void = () => {}
+let readMembers = () => 0
+let refreshMembers: () => void = () => {}
 
 /** Monotonic bump counter; the family-snapshot cache keys on it. */
 let bumpCount = 0
@@ -192,10 +203,14 @@ function initRoot() {
     disposeRoot = dispose
     owner = getOwner()
     const [version, setVersion] = createSignal(0)
+    const [members, setMembers] = createSignal(0)
+    readMembers = members
+    refreshMembers = () => setMembers((value) => value + 1)
     readVersion = version
+    liveBump = () => setVersion((value) => value + 1)
     bump = () => {
       bumpCount += 1
-      setVersion((value) => value + 1)
+      liveBump()
     }
   })
 }
@@ -205,6 +220,23 @@ initRoot()
 /** Subscribe to version changes so a header re-renders after any event. */
 export function version(): number {
   return readVersion()
+}
+
+/** Only membership, invalidations and retry readiness drive transcript work. */
+export function membershipVersion() {
+  return readMembers()
+}
+
+export function retainFamily(serverID: string, ids: readonly string[]) {
+  const keys = ids.map((id) => key(serverID, id))
+  for (const id of keys) pins.set(id, (pins.get(id) ?? 0) + 1)
+  return () => {
+    for (const id of keys) {
+      const count = pins.get(id) ?? 0
+      if (count > 1) pins.set(id, count - 1)
+      else pins.delete(id)
+    }
+  }
 }
 
 function detach(serverID: string) {
@@ -227,6 +259,8 @@ export function dispose() {
   disposeBackfills()
   for (const serverID of Array.from(attachments.keys())) detach(serverID)
   sessions.clear()
+  pins.clear()
+  usage.clear()
   parents.clear()
   familyCache.clear()
   owner = null
@@ -234,6 +268,8 @@ export function dispose() {
   // until the next attach/configure recreates the root.
   readVersion = () => 0
   bump = () => {}
+  liveBump = refreshMembers = () => {}
+  readMembers = () => 0
   const dispose = disposeRoot
   disposeRoot = () => {}
   try {
@@ -245,56 +281,36 @@ export function dispose() {
 }
 
 export function key(serverID: string, sessionID: string): string {
-  return `${serverID}:${sessionID}`
+  return `${serverID}\n${sessionID}`
+}
+
+export function cachedUsage(serverID: string, id: string) {
+  return usage.get(key(serverID, id))
 }
 
 /** Record a child→parent link (idempotent); bumps so mounted views re-read. */
-export function registerParent(serverID: string, childID: string, parentID: string) {
+export function registerParent(serverID: string, childID: string, parentID: string, tokens?: TokenUsageLike) {
   if (!childID || !parentID || childID === parentID) return
   let links = parents.get(serverID)
   if (!links) {
     links = new Map()
     parents.set(serverID, links)
   }
-  if (links.get(childID) === parentID) return
+  if (tokens) usage.set(key(serverID, childID), tokens)
+  if (links.get(childID) === parentID && !tokens) return
   links.set(childID, parentID)
-  bump()
+  batch(() => {
+    refreshMembers()
+    bump()
+  })
 }
 
-/**
- * Resolve the session family for aggregation: the root first, then any
- * caller-known ids (the caller's own parent-link walk over the synced
- * session list), then descendants found by walking the recorded parent
- * links breadth-first. Duplicates and cycles are cut by the seen set.
- */
-export function familyIDsOf(serverID: string, rootID: string, knownIDs?: readonly string[]): string[] {
-  const ids = [rootID]
-  const seen = new Set(ids)
-  const add = (id: string) => {
-    if (seen.has(id)) return false
-    seen.add(id)
-    ids.push(id)
-    return true
-  }
-  for (const id of knownIDs ?? []) add(id)
-
+/** The host's family() includes siblings for a routed child. Walk only our
+ * own links; the history cap does not restrict live membership. */
+export function familyIDsOf(serverID: string, rootID: string): string[] {
   const links = parents.get(serverID)
-  if (links && links.size > 0) {
-    const children = new Map<string, string[]>()
-    for (const [child, parent] of links) {
-      const siblings = children.get(parent)
-      if (siblings) siblings.push(child)
-      else children.set(parent, [child])
-    }
-    const queue = [...ids]
-    while (queue.length > 0) {
-      const current = queue.shift()!
-      for (const child of children.get(current) ?? []) {
-        if (add(child)) queue.push(child)
-      }
-    }
-  }
-  return ids
+  if (!links?.size) return [rootID]
+  return collectFamily(rootID, Array.from(links, ([id, parentID]) => ({ id, parentID })), Infinity).ids
 }
 
 /** Read without subscribing: the backfill effect must not loop on its own bump. */
@@ -307,6 +323,18 @@ export function setHistory(serverID: string, sessionID: string, status: HistoryS
   if (state.history === status) return
   state.history = status
   notify(state)
+  if (status === "idle") refreshMembers()
+}
+
+export function discoveryStatus(serverID: string, sessionID: string) {
+  return sessions.get(key(serverID, sessionID))?.discovery ?? "idle"
+}
+
+export function setDiscovery(serverID: string, sessionID: string, status: HistoryStatus) {
+  const state = ensure(key(serverID, sessionID))
+  state.discovery = status
+  notify(state)
+  if (status !== "loading") refreshMembers()
 }
 
 function freshLive(ratio = DEFAULT_CHARS_PER_TOKEN, model?: string, stepID = ""): LiveState {
@@ -360,6 +388,7 @@ function ensure(id: string): SessionState {
 
   if (!state) {
     state = {
+      entriesVersion: ++entriesVersion,
       entries: new Map(),
       ttft: undefined,
       ttftAverage: { totalMs: 0, steps: 0, longWaitSteps: 0 },
@@ -397,12 +426,12 @@ function ensure(id: string): SessionState {
       let idle: string | undefined
       let idleTouch = Infinity
       for (const [candidate, value] of sessions) {
-        if (candidate === id) continue
+        if (candidate === id || pins.has(candidate)) continue
         const busy =
           value.running ||
           value.runtime.open.size > 0 ||
           value.runningTools.size > 0 ||
-          value.history === "loading"
+          value.history === "loading" || value.discovery === "loading"
         if (busy) continue
         if (value.touched < idleTouch) {
           idleTouch = value.touched
@@ -411,6 +440,9 @@ function ensure(id: string): SessionState {
       }
       if (idle === undefined) break
       sessions.delete(idle)
+      abortBackfill(idle)
+      abortBackfill(`tree:${idle}`)
+      familyCache.delete(idle)
       // Let mounted headers notice that their state was dropped: they can
       // then seed and backfill the transcript again.
       scheduleBump()
@@ -468,6 +500,7 @@ function mergeStep(state: SessionState, step: StepEntry): boolean {
   }
 
   state.entries.set(step.id, step)
+  state.entriesVersion = ++entriesVersion
   return true
 }
 
@@ -479,6 +512,8 @@ export function configure(countReasoning: boolean) {
   // them so they cannot repopulate the cleared sessions with stale entries.
   disposeBackfills()
   sessions.clear()
+  familyCache.clear()
+  refreshMembers()
   bump()
 }
 
@@ -556,7 +591,7 @@ export function snapshot(serverID: string, sessionID: string): Snapshot {
       }
     }),
     history: state.history,
-    lives: state.running ? [state.live] : [],
+    lives: state.running && !state.live.streamedAt ? [state.live] : [],
     familyIDs: [sessionID],
     descendantCount: 0,
   }
@@ -592,16 +627,14 @@ function modelRunInfoOf(state: SessionState, model: string): RunInfo {
 }
 
 /**
- * Snapshot of a session aggregated with all its subagent descendants (the
- * `knownIDs` from the client store, plus the recorded parent links). Storage
+ * Snapshot of a session aggregated with all its subagent descendants. Storage
  * stays per-session; only this read merges: entries are re-keyed and tagged
  * with their owning session, run intervals are unioned across the family,
  * TTFT picks the most recently completed step and sums the averages, and the
  * history status is the family's aggregate. Results are cached until the
- * next tracker bump, keyed by the resolved family signature.
+ * next structural change. Live deltas mutate the referenced windows only.
  */
-export function snapshotFamily(serverID: string, rootID: string, knownIDs?: readonly string[]): Snapshot {
-  const ids = familyIDsOf(serverID, rootID, knownIDs)
+export function snapshotFamily(serverID: string, rootID: string, ids = familyIDsOf(serverID, rootID)): Snapshot {
   const cacheKey = key(serverID, rootID)
   const signature = ids.join("\n")
   const cached = familyCache.get(cacheKey)
@@ -614,18 +647,23 @@ export function snapshotFamily(serverID: string, rootID: string, knownIDs?: read
   }
   const present = states.filter((state): state is SessionState => state !== undefined)
 
-  const entries = new Map<string, StepEntry>()
-  for (let index = 0; index < ids.length; index += 1) {
-    const state = states[index]
-    if (!state) continue
-    const sessionID = ids[index]!
-    for (const entry of state.entries.values()) {
-      entries.set(`${sessionID}:${entry.id}`, { ...entry, sessionID })
+  const steps = states.map((state) => state?.entriesVersion ?? 0).join(",")
+  const reusable = cached?.signature === signature && cached.steps === steps
+  const entries = reusable ? cached.snapshot.entries : new Map<string, StepEntry>()
+  if (!reusable) {
+    for (const [index, sessionID] of ids.entries()) {
+      const state = states[index]
+      if (!state) continue
+      for (const entry of state.entries.values()) {
+        entries.set(`${sessionID}:${entry.id}`, { ...entry, sessionID })
+      }
     }
   }
 
-  const runningStates = present.filter((state) => state.running)
-  let primaryLive = states[0]?.live ?? freshLive()
+  // Settlement can wait for a long-running tool. It is no longer a stream
+  // and must not hide a child's live rate or first token.
+  const runningStates = present.filter((state) => state.running && !state.live.streamedAt)
+  let primaryLive = runningStates[0]?.live ?? freshLive()
   for (const state of runningStates) {
     if (state.live.startedAt > 0 && (primaryLive.startedAt === 0 || state.live.startedAt < primaryLive.startedAt)) {
       primaryLive = state.live
@@ -647,6 +685,9 @@ export function snapshotFamily(serverID: string, rootID: string, knownIDs?: read
     }
   }
 
+  const statuses = states.slice(0, MAX_DESCENDANTS + 1).map((state) => state?.history ?? "idle")
+  if (states[0]?.discovery) statuses.push(states[0].discovery)
+  if (ids.length > MAX_DESCENDANTS + 1) statuses.push("partial")
   const merged: Snapshot = {
     running: runningStates.length > 0,
     live: primaryLive,
@@ -656,13 +697,7 @@ export function snapshotFamily(serverID: string, rootID: string, knownIDs?: read
     ttftByModel: mergeTtftByModel(present.map((state) => state.ttftByModel)),
     run: unionRunInfos(present.map(sessionRunInfo)),
     models: Array.from(modelRuns, ([model, runs]) => ({ key: model, run: unionRunInfos(runs) })),
-    // A descendant with no bucket was either not discovered yet (root not
-    // complete → still missing, counts as idle) or evicted after a completed
-    // family backfill (root complete → its read did finish; counting it idle
-    // would keep the loading bound up forever with nothing left to fetch).
-    history: aggregateHistoryStatus(
-      states.map((state) => state?.history ?? (states[0]?.history === "complete" ? "complete" : "idle")),
-    ),
+    history: aggregateHistoryStatus(statuses),
     lives: runningStates.map((state) => state.live),
     familyIDs: ids,
     descendantCount: ids.length - 1,
@@ -674,7 +709,7 @@ export function snapshotFamily(serverID: string, rootID: string, knownIDs?: read
     const oldest = familyCache.keys().next().value
     if (oldest !== undefined && oldest !== cacheKey) familyCache.delete(oldest)
   }
-  familyCache.set(cacheKey, { signature, version: bumpCount, snapshot: merged })
+  familyCache.set(cacheKey, { signature, version: bumpCount, steps, snapshot: merged })
   return merged
 }
 
@@ -904,6 +939,7 @@ function begin(
         ? Math.min(start, lastActivity)
         : start
   closeRun(state, "step", previousEnd)
+  state.reconciling = false
   state.live = freshLive(state.live.ratio, modelValue, assistantMessageID ?? "")
   state.live.startedAt = start
   state.running = true
@@ -933,7 +969,7 @@ function push(
     // TTFT was recorded above; still publish that change even though the
     // reasoning delta itself is excluded from the TPS counters.
     if (!configured) {
-      notify(state)
+      liveBump()
       return
     }
   }
@@ -948,8 +984,11 @@ function push(
   const cutoff = time - WINDOW_MS
   while (live.samples.length > 0 && live.samples[0]!.at < cutoff) live.samples.shift()
 
-  state.running = true
-  notify(state)
+  if (state.running) liveBump()
+  else {
+    state.running = true
+    notify(state)
+  }
 }
 
 /** Tool-call arguments are model output, so they belong to the step window. */
@@ -1055,7 +1094,7 @@ function finish(
   const end = at > 0 ? at : Date.now()
   // Only a stream boundary after this step started is usable; anything else
   // is a stale event and must not truncate (and discard) the open span.
-  const streamedEnd = live.streamedAt > live.startedAt ? live.streamedAt : 0
+  const streamedEnd = live.streamedAt >= live.startedAt ? live.streamedAt : 0
   // `step.ended` follows tool settlement. Prefer the provider stream boundary;
   // fall back to the settlement only when the streamed event was missed.
   const stepEnd = streamedEnd > 0 ? Math.min(end, streamedEnd) : end
@@ -1104,7 +1143,7 @@ function finish(
           approx: measured.approx,
           longWait: measured.longWait,
           fromHistory: false,
-          at: end,
+          at: stepEnd,
           model: live.model,
           invisible: measured.invisible,
         })
@@ -1166,6 +1205,8 @@ function reset(serverID: string, sessionID: string) {
   // A page already in flight must not seed the transcript we are about to
   // drop, even if LRU dropped the state but left the read running.
   abortBackfill(id)
+  usage.delete(id)
+  refreshMembers()
 
   const state = sessions.get(id)
   if (!state) {
@@ -1175,6 +1216,7 @@ function reset(serverID: string, sessionID: string) {
   }
 
   state.entries = new Map()
+  state.entriesVersion = ++entriesVersion
   state.ttft = undefined
   state.ttftAverage = { totalMs: 0, steps: 0, longWaitSteps: 0 }
   state.ttftByModel = new Map()
@@ -1193,8 +1235,58 @@ function reset(serverID: string, sessionID: string) {
     seeded: new Set(),
   }
   clearToolWaits(state)
+  state.settledForms.clear()
+  state.reconciling = false
   state.history = "idle"
   notify(state)
+}
+
+function removeSession(serverID: string, sessionID: string) {
+  const id = key(serverID, sessionID)
+  const links = parents.get(serverID)
+  links?.delete(sessionID)
+  for (const [child, parent] of links ?? []) if (parent === sessionID) links?.delete(child)
+  usage.delete(id)
+  abortBackfill(id)
+  abortBackfill(`tree:${id}`)
+  sessions.delete(id)
+  familyCache.delete(id)
+  // A pending list response can still contain the deleted child.
+  for (const [member, state] of sessions) {
+    if (!member.startsWith(`${serverID}\n`) || state.discovery !== "loading") continue
+    abortBackfill(`tree:${member}`)
+    state.discovery = "idle"
+  }
+  refreshMembers()
+  bump()
+}
+
+// The host refreshes its activity list asynchronously on server.connected.
+// Observe status only for work that was already open at disconnect. Never
+// close an unconfirmed interval at the reconnect time (it may be hours old).
+export function reconcileActivity(serverID: string, sessionID: string, data: Data) {
+  const state = sessions.get(key(serverID, sessionID))
+  if (!state?.reconciling || data.session?.status?.(sessionID) === "running") return
+  state.reconciling = false
+  state.runtime.open.clear()
+  clearToolWaits(state)
+  state.live = freshLive(state.live.ratio)
+  state.running = false
+  notify(state)
+}
+
+function reconnect(serverID: string, data: Data) {
+  for (const [id, state] of sessions) {
+    if (!id.startsWith(`${serverID}\n`)) continue
+    abortBackfill(id)
+    abortBackfill(`tree:${id}`)
+    state.history = "idle"
+    state.discovery = undefined
+    state.reconciling = state.running || state.runningTools.size > 0 || state.runtime.open.size > 0
+    reconcileActivity(serverID, id.slice(serverID.length + 1), data)
+  }
+  refreshMembers()
+  bump()
 }
 
 function stop(serverID: string, sessionID: string, at?: number) {
@@ -1205,6 +1297,8 @@ function stop(serverID: string, sessionID: string, at?: number) {
   // never reported an end, or a tool whose completion was lost. If the stream
   // boundary is known, the model span ends there, not at teardown.
   const end = at && at > 0 ? at : Date.now()
+  if (end < state.live.startedAt) return
+  state.reconciling = false
   if (
     state.live.streamedAt > state.live.startedAt &&
     state.live.streamedAt <= end
@@ -1272,6 +1366,7 @@ export function attach(data: Data, serverID: string) {
   // for the same server must withdraw the old object's handlers, or events
   // both objects emit would be counted twice.
   if (attachments.get(serverID)?.data === data) return
+  const replacing = attachments.has(serverID)
   for (const [id, entry] of Array.from(attachments)) {
     if (entry.data === data) detach(id)
   }
@@ -1289,13 +1384,31 @@ export function attach(data: Data, serverID: string) {
     return unsubscribe
   }) as typeof data.on
 
+  const stale = (event: { created: number; data: { sessionID: string; assistantMessageID?: string } }) => {
+    const live = sessions.get(key(serverID, event.data.sessionID))?.live
+    if (!live) return false
+    if (event.created > 0 && event.created < live.startedAt) return true
+    return Boolean(live.stepID && event.data.assistantMessageID && live.stepID !== event.data.assistantMessageID)
+  }
   const register = () => {
+    on("server.connected", () => batch(() => reconnect(serverID, data)))
+    on("session.deleted", (event) => batch(() => removeSession(serverID, event.data.sessionID)))
+    on("session.usage.updated", (event) => {
+      const id = key(serverID, event.data.sessionID)
+      if (!parents.get(serverID)?.has(event.data.sessionID)) return
+      usage.set(id, event.data.tokens)
+      bump()
+    })
     // Subagent sessions are created as children of the calling session; the
     // link lets a parent's snapshot aggregate the child's stats.
     on("session.created", (event) => {
       registerParent(serverID, event.data.sessionID, event.data.parentID ?? "")
     })
     on("session.step.started", (event) => {
+      const current = sessions.get(key(serverID, event.data.sessionID))
+      if (current && (event.data.started < current.live.startedAt ||
+        (current.live.stepID === event.data.assistantMessageID && current.live.startedAt === event.data.started) ||
+        current.entries.get(event.data.assistantMessageID)?.fromHistory === false)) return
       begin(
         serverID,
         event.data.sessionID,
@@ -1305,29 +1418,36 @@ export function attach(data: Data, serverID: string) {
       )
     })
     on("session.text.started", (event) => {
+      if (stale(event)) return
       const state = ensure(key(serverID, event.data.sessionID))
       markFirstText(state.live, event.created)
       notify(state)
     })
     on("session.reasoning.started", (event) => {
+      if (stale(event)) return
       const state = ensure(key(serverID, event.data.sessionID))
       markFirstText(state.live, event.created)
       state.live.sawReasoningOutput = true
       notify(state)
     })
     on("session.text.delta", (event) => {
+      if (stale(event)) return
       push(serverID, event.data.sessionID, event.data.delta, event.created, "text")
     })
     on("session.reasoning.delta", (event) => {
+      if (stale(event)) return
       push(serverID, event.data.sessionID, event.data.delta, event.created, "reasoning")
     })
     on("session.tool.input.started", (event) => {
+      if (stale(event)) return
       toolInputStart(serverID, event.data.sessionID, event.created)
     })
     on("session.tool.input.ended", (event) => {
+      if (stale(event)) return
       toolInputEnd(serverID, event.data.sessionID, event.data.text, event.created)
     })
     on("session.tool.called", (event) => {
+      if (stale(event)) return
       toolStart(serverID, event.data.sessionID, event.data.id, event.created)
     })
     on("session.tool.success", (event) => {
@@ -1346,18 +1466,22 @@ export function attach(data: Data, serverID: string) {
       formSettled(serverID, event.data.sessionID, event.data.id, event.created)
     })
     on("session.step.streamed", (event) => {
+      if (stale(event)) return
       streamed(serverID, event.data.sessionID, event.created)
     })
     on("session.retry.scheduled", (event) => {
+      if (stale(event)) return
       retryScheduled(serverID, event.data.sessionID, event.created)
     })
     on("session.step.ended", (event) => {
+      if (stale(event)) return
       finish(serverID, event.data.sessionID, event.data.assistantMessageID, event.data.tokens, event.created, false)
     })
     // Failed attempts stay out of the session average and TTFT, but the time
     // they actually spent still counts toward run time. `tokens` can be absent
     // when the failure happened before any usage was reported.
     on("session.step.failed", (event) => {
+      if (stale(event)) return
       if (event.data.tokens) {
         finish(serverID, event.data.sessionID, event.data.assistantMessageID, event.data.tokens, event.created, true)
       } else {
@@ -1377,13 +1501,14 @@ export function attach(data: Data, serverID: string) {
       stop(serverID, event.data.sessionID, event.created)
     })
     on("session.revert.committed", (event) => {
-      reset(serverID, event.data.sessionID)
+      batch(() => reset(serverID, event.data.sessionID))
     })
   }
 
   try {
     if (owner) runWithOwner(owner, register)
     else register()
+    if (replacing) batch(() => reconnect(serverID, data))
   } catch (error) {
     // Never leave a half-registered server attached: a retry must be able to
     // register every handler, not just the ones after the failure point.
