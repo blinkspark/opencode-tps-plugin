@@ -1,6 +1,6 @@
 {
   "name": "@blinkspark/opencode-tps-plugin",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "description": "Shows live TPS, previous-step and session averages backfilled from full history, per-model breakdowns, model/tool run time, TTFT and cache hit rate in the OpenCode Desktop session header, aggregating subagent descendants into their parent session.",
   "type": "module",
   "license": "MIT",
