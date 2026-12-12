@@ -31,6 +31,7 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - run: npm run verify
+      - run: npm run benchmark
       # The tarball must ship the entrypoints and nothing dev-only.
       - name: assert pack contents
         run: |

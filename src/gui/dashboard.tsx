@@ -1,4 +1,4 @@
-import { For, Index, Show, type JSX } from "solid-js"
+import { Index, Show, type Accessor, type JSX } from "solid-js"
 import { usePlugin, type Context, type IconName } from "@opencode/plugin/gui"
 import { formatDuration, formatRate, formatTokens, modelLabel, ringStroke, uiLangFromLocale, type StepBars, type Totals } from "./metrics"
 
@@ -83,13 +83,14 @@ export function RuntimeBar(props: { share: { model: number; tool: number } }) {
   )
 }
 
-export function StepChart(props: { chart: StepBars; recent?: boolean; clock: (at: number) => string }) {
+export function StepChart(props: { chart: Accessor<StepBars>; recent?: boolean; clock: (at: number) => string }) {
   const ctx = usePlugin()
-  const title = () => props.recent ? ctx.t("hero.recentTitle", { count: props.chart.total }) : ctx.t("charts.title")
-  const avg = () => ctx.t("charts.avgLine", { avg: formatRate(props.chart.average) })
-  const peak = () => ctx.t("charts.peak", { rate: formatRate(props.chart.maxRate) })
+  const chart = () => props.chart()
+  const title = () => props.recent ? ctx.t("hero.recentTitle", { count: chart().total }) : ctx.t("charts.title")
+  const avg = () => ctx.t("charts.avgLine", { avg: formatRate(chart().average) })
+  const peak = () => ctx.t("charts.peak", { rate: formatRate(chart().maxRate) })
   // The labels sit outside the SVG so they stay legible on narrow panels.
-  const viewBox = () => `0 ${props.chart.plotTop - 1} ${props.chart.width} ${props.chart.plotBottom - props.chart.plotTop + 1}`
+  const viewBox = () => `0 ${chart().plotTop - 1} ${chart().width} ${chart().plotBottom - chart().plotTop + 1}`
   return (
     <div class="opencode-tps-panel-plot" classList={{ "opencode-tps-panel-hero": props.recent }}>
       <div class="opencode-tps-panel-section-head">
@@ -101,28 +102,28 @@ export function StepChart(props: { chart: StepBars; recent?: boolean; clock: (at
       </div>
       <svg class="opencode-tps-panel-chart" viewBox={viewBox()}
         preserveAspectRatio="none" role="img" aria-label={ctx.t(props.recent ? "viz.recentChart" : "viz.stepChart")}>
-        <For each={props.chart.bars}>
+        {/* Fixed slots: updates rewrite attributes instead of replacing nodes. */}
+        <Index each={chart().bars}>
           {(bar) => {
-            // A session with just one step should still have a column, not a solid block.
-            const width = Math.min(32, bar.w * 0.86)
+            const width = () => Math.min(32, bar().w * 0.86)
             return (
-              <rect x={bar.x + (bar.w - width) / 2} y={bar.y} width={width} height={bar.h}
-                rx={Math.min(2, width / 3)} data-approx={bar.approx} data-last={bar.last}>
+              <rect x={bar().x + (bar().w - width()) / 2} y={bar().y} width={width()} height={bar().h}
+                rx={Math.min(2, width() / 3)} data-approx={bar().approx} data-last={bar().last}>
                 <title>{ctx.t("chart.barTitle", {
-                  clock: props.clock(bar.at), model: modelLabel(bar.model, uiLangFromLocale(ctx.locale.locale())),
-                  prefix: bar.approx ? "~" : "", rate: formatRate(bar.rate), tokens: formatTokens(bar.tokens),
+                  clock: props.clock(bar().at), model: modelLabel(bar().model, uiLangFromLocale(ctx.locale.locale())),
+                  prefix: bar().approx ? "~" : "", rate: formatRate(bar().rate), tokens: formatTokens(bar().tokens),
                 })}</title>
               </rect>
             )
           }}
-        </For>
-        <line x1={8} x2={props.chart.width - 8} y1={props.chart.averageY} y2={props.chart.averageY}
+        </Index>
+        <line x1={8} x2={chart().width - 8} y1={chart().averageY} y2={chart().averageY}
           stroke="currentColor" stroke-dasharray="4 3" vector-effect="non-scaling-stroke" pointer-events="none" />
       </svg>
-      <Show when={props.chart.bars.length > 1}>
+      <Show when={() => chart().bars.length > 1}>
         <div class="opencode-tps-panel-axis">
-          <span>{props.clock(props.chart.bars[0]!.at)}</span>
-          <span>{props.clock(props.chart.bars.at(-1)!.at)}</span>
+          <span>{props.clock(chart().bars[0]!.at)}</span>
+          <span>{props.clock(chart().bars.at(-1)!.at)}</span>
         </div>
       </Show>
     </div>

@@ -686,9 +686,12 @@ export interface StepPoint {
   invisible: boolean
 }
 
-/** Every counted step as a list/chart point, oldest first. */
-export function stepSeries(entries: Iterable<StepEntry>): StepPoint[] {
-  const points = Array.from(entries, (step): StepPoint => ({
+const stepPointCache = new WeakMap<StepEntry, StepPoint>()
+
+function stepPoint(step: StepEntry): StepPoint {
+  const cached = stepPointCache.get(step)
+  if (cached) return cached
+  const point: StepPoint = {
     id: step.id,
     at: step.at,
     sessionID: step.sessionID ?? "",
@@ -701,7 +704,15 @@ export function stepSeries(entries: Iterable<StepEntry>): StepPoint[] {
     longWait: step.longWait,
     fromHistory: step.fromHistory,
     invisible: step.invisible ?? false,
-  }))
+  }
+  stepPointCache.set(step, point)
+  return point
+}
+
+/** Every counted step as a list/chart point, oldest first. Points are reused
+ * while their source entry object is unchanged, so Solid lists keep DOM nodes. */
+export function stepSeries(entries: Iterable<StepEntry>): StepPoint[] {
+  const points = Array.from(entries, stepPoint)
   return points.sort(compareSteps)
 }
 
@@ -713,6 +724,8 @@ export interface StepBar {
   approx: boolean
   /** The newest sampled point; charts highlight it. */
   last: boolean
+  id: string
+  sessionID: string
   at: number
   model: string
   tokens: number
@@ -725,14 +738,55 @@ export interface StepBars {
   plotTop: number
   plotBottom: number
   maxRate: number
+  /** Arithmetic mean of every point's rate (逐步平均), regardless of sampling. */
   average: number
+  /** Generation-time-weighted mean (会话平均): total tokens / total time. */
+  sessionAverage: number
   averageY: number
   sampledCount: number
   total: number
   bars: StepBar[]
 }
 
-/** Down-sampled per-step TPS bars shared by the full chart and the overview hero. */
+function sampledIndices(points: readonly StepPoint[], count: number): number[] {
+  if (points.length <= count) return points.map((_, index) => index)
+  if (count === 1) return [points.length - 1]
+  if (count === 2) return [0, points.length - 1]
+
+  const chosen = new Set<number>([0, points.length - 1])
+  const buckets = Math.floor((count - 2) / 2)
+  if (buckets > 0) {
+    const start = 1
+    const end = points.length - 1 // exclusive: the last point is already kept
+    for (let bucket = 0; bucket < buckets; bucket++) {
+      const from = start + Math.floor(((end - start) * bucket) / buckets)
+      const to = Math.max(from + 1, start + Math.floor(((end - start) * (bucket + 1)) / buckets))
+      let lowest = from
+      let highest = from
+      for (let index = from + 1; index < to; index++) {
+        if (points[index]!.rate < points[lowest]!.rate) lowest = index
+        if (points[index]!.rate > points[highest]!.rate) highest = index
+      }
+      chosen.add(lowest)
+      chosen.add(highest)
+      if (lowest === highest && to - from > 1) chosen.add(to - 1)
+    }
+  }
+  if (chosen.size < count) {
+    let peak = 0
+    for (let index = 1; index < points.length; index++) {
+      if (points[index]!.rate > points[peak]!.rate) peak = index
+    }
+    if (!chosen.has(peak)) chosen.add(peak)
+  }
+  for (let index = 0; chosen.size < count && index < points.length; index++) chosen.add(index)
+  return Array.from(chosen).sort((a, b) => a - b).slice(0, count)
+}
+
+/** Down-sampled per-step TPS bars shared by the full chart and the overview hero.
+ * Sampling keeps the first/last steps and each time bucket's fastest/slowest
+ * step, so the plotted peak matches the unbinned maximum. Averages always use
+ * every point in `points`, never just the drawn subset. */
 export function stepBars(
   points: readonly StepPoint[],
   opts: { width: number; height: number; maxBars: number },
@@ -740,14 +794,21 @@ export function stepBars(
   const { width, height, maxBars } = opts
   const bottom = height - 18
   const top = 10
-  const maxRate = points.reduce((max, point) => Math.max(max, point.rate), 0)
+  let maxRate = 0
+  let rateSum = 0
+  let tokens = 0
+  let genMs = 0
+  for (const point of points) {
+    if (point.rate > maxRate) maxRate = point.rate
+    rateSum += point.rate
+    tokens += point.tokens
+    genMs += point.genMs
+  }
   const scale = maxRate || 1
   const count = Math.min(points.length, Math.max(1, Math.floor(maxBars)))
-  const sampled = Array.from({ length: count }, (_, index) =>
-    points[count === 1 ? points.length - 1 : Math.round(index * (points.length - 1) / (count - 1))]!,
-  )
+  const sampled = points.length ? sampledIndices(points, count).map((index) => points[index]!) : []
   const barWidth = Math.max(1, (width - 16) / Math.max(1, sampled.length))
-  const average = points.length > 0 ? points.reduce((sum, point) => sum + point.rate, 0) / points.length : 0
+  const average = points.length > 0 ? rateSum / points.length : 0
   return {
     width,
     height,
@@ -755,6 +816,7 @@ export function stepBars(
     plotBottom: bottom,
     maxRate,
     average,
+    sessionAverage: points.length > 0 ? rateOf(tokens, genMs) : 0,
     averageY: bottom - (average / scale) * (bottom - top),
     sampledCount: sampled.length,
     total: points.length,
@@ -767,6 +829,8 @@ export function stepBars(
         h: Math.max(0, barHeight),
         approx: point.approx,
         last: index === sampled.length - 1,
+        id: point.id,
+        sessionID: point.sessionID,
         at: point.at,
         model: point.model,
         tokens: point.tokens,

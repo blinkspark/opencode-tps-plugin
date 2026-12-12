@@ -138,11 +138,12 @@ const en = {
   "steps.showMore": "Show more ({{count}} remaining)",
   "charts.title": "Per-step TPS",
   "charts.empty": "No step data",
-  "charts.avgLine": "Avg {{avg}} tok/s",
+  "charts.avgLine": "Per-step avg {{avg}} tok/s",
   "charts.peak": "Peak {{rate}} tok/s",
   "charts.noteTotal": "Total steps: {{total}}",
-  "charts.noteSampled.one": ", sampled: {{count}} step shown",
-  "charts.noteSampled.other": ", sampled: {{count}} steps shown",
+  "charts.noteSampled.one": ", sampled: {{count}} step shown (peaks preserved)",
+  "charts.noteSampled.other": ", sampled: {{count}} steps shown (peaks preserved)",
+  "charts.avgNote": " Dashed line: arithmetic mean of per-step rates. Session average weights steps by generation time.",
   "charts.noteApprox": "; translucent bars are estimated steps (~).",
   "charts.runTitle": "Run time composition",
   "charts.noRuntime": "No run time yet",
@@ -164,7 +165,7 @@ const en = {
   "notes.live":
     "Estimated from the last 2 seconds of output, using the previous completed step to learn the character-to-token ratio. With no recent output, the header dims the previous rate and the live card shows —.",
   "notes.avg":
-    "Counted output tokens divided by generation time. Waiting for the first visible token is excluded; waits over 10 seconds are flagged. When no output is visible, the full step duration includes the wait. Only successful attempts count.",
+    "Session average: counted output tokens divided by generation time (steps weighted by duration — e.g. 100 tok in 1 s plus 90 tok in 9 s gives 190 / 10 = 19 tok/s). Chart averages are per-step: every step's rate has equal weight ((100 + 10) / 2 = 55 tok/s in that example). Waiting for the first visible token is excluded from generation time; waits over 10 seconds are flagged. When no output is visible, the full step duration includes the wait. Only successful attempts count.",
   "notes.approx":
     "A short window, very little output or hidden reasoning can make the rate approximate. Historical steps use the full generation interval when there is no first-token timestamp.",
   "notes.runtime":
@@ -306,10 +307,11 @@ const zhCN = {
   "steps.showMore": "显示更多（还剩 {{count}} 步）",
   "charts.title": "每步 TPS",
   "charts.empty": "暂无步数数据",
-  "charts.avgLine": "平均 {{avg}} tok/s",
+  "charts.avgLine": "逐步平均 {{avg}} tok/s",
   "charts.peak": "峰值 {{rate}} tok/s",
   "charts.noteTotal": "共 {{total}} 步",
-  "charts.noteSampled.other": "，图中抽样显示 {{count}} 步",
+  "charts.noteSampled.other": "，图中抽样显示 {{count}} 步（保留峰值）",
+  "charts.avgNote": " 虚线为每步速率的算术平均；会话平均按生成时间加权。",
   "charts.noteApprox": "；半透明柱为估算步（~）。",
   "charts.runTitle": "运行时间构成",
   "charts.noRuntime": "暂无运行时间",
@@ -331,7 +333,7 @@ const zhCN = {
   "notes.live":
     "根据最近 2 秒的字符增量估算，字符与 token 的比率取自上一轮。没有新输出时，标题栏淡显上一轮平均值，实时卡片显示 —。",
   "notes.avg":
-    "计入的输出 token 数除以生成时间。扣除首个可见 token 前的等待，超过 10 秒标记为长等待。完全没有可见输出时无法拆分等待时间，按整步耗时计入。重试只统计成功的那次。",
+    "会话平均：计入的输出 token 数除以生成时间（按每步时长加权——如 1 秒 100 tok 加 9 秒 90 tok 为 190 ÷ 10 = 19 tok/s）。图表平均为逐步平均：每步速率权重相同（上例为 (100 + 10) ÷ 2 = 55 tok/s）。生成时间已扣除首个可见 token 前的等待，超过 10 秒标记为长等待。完全没有可见输出时无法拆分等待时间，按整步耗时计入。重试只统计成功的那次。",
   "notes.approx":
     "观察时间过短、输出太少或推理内容未流式返回时，速率为估算值。历史消息缺少首个 token 的时间戳时，按整步耗时估算。",
   "notes.runtime":

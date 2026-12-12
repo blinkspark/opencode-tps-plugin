@@ -1566,6 +1566,28 @@ assert.equal(handlers.size, 0, "dispose withdraws every event subscription")
 tracker.attach(data, "srv")
 assert.ok(handlers.size > 0, "the same data can be attached again after dispose")
 
+// Scoped notifications: an unrelated session's deltas must not touch this
+// root's version, while a descendant's delta must.
+emit("session.created", 9_000_000, { sessionID: "ses_scoped_child", parentID: "ses_scoped_root" })
+const scopedBefore = tracker.versionFor("srv", "ses_scoped_root")
+emit("session.text.delta", 9_000_100, {
+  sessionID: "ses_unrelated", assistantMessageID: "other-msg", delta: "abcd", started: 9_000_100, model: MODEL_A,
+})
+assert.equal(tracker.versionFor("srv", "ses_scoped_root"), scopedBefore, "unrelated deltas do not bump this root")
+emit("session.step.started", 9_000_200, {
+  sessionID: "ses_scoped_child", assistantMessageID: "child-msg", started: 9_000_200, model: MODEL_A,
+})
+assert.ok(tracker.versionFor("srv", "ses_scoped_root") > scopedBefore, "a descendant event bumps its root")
+
+// Live usage arriving before any parent link stays buffered but bounded.
+for (let index = 0; index < 300; index++) {
+  emit("session.usage.updated", 9_100_000 + index, {
+    sessionID: `ses_pending_${index}`, tokens: { input: 1, output: 0, reasoning: 0, cache: { read: 1, write: 0 } },
+  })
+}
+assert.equal(tracker.pendingUsageCount("srv"), tracker.MAX_PENDING_USAGE, "pending usage is capped")
+assert.ok(tracker.cacheStats("srv").links >= 1, "family links are counted")
+
 // A second data object for the same server (reconnect) withdraws the first
 // object's handlers instead of double-counting every event.
 const handlers2 = new Map()
@@ -1789,6 +1811,35 @@ for (const count of [480, 150_000]) {
   assert.equal(slow.maxRate, 0.5)
   assert.equal(slow.sampledCount, 240)
 }
+
+// Peak-preserving sampling: the second step is the global peak and must stay
+// visible, while averages still describe the whole unbinned range.
+const peakPoints = Array.from({ length: 1_000 }, (_, index) =>
+  point(index === 1 ? 250 : 15, { id: `peak-${index}`, at: index }),
+)
+const peakBars = stepBars(peakPoints, { width: 640, height: 180, maxBars: 240 })
+assert.equal(peakBars.maxRate, 250)
+assert.equal(Math.max(...peakBars.bars.map((bar) => bar.rate)), 250, "the plotted peak matches the unbinned peak")
+assert.ok(peakBars.bars.some((bar) => bar.id === "peak-1"), "the peak step itself is sampled")
+assert.equal(peakBars.bars[0].rate, 15, "the first step is sampled")
+assert.equal(peakBars.bars.at(-1).rate, 15, "the last step is sampled")
+assert.equal(peakBars.sampledCount, 240)
+assert.ok(Math.abs(peakBars.average - (250 + 999 * 15) / 1_000) < 1e-9, "per-step average uses every point")
+
+const meanPair = stepBars(
+  stepSeries([
+    { id: "mean-a", tokens: 100, genMs: 1_000, waitMs: 0, approx: false, longWait: false, fromHistory: false, at: 1, model: "p/m" },
+    { id: "mean-b", tokens: 90, genMs: 9_000, waitMs: 0, approx: false, longWait: false, fromHistory: false, at: 2, model: "p/m" },
+  ]),
+  { width: 640, height: 180, maxBars: 240 },
+)
+assert.equal(meanPair.sessionAverage, 19, "session average weights steps by generation time")
+assert.equal(meanPair.average, 55, "per-step average weights every step equally")
+
+const stableSource = [
+  { id: "stable-1", tokens: 20, genMs: 1_000, waitMs: 0, approx: false, longWait: false, fromHistory: false, at: 1, model: "p/m" },
+]
+assert.equal(stepSeries(stableSource)[0], stepSeries(stableSource)[0], "unchanged entries reuse their chart point")
 
 assert.equal(sparklinePoints([], 100, 32), "", "no values, no polyline")
 assert.equal(sparklinePoints([5], 100, 32), "0.0,2.0 100.0,2.0", "a single value spans the top edge")
@@ -2194,6 +2245,70 @@ const stallClient = {
 const stalled = await history.fetchDescendantIDs(stallClient, "fam_root")
 assert.equal(stalled.truncated, true, "a stalled cursor truncates instead of looping")
 assert.deepEqual(stalled.ids, ["fam_root", "fam_child"])
+
+// Per-server scheduler: at most BACKFILL_CONCURRENCY requests run at once and
+// a root-priority page jumps ahead of queued ordinary history pages.
+{
+  const release = Promise.withResolvers()
+  const startedOrder = []
+  const runTask = (name, priority) =>
+    history.scheduleServerRequest("sched-test", priority, async () => {
+      startedOrder.push(name)
+      await release.promise
+      return name
+    })
+  const running = [
+    runTask("h1", "history"),
+    runTask("h2", "history"),
+    runTask("h3", "history"),
+    runTask("h4", "history"),
+    runTask("queued-history", "history"),
+    runTask("queued-root", "root"),
+  ]
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(history.requestSchedulerStats("sched-test").peak, history.BACKFILL_CONCURRENCY)
+  assert.equal(history.requestSchedulerStats("sched-test").queued, 2)
+  release.resolve()
+  await Promise.all(running)
+  assert.ok(startedOrder.indexOf("queued-root") < startedOrder.indexOf("queued-history"), "root priority jumps the queue")
+}
+
+// Scoped discovery: same-layer parents are fetched through the scheduler, so
+// peak concurrency stays bounded while the emitted order stays deterministic.
+{
+  let active = 0
+  let peak = 0
+  const kids = Array.from({ length: 8 }, (_, index) => `disc_c${index}`)
+  const discClient = {
+    session: {
+      list: async ({ parentID }) => {
+        active += 1
+        peak = Math.max(peak, active)
+        await new Promise((resolve) => setTimeout(resolve, 2))
+        active -= 1
+        return {
+          data: parentID === "disc_root" ? kids.map((id) => ({ id, parentID })) : [],
+          cursor: { next: null },
+        }
+      },
+    },
+    message: {
+      list: async () => ({ data: [], cursor: { next: null } }),
+    },
+  }
+  const discResult = await history.fetchDescendantIDs(
+    discClient,
+    "disc_root",
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    { scope: "disc-test", priority: "discovery" },
+  )
+  assert.deepEqual(discResult.ids, ["disc_root", ...kids], "parallel discovery keeps BFS order")
+  assert.ok(peak <= history.BACKFILL_CONCURRENCY, `discovery peak ${peak} stays within the limit`)
+  assert.ok(peak > 1, "discovery actually runs concurrently")
+}
 console.log("subagent family aggregation assertions passed.")
 
 console.log("\nAll metric replay assertions passed.")

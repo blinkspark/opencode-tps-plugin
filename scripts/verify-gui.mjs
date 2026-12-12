@@ -22,7 +22,7 @@ const message = (id, output = 20) => ({
   tokens: usage(0, 0, output), content: [],
 })
 
-async function mount({ tree = {}, loaded = {}, read, status = () => "idle" } = {}) {
+async function mount({ tree = {}, loaded = {}, read, list, status = () => "idle" } = {}) {
   let now = 100_000
   const intervals = new Set()
   const registrations = {}
@@ -85,7 +85,7 @@ async function mount({ tree = {}, loaded = {}, read, status = () => "idle" } = {
   const server = {
     id: "A", data: { session, on(type, callback) { events.set(type, callback); return () => events.delete(type) } },
     client: {
-      session: { list: async ({ parentID }) => page((tree[parentID] ?? []).map((id) => ({ id, parentID, tokens: usage(0, 900) }))) },
+      session: { list: async (input, opts) => list ? list(input, opts) : page((tree[input.parentID] ?? []).map((id) => ({ id, parentID: input.parentID, tokens: usage(0, 900) }))) },
       message: { list: async (input, { signal }) => {
         reads.push(input.sessionID)
         return read ? read(input, signal) : page([message(input.sessionID)])
@@ -493,6 +493,103 @@ for (const known of [false, true]) {
   assert.match(await t.summary(), /TTFT.*500ms.*沿用/)
   t.setLocale("en")
   assert.match(await t.summary(), /TTFT.*500ms.*carried over/)
+  t.close()
+}
+
+// 0.1.9: unrelated sessions must not rescan this family's loaded transcript.
+{
+  let scans = 0
+  const loaded = {
+    root: Array.from({ length: 50 }, (_, index) => ({
+      ...message(`m${index}`),
+      get content() { scans++; return [] },
+    })),
+  }
+  const t = await mount({ loaded, read: () => page([]) })
+  await settle()
+  const before = scans
+  for (let index = 0; index < 10; index++) t.emit("session.created", `other${index}`, { parentID: "other-root" })
+  await settle()
+  assert.equal(scans, before, "unrelated membership changes do not rescan this family")
+  t.emit("session.step.started", "other-root")
+  for (let index = 0; index < 100; index++) t.emit("session.text.delta", "other-root", { delta: "abcd" })
+  await settle()
+  assert.equal(scans, before, "unrelated deltas do not rescan this family")
+  t.close()
+}
+
+// 0.1.9: a newly completed step reuses history rows and fixed chart slots.
+{
+  const rows = Array.from({ length: 110 }, (_, index) => message(`m${index}`))
+  const t = await mount({ read: () => page(rows) })
+  const completeStep = () => {
+    t.emit("session.step.started")
+    t.advance(500)
+    t.emit("session.text.delta", "root", { delta: "abcd" })
+    t.advance(1_000)
+    t.emit("session.step.ended", "root", { tokens: usage() })
+  }
+  t.select("Steps")
+  const beforeSteps = Array.from(t.main.querySelectorAll(".opencode-tps-panel-step"))
+  assert.equal(beforeSteps.length, 100)
+  completeStep()
+  await settle()
+  assert.equal(beforeSteps.filter((node) => node.isConnected).length, 99, "history reuses 99 of 100 rows")
+  t.select("Overview")
+  const beforeBars = Array.from(t.main.querySelectorAll(".opencode-tps-panel-hero rect"))
+  assert.equal(beforeBars.length, 60)
+  completeStep()
+  await settle()
+  assert.equal(beforeBars.filter((node) => node.isConnected).length, 60, "chart reuses every fixed slot")
+  assert.equal(t.main.querySelectorAll(".opencode-tps-panel-hero rect").length, 60)
+  t.close()
+}
+
+// 0.1.9: root history is readable while descendant discovery is still pending.
+{
+  const gate = Promise.withResolvers()
+  const t = await mount({
+    list: async ({ parentID }) => parentID === "child"
+      ? gate.promise
+      : page([{ id: "child", parentID, tokens: usage(0, 900) }]),
+    read: ({ sessionID }) => page([message(sessionID)]),
+  })
+  await settle()
+  await settle()
+  assert.ok(t.reads.includes("root"), "root history starts before discovery finishes")
+  assert.match(t.card(2), /20 tok/)
+  assert.match(t.card(3), /≥/, "family stays incomplete while a branch is pending")
+  gate.resolve(page([]))
+  await settle()
+  await settle()
+  assert.ok(t.reads.includes("child"), "child history drains after discovery settles")
+  assert.doesNotMatch(t.card(3), /≥/)
+  t.close()
+}
+
+// 0.1.9: live usage that arrives before the parent link is known is retained.
+{
+  const t = await mount({ tree: { root: [] } })
+  t.emit("session.usage.updated", "child", { tokens: usage(900, 900) })
+  t.emit("session.created", "child", { parentID: "root" })
+  await settle()
+  assert.match(t.card(5), /47%/, "pre-link live usage merges into the family rate")
+  t.close()
+}
+
+// 0.1.9: chart sampling preserves the peak and labels the per-step average.
+{
+  const rows = Array.from({ length: 1_000 }, (_, index) => message(`peak-${index}`, index === 1 ? 250 : 15))
+  const t = await mount({ read: () => page(rows) })
+  t.select("Charts")
+  const titles = Array.from(t.main.querySelectorAll("rect title")).map((node) => node.textContent)
+  assert.ok(titles.length <= 240, "chart draws at most 240 bars")
+  assert.ok(titles.some((title) => /250 tok\/s/.test(title)), "peak bar is visible")
+  assert.match(t.main.textContent, /Per-step avg/)
+  assert.match(t.main.textContent, /Peak 250 tok\/s/)
+  t.setLocale("zh-CN")
+  assert.match(t.main.textContent, /逐步平均/)
+  assert.match(t.main.textContent, /峰值 250 tok\/s/)
   t.close()
 }
 

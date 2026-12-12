@@ -1,4 +1,4 @@
-import { batch, createRoot, createSignal, getOwner, runWithOwner, type Owner } from "solid-js"
+import { batch, createRoot, createSignal, getOwner, runWithOwner, untrack, type Owner, type Setter } from "solid-js"
 import type { MountedSession } from "@opencode/plugin/gui"
 import { MAX_DESCENDANTS, abortBackfill, aggregateHistoryStatus, disposeBackfills, fetchDescendantIDs, type BackfillResult, type HistoryStatus } from "./history"
 import {
@@ -10,7 +10,6 @@ import {
   UNKNOWN_MODEL,
   WINDOW_MS,
   clamp,
-  collectFamily,
   insertSpan,
   measureStep,
   mergeTtftBuckets,
@@ -133,6 +132,8 @@ interface MessageStats {
 }
 
 interface SessionState {
+  serverID: string
+  sessionID: string
   discovery?: HistoryStatus
   entriesVersion: number
   reconciling?: boolean
@@ -189,13 +190,22 @@ interface ParentLink {
 }
 
 const parents = new Map<string, Map<string, ParentLink>>()
+/** Reverse index (parent → children, insertion ordered) kept in sync with `parents`. */
+const children = new Map<string, Map<string, Set<string>>>()
 let familyRevision = 0
-// Usage can arrive before the first parent list returns. Keep unlinked values
-// only for the lifetime of overlapping reads on that server.
-const discovering = new Map<string, { readers: number; pending: Map<string, MemberUsage> }>()
+const discovering = new Map<string, { readers: number }>()
+/**
+ * Live usage reported before a session's parent link is known. Kept in a
+ * bounded per-server buffer (oldest first) so a late discovery cannot
+ * overwrite it with an older list snapshot, without growing without limit.
+ */
+export const MAX_PENDING_USAGE = 256
+const pendingUsage = new Map<string, Map<string, MemberUsage>>()
 
-/** Last merged family snapshot per root, valid until the next bump. */
-const familyCache = new Map<string, { signature: string; version: number; steps: string; snapshot: Snapshot }>()
+/** Last merged family snapshot per root, keyed by membership and member versions. */
+const familyCache = new Map<string, { signature: string; versions: string; steps: string; snapshot: Snapshot }>()
+/** Family copies of raw entries, so unchanged steps keep one stable object. */
+const familyEntryCopies = new WeakMap<StepEntry, StepEntry>()
 
 interface Attachment {
   data: Data
@@ -207,7 +217,10 @@ const attachments = new Map<string, Attachment>()
 let configured = true
 /** Defer notifications while a page of history is seeded (see batchSeeds). */
 let batchDepth = 0
-let pendingBump = false
+const pendingStructural = new Set<string>()
+const pendingLive = new Set<string>()
+const pendingMembership = new Set<string>()
+let pendingGlobal = false
 
 // A private, never-disposed owner keeps the event subscriptions alive for the
 // whole plugin lifetime. Header badges come and go as tabs are cached, so their
@@ -221,8 +234,33 @@ let liveBump: () => void = () => {}
 let readMembers = () => 0
 let refreshMembers: () => void = () => {}
 
-/** Monotonic bump counter; the family-snapshot cache keys on it. */
+/** Monotonic structural bump counter kept for the legacy global version signal. */
 let bumpCount = 0
+
+interface ScopedSignal {
+  get: () => number
+  set: Setter<number>
+}
+
+const structuralSignals = new Map<string, ScopedSignal>()
+const liveSignals = new Map<string, ScopedSignal>()
+const membershipSignals = new Map<string, ScopedSignal>()
+
+function scopedSignal(map: Map<string, ScopedSignal>, id: string): ScopedSignal {
+  let entry = map.get(id)
+  if (entry) return entry
+  const create = (): ScopedSignal => {
+    const [get, set] = createSignal(0)
+    return { get, set }
+  }
+  entry = owner ? runWithOwner(owner, create)! : create()
+  map.set(id, entry)
+  return entry
+}
+
+function signalValue(map: Map<string, ScopedSignal>, id: string): number {
+  return untrack(() => map.get(id)?.get() ?? 0)
+}
 
 function initRoot() {
   if (rootAlive) return
@@ -253,6 +291,100 @@ export function version(): number {
 /** Only membership, invalidations and retry readiness drive transcript work. */
 export function membershipVersion() {
   return readMembers()
+}
+
+/** Structural + live version of one root: subscribing scopes a view to its family. */
+export function versionFor(serverID: string, sessionID: string): number {
+  const id = key(serverID, sessionID)
+  return scopedSignal(structuralSignals, id).get() + scopedSignal(liveSignals, id).get()
+}
+
+/** Membership version of one root (its descendant set changed). */
+export function membershipVersionFor(serverID: string, sessionID: string): number {
+  return scopedSignal(membershipSignals, key(serverID, sessionID)).get()
+}
+
+function ancestorsOf(serverID: string, sessionID: string): string[] {
+  const links = parents.get(serverID)
+  const chain = [sessionID]
+  const seen = new Set(chain)
+  let current = sessionID
+  for (;;) {
+    const parent = links?.get(current)?.parentID
+    if (!parent || seen.has(parent)) break
+    chain.push(parent)
+    seen.add(parent)
+    current = parent
+  }
+  return chain
+}
+
+function queueRoots(serverID: string, roots: Iterable<string>, kind: "structural" | "live" | "membership") {
+  const target = kind === "structural" ? pendingStructural : kind === "live" ? pendingLive : pendingMembership
+  for (const root of roots) target.add(key(serverID, root))
+  if (kind === "structural") pendingGlobal = true
+}
+
+function queueChange(serverID: string, sessionID: string, kind: "structural" | "live" | "membership") {
+  queueRoots(serverID, ancestorsOf(serverID, sessionID), kind)
+}
+
+function queueExact(serverID: string, sessionID: string, kind: "structural" | "live" | "membership") {
+  queueRoots(serverID, [sessionID], kind)
+}
+
+function flushPending() {
+  if (!pendingStructural.size && !pendingLive.size && !pendingMembership.size && !pendingGlobal) return
+  if (batchDepth > 0) return
+  for (const id of pendingStructural) scopedSignal(structuralSignals, id).set((value) => value + 1)
+  for (const id of pendingLive) scopedSignal(liveSignals, id).set((value) => value + 1)
+  for (const id of pendingMembership) scopedSignal(membershipSignals, id).set((value) => value + 1)
+  const structural = pendingGlobal
+  const live = pendingLive.size > 0
+  pendingStructural.clear()
+  pendingLive.clear()
+  pendingMembership.clear()
+  pendingGlobal = false
+  if (structural) bump()
+  else if (live) liveBump()
+}
+
+function signalChange(serverID: string, sessionID: string, kind: "structural" | "live" | "membership") {
+  queueChange(serverID, sessionID, kind)
+  flushPending()
+}
+
+function signalExact(serverID: string, sessionID: string, kind: "structural" | "live" | "membership") {
+  queueExact(serverID, sessionID, kind)
+  flushPending()
+}
+
+function invalidateFamilyCaches(serverID: string, roots: Iterable<string>) {
+  for (const root of roots) familyCache.delete(key(serverID, root))
+}
+
+export function pendingUsageCount(serverID: string): number {
+  return pendingUsage.get(serverID)?.size ?? 0
+}
+
+/** Counts used by benchmarks and long-running-memory regression tests. */
+export function cacheStats(serverID?: string) {
+  let links = 0
+  let pending = 0
+  if (serverID) {
+    links = parents.get(serverID)?.size ?? 0
+    pending = pendingUsage.get(serverID)?.size ?? 0
+  } else {
+    for (const map of parents.values()) links += map.size
+    for (const map of pendingUsage.values()) pending += map.size
+  }
+  return {
+    sessions: sessions.size,
+    links,
+    pendingUsage: pending,
+    familyCaches: familyCache.size,
+    mergedSteps: Array.from(familyCache.values()).reduce((total, entry) => total + entry.snapshot.entries.size, 0),
+  }
 }
 
 export function retainFamily(serverID: string, ids: readonly string[]) {
@@ -289,8 +421,18 @@ export function dispose() {
   sessions.clear()
   pins.clear()
   discovering.clear()
+  pendingUsage.clear()
   parents.clear()
+  children.clear()
   familyCache.clear()
+  structuralSignals.clear()
+  liveSignals.clear()
+  membershipSignals.clear()
+  pendingStructural.clear()
+  pendingLive.clear()
+  pendingMembership.clear()
+  pendingGlobal = false
+  batchDepth = 0
   owner = null
   // Drop the disposed signal accessors so version()/bump() stay safe no-ops
   // until the next attach/configure recreates the root.
@@ -313,7 +455,7 @@ export function key(serverID: string, sessionID: string): string {
 }
 
 export function memberUsage(serverID: string, id: string, synced?: TokenUsageLike) {
-  const usage = parents.get(serverID)?.get(id)?.usage
+  const usage = parents.get(serverID)?.get(id)?.usage ?? pendingUsage.get(serverID)?.get(id)
   return usage?.live ? usage.tokens : synced ?? usage?.tokens
 }
 
@@ -326,17 +468,77 @@ function parentLinks(serverID: string) {
   return links
 }
 
+function childLinks(serverID: string) {
+  let links = children.get(serverID)
+  if (!links) {
+    links = new Map<string, Set<string>>()
+    children.set(serverID, links)
+  }
+  return links
+}
+
+/** Set or clear one parent link, keeping the reverse index in sync. */
+function setLink(serverID: string, childID: string, link: ParentLink | undefined): ParentLink | undefined {
+  const links = parentLinks(serverID)
+  const previous = links.get(childID)
+  if (previous) {
+    const siblings = children.get(serverID)?.get(previous.parentID)
+    siblings?.delete(childID)
+    if (siblings?.size === 0) children.get(serverID)?.delete(previous.parentID)
+  }
+  if (!link) {
+    links.delete(childID)
+    return previous
+  }
+  links.set(childID, link)
+  const byParent = childLinks(serverID)
+  let siblings = byParent.get(link.parentID)
+  if (!siblings) {
+    siblings = new Set<string>()
+    byParent.set(link.parentID, siblings)
+  }
+  siblings.add(childID)
+  return previous
+}
+
+function pendingFor(serverID: string, create = false): Map<string, MemberUsage> | undefined {
+  let pending = pendingUsage.get(serverID)
+  if (!pending && create) {
+    pending = new Map<string, MemberUsage>()
+    pendingUsage.set(serverID, pending)
+  }
+  return pending
+}
+
+function setPendingUsage(serverID: string, sessionID: string, usage: MemberUsage) {
+  const pending = pendingFor(serverID, true)!
+  pending.delete(sessionID)
+  pending.set(sessionID, usage)
+  while (pending.size > MAX_PENDING_USAGE) {
+    const oldest = pending.keys().next().value
+    if (oldest === undefined) break
+    pending.delete(oldest)
+  }
+}
+
 function registerParent(serverID: string, childID: string, parentID: string) {
   if (!childID || !parentID || childID === parentID) return
   const links = parentLinks(serverID)
   const previous = links.get(childID)
-  const usage = previous?.usage ?? discovering.get(serverID)?.pending.get(childID)
-  links.set(childID, { parentID, revision: ++familyRevision, usage })
-  if (previous?.parentID === parentID) return
+  const oldRoots = previous ? ancestorsOf(serverID, childID) : []
+  const pending = pendingFor(serverID)?.get(childID)
+  const usage = previous?.usage ?? pending
+  if (pending && !previous?.usage) pendingFor(serverID)?.delete(childID)
+  setLink(serverID, childID, { parentID, revision: ++familyRevision, usage })
+  if (previous?.parentID === parentID && !pending) return
+  const roots = new Set<string>([...oldRoots, ...ancestorsOf(serverID, childID)])
+  invalidateFamilyCaches(serverID, roots)
   batch(() => {
+    queueRoots(serverID, roots, "membership")
+    queueRoots(serverID, roots, "structural")
     refreshMembers()
-    bump()
   })
+  flushPending()
 }
 
 /** Commit a successful tree read together. A partial branch can add members
@@ -348,7 +550,7 @@ export async function discoverFamily(
   signal: AbortSignal,
 ): Promise<BackfillResult> {
   const revision = ++familyRevision
-  const active = discovering.get(serverID) ?? { readers: 0, pending: new Map<string, MemberUsage>() }
+  const active = discovering.get(serverID) ?? { readers: 0 }
   active.readers++
   discovering.set(serverID, active)
   const found = new Map<string, { parentID: string; tokens: TokenUsageLike }>()
@@ -356,22 +558,42 @@ export async function discoverFamily(
   try {
     const result = await fetchDescendantIDs(client, rootID, signal,
       (child, parentID, info) => found.set(child, { parentID, tokens: info.tokens }),
-      MAX_DESCENDANTS, (id) => complete.add(id))
+      MAX_DESCENDANTS, (id) => complete.add(id), { scope: serverID, priority: "discovery" })
     if (signal.aborted) return "failed"
     const links = parentLinks(serverID)
+    const affected = new Set<string>([rootID])
+    const pruned: string[] = []
     for (const [child, link] of links) {
-      if (link.revision < revision && complete.has(link.parentID) && !found.has(child)) links.delete(child)
+      if (link.revision < revision && complete.has(link.parentID) && !found.has(child)) {
+        for (const root of ancestorsOf(serverID, child)) affected.add(root)
+        pruned.push(child)
+      }
+    }
+    for (const child of pruned) {
+      setLink(serverID, child, undefined)
+      pendingFor(serverID)?.delete(child)
     }
     for (const [child, { parentID, tokens }] of found) {
       const previous = links.get(child)
       if (previous && previous.revision > revision && previous.parentID !== parentID) continue
-      const newer = previous?.usage ?? active.pending.get(child)
-      links.set(child, {
+      const pending = pendingFor(serverID)?.get(child)
+      const candidate = previous?.usage ?? pending
+      if (pending && !previous?.usage) pendingFor(serverID)?.delete(child)
+      setLink(serverID, child, {
         parentID,
         revision: Math.max(previous?.revision ?? 0, revision),
-        usage: newer && newer.revision > revision ? newer : { tokens, revision, live: false },
+        usage: candidate?.live || (candidate && candidate.revision > revision)
+          ? candidate
+          : { tokens, revision, live: false },
       })
+      for (const root of ancestorsOf(serverID, child)) affected.add(root)
     }
+    invalidateFamilyCaches(serverID, affected)
+    for (const root of affected) {
+      queueExact(serverID, root, "membership")
+      queueExact(serverID, root, "structural")
+    }
+    flushPending()
     // setDiscovery publishes the new links and status in one refresh.
     return result.truncated ? "partial" : "complete"
   } finally {
@@ -382,9 +604,18 @@ export async function discoverFamily(
 /** The host's family() includes siblings for a routed child. Walk only our
  * own links; the history cap does not restrict live membership. */
 export function familyIDsOf(serverID: string, rootID: string): string[] {
-  const links = parents.get(serverID)
-  if (!links?.size) return [rootID]
-  return collectFamily(rootID, Array.from(links, ([id, link]) => ({ id, parentID: link.parentID })), Infinity).ids
+  const byParent = children.get(serverID)
+  if (!byParent?.size) return [rootID]
+  const ids = [rootID]
+  const visited = new Set(ids)
+  for (let index = 0; index < ids.length; index++) {
+    for (const child of byParent.get(ids[index]!) ?? []) {
+      if (visited.has(child)) continue
+      visited.add(child)
+      ids.push(child)
+    }
+  }
+  return ids
 }
 
 /** Read without subscribing: the backfill effect must not loop on its own bump. */
@@ -403,7 +634,7 @@ export function setHistory(serverID: string, sessionID: string, status: HistoryS
   }
   state.history = status
   notify(state)
-  if (status === "idle") refreshMembers()
+  if (status === "idle") signalChange(serverID, sessionID, "membership")
 }
 
 export function discoveryStatus(serverID: string, sessionID: string) {
@@ -415,8 +646,9 @@ export function setDiscovery(serverID: string, sessionID: string, status: Histor
   state.discovery = status
   batch(() => {
     notify(state)
-    if (status !== "loading") refreshMembers()
+    if (status !== "loading") queueExact(serverID, sessionID, "membership")
   })
+  flushPending()
 }
 
 function freshLive(ratio = DEFAULT_CHARS_PER_TOKEN, model?: string, stepID = ""): LiveState {
@@ -540,7 +772,10 @@ function ensure(id: string): SessionState {
   let state = sessions.get(id)
 
   if (!state) {
+    const split = id.indexOf("\n")
     state = {
+      serverID: split >= 0 ? id.slice(0, split) : "",
+      sessionID: split >= 0 ? id.slice(split + 1) : id,
       entriesVersion: ++entriesVersion,
       entries: new Map(),
       messages: new Map(),
@@ -583,13 +818,22 @@ function ensure(id: string): SessionState {
         }
       }
       if (idle === undefined) break
+      const evicted = sessions.get(idle)
+      const roots = evicted ? ancestorsOf(evicted.serverID, evicted.sessionID) : []
       sessions.delete(idle)
       abortBackfill(idle)
       abortBackfill(`tree:${idle}`)
       familyCache.delete(idle)
-      // Let mounted headers notice that their state was dropped: they can
-      // then seed and backfill the transcript again.
-      scheduleBump()
+      if (evicted) {
+        invalidateFamilyCaches(evicted.serverID, roots)
+        pendingFor(evicted.serverID)?.delete(evicted.sessionID)
+        // Let affected headers notice that their state was dropped: they can
+        // then seed and backfill the transcript again.
+        notify(evicted)
+        structuralSignals.delete(idle)
+        liveSignals.delete(idle)
+        membershipSignals.delete(idle)
+      }
     }
   }
 
@@ -597,18 +841,16 @@ function ensure(id: string): SessionState {
   return state
 }
 
-/** Defer a notification while a seeded page is still being applied. */
-function scheduleBump() {
-  if (batchDepth > 0) {
-    pendingBump = true
-    return
-  }
-  bump()
-}
-
 function notify(state: SessionState) {
   state.touched = Date.now()
-  scheduleBump()
+  queueChange(state.serverID, state.sessionID, "structural")
+  flushPending()
+}
+
+function liveNotify(state: SessionState) {
+  state.touched = Date.now()
+  queueChange(state.serverID, state.sessionID, "live")
+  flushPending()
 }
 
 /**
@@ -622,10 +864,7 @@ export function batchSeeds<T>(run: () => T): T {
     return run()
   } finally {
     batchDepth -= 1
-    if (batchDepth === 0 && pendingBump) {
-      pendingBump = false
-      bump()
-    }
+    if (batchDepth === 0) flushPending()
   }
 }
 
@@ -658,8 +897,12 @@ export function configure(countReasoning: boolean) {
   disposeBackfills()
   sessions.clear()
   familyCache.clear()
+  for (const id of structuralSignals.keys()) pendingStructural.add(id)
+  for (const id of liveSignals.keys()) pendingLive.add(id)
+  for (const id of membershipSignals.keys()) pendingMembership.add(id)
+  pendingGlobal = true
   refreshMembers()
-  bump()
+  flushPending()
 }
 
 function modelRuntime(state: SessionState, key: string): ModelRuntime {
@@ -791,8 +1034,13 @@ function modelRunInfoOf(state: SessionState, model: string): RunInfo {
 export function snapshotFamily(serverID: string, rootID: string, ids = familyIDsOf(serverID, rootID)): Snapshot {
   const cacheKey = key(serverID, rootID)
   const signature = ids.join("\n")
+  const versions = ids.map((id) => signalValue(structuralSignals, key(serverID, id))).join(",")
   const cached = familyCache.get(cacheKey)
-  if (cached && cached.signature === signature && cached.version === bumpCount) return cached.snapshot
+  if (cached && cached.signature === signature && cached.versions === versions) {
+    familyCache.delete(cacheKey)
+    familyCache.set(cacheKey, cached)
+    return cached.snapshot
+  }
 
   const states = ids.map((id) => sessions.get(key(serverID, id)))
   // Reading a family counts as touching every member for LRU purposes.
@@ -802,15 +1050,17 @@ export function snapshotFamily(serverID: string, rootID: string, ids = familyIDs
   const present = states.filter((state): state is SessionState => state !== undefined)
 
   const steps = states.map((state) => state?.entriesVersion ?? 0).join(",")
-  const reusable = cached?.signature === signature && cached.steps === steps
-  const entries = reusable ? cached.snapshot.entries : new Map<string, StepEntry>()
-  if (!reusable) {
-    for (const [index, sessionID] of ids.entries()) {
-      const state = states[index]
-      if (!state) continue
-      for (const entry of state.entries.values()) {
-        entries.set(`${sessionID}:${entry.id}`, { ...entry, sessionID })
+  const entries = new Map<string, StepEntry>()
+  for (const [index, sessionID] of ids.entries()) {
+    const state = states[index]
+    if (!state) continue
+    for (const entry of state.entries.values()) {
+      let copy = familyEntryCopies.get(entry)
+      if (!copy) {
+        copy = { ...entry, sessionID }
+        familyEntryCopies.set(entry, copy)
       }
+      entries.set(`${sessionID}:${entry.id}`, copy)
     }
   }
 
@@ -859,11 +1109,12 @@ export function snapshotFamily(serverID: string, rootID: string, ids = familyIDs
   // Bound the cache: one entry per routed root ever viewed would otherwise
   // grow (and pin merged entry copies) for the plugin's whole lifetime. The
   // cache is only a shortcut — signature+version checks make eviction safe.
-  if (familyCache.size >= 64) {
+  while (familyCache.size >= 64) {
     const oldest = familyCache.keys().next().value
-    if (oldest !== undefined && oldest !== cacheKey) familyCache.delete(oldest)
+    if (oldest === undefined || oldest === cacheKey) break
+    familyCache.delete(oldest)
   }
-  familyCache.set(cacheKey, { signature, version: bumpCount, steps, snapshot: merged })
+  familyCache.set(cacheKey, { signature, versions, steps, snapshot: merged })
   return merged
 }
 
@@ -1164,7 +1415,7 @@ function push(
     // TTFT was recorded above; still publish that change even though the
     // reasoning delta itself is excluded from the TPS counters.
     if (!configured) {
-      liveBump()
+      liveNotify(state)
       return
     }
   }
@@ -1179,7 +1430,7 @@ function push(
   const cutoff = time - WINDOW_MS
   while (live.samples.length > 0 && live.samples[0]!.at < cutoff) live.samples.shift()
 
-  if (state.running) liveBump()
+  if (state.running) liveNotify(state)
   else {
     state.running = true
     notify(state)
@@ -1429,13 +1680,14 @@ function reset(serverID: string, sessionID: string) {
   abortBackfill(id)
   const link = parents.get(serverID)?.get(sessionID)
   if (link) link.usage = undefined
-  discovering.get(serverID)?.pending.delete(sessionID)
-  refreshMembers()
+  pendingFor(serverID)?.delete(sessionID)
+  invalidateFamilyCaches(serverID, ancestorsOf(serverID, sessionID))
 
   const state = sessions.get(id)
   if (!state) {
     // Still let mounted headers notice that a fresh read may be needed.
-    bump()
+    signalChange(serverID, sessionID, "membership")
+    signalChange(serverID, sessionID, "structural")
     return
   }
 
@@ -1455,26 +1707,39 @@ function reset(serverID: string, sessionID: string) {
   state.reconciling = false
   state.history = "idle"
   notify(state)
+  signalChange(serverID, sessionID, "membership")
 }
 
 function removeSession(serverID: string, sessionID: string) {
   const id = key(serverID, sessionID)
-  const links = parents.get(serverID)
-  links?.delete(sessionID)
-  for (const [child, link] of links ?? []) if (link.parentID === sessionID) links?.delete(child)
-  discovering.get(serverID)?.pending.delete(sessionID)
+  const affected = new Set<string>(ancestorsOf(serverID, sessionID))
+  const orphaned = Array.from(children.get(serverID)?.get(sessionID) ?? [])
+  for (const child of orphaned) {
+    for (const root of ancestorsOf(serverID, child)) affected.add(root)
+  }
+  setLink(serverID, sessionID, undefined)
+  for (const child of orphaned) {
+    setLink(serverID, child, undefined)
+    pendingFor(serverID)?.delete(child)
+  }
+  pendingFor(serverID)?.delete(sessionID)
   abortBackfill(id)
   abortBackfill(`tree:${id}`)
   sessions.delete(id)
   familyCache.delete(id)
+  invalidateFamilyCaches(serverID, affected)
   // A pending list response can still contain the deleted child.
   for (const [member, state] of sessions) {
     if (!member.startsWith(`${serverID}\n`) || state.discovery !== "loading") continue
     abortBackfill(`tree:${member}`)
     state.discovery = "idle"
   }
+  for (const root of affected) {
+    queueExact(serverID, root, "membership")
+    queueExact(serverID, root, "structural")
+  }
   refreshMembers()
-  bump()
+  flushPending()
 }
 
 // The host refreshes its activity list asynchronously on server.connected.
@@ -1495,6 +1760,15 @@ export function reconcileActivity(serverID: string, sessionID: string, data: Dat
 }
 
 function reconnect(serverID: string, data: Data) {
+  // Counters observed before the disconnect may be stale now: the next
+  // discovery snapshot is authoritative until a fresh live event arrives.
+  pendingUsage.delete(serverID)
+  for (const link of parents.get(serverID)?.values() ?? []) {
+    if (link.usage) link.usage.live = false
+  }
+  for (const cacheKey of Array.from(familyCache.keys())) {
+    if (cacheKey.startsWith(`${serverID}\n`)) familyCache.delete(cacheKey)
+  }
   for (const [id, state] of sessions) {
     if (!id.startsWith(`${serverID}\n`)) continue
     abortBackfill(id)
@@ -1504,9 +1778,11 @@ function reconnect(serverID: string, data: Data) {
     state.discovery = undefined
     state.reconciling = state.running || state.runningTools.size > 0 || state.runtime.open.size > 0
     reconcileActivity(serverID, id.slice(serverID.length + 1), data)
+    queueExact(serverID, state.sessionID, "membership")
+    queueExact(serverID, state.sessionID, "structural")
   }
   refreshMembers()
-  bump()
+  flushPending()
 }
 
 function stop(serverID: string, sessionID: string, at?: number) {
@@ -1570,7 +1846,13 @@ function formSettled(serverID: string, sessionID: string, formID: string, at: nu
   const callID = state.forms.get(formID)
   if (!callID) return
 
+  state.settledForms.delete(formID)
   state.settledForms.add(formID)
+  while (state.settledForms.size > 1024) {
+    const oldest = state.settledForms.values().next().value
+    if (oldest === undefined) break
+    state.settledForms.delete(oldest)
+  }
   state.forms.delete(formID)
   resumeToolRun(state, formID, callID, at > 0 ? at : Date.now())
   notify(state)
@@ -1631,17 +1913,13 @@ export function attach(data: Data, serverID: string) {
       const link = parents.get(serverID)?.get(sessionID)
       if (link) {
         link.usage = usage
-        bump()
+        pendingFor(serverID)?.delete(sessionID)
       } else {
         // Keep it even if no discovery read is in flight yet: the next one
         // commits this newer counter instead of its older snapshot.
-        let active = discovering.get(serverID)
-        if (!active) {
-          active = { readers: 0, pending: new Map() }
-          discovering.set(serverID, active)
-        }
-        active.pending.set(sessionID, usage)
+        setPendingUsage(serverID, sessionID, usage)
       }
+      signalChange(serverID, sessionID, "structural")
     })
     // Subagent sessions are created as children of the calling session; the
     // link lets a parent's snapshot aggregate the child's stats.

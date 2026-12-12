@@ -40,6 +40,7 @@
     "watch": "vite build --watch",
     "typecheck": "tsc --noEmit",
     "verify": "node --experimental-strip-types scripts/verify-metrics.mjs && node --conditions=browser scripts/verify-gui.mjs",
+    "benchmark": "node --experimental-strip-types scripts/benchmark.mjs",
     "prepublishOnly": "npm run build && npm run typecheck && npm run verify && git diff --exit-code -- dist/gui-experimental.cjs"
   },
   "dependencies": {

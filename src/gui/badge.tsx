@@ -126,7 +126,7 @@ export function TpsBadge(props: TpsBadgeProps) {
   })
 
   const mergeView = (): Metric | undefined => {
-    tracker.version()
+    tracker.versionFor(props.session.server.id, props.session.id)
     tick()
 
     const state = famState()
@@ -344,7 +344,7 @@ export function TpsBadge(props: TpsBadgeProps) {
   }
 
   const ttftView = (): Metric | undefined => {
-    tracker.version()
+    tracker.versionFor(props.session.server.id, props.session.id)
     tick()
 
     const state = famState()

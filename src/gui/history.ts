@@ -17,6 +17,111 @@ export const HISTORY_PAGE_TIMEOUT_MS = 30_000
  * instead of silently undercounting a session with very many subagents.
  */
 export const MAX_DESCENDANTS = 128
+/** Maximum in-flight backfill page requests per server. */
+export const BACKFILL_CONCURRENCY = 4
+export type RequestPriority = "root" | "discovery" | "history"
+
+const priorityRank = (priority: RequestPriority) => (priority === "root" ? 0 : priority === "discovery" ? 1 : 2)
+
+interface ScheduledTask {
+  priority: number
+  seq: number
+  run: (signal: AbortSignal) => Promise<unknown>
+  resolve: (value: never) => void
+  reject: (reason?: unknown) => void
+  signal?: AbortSignal
+  onAbort?: () => void
+}
+
+interface RequestSchedulerState {
+  running: number
+  peak: number
+  queue: ScheduledTask[]
+}
+
+const requestSchedulers = new Map<string, RequestSchedulerState>()
+let scheduleSeq = 0
+
+function schedulerFor(scope: string): RequestSchedulerState {
+  let state = requestSchedulers.get(scope)
+  if (!state) {
+    state = { running: 0, peak: 0, queue: [] }
+    requestSchedulers.set(scope, state)
+  }
+  return state
+}
+
+function pumpScheduler(state: RequestSchedulerState) {
+  while (state.running < BACKFILL_CONCURRENCY && state.queue.length > 0) {
+    const task = state.queue.shift()!
+    if (task.signal && task.onAbort) task.signal.removeEventListener("abort", task.onAbort)
+    state.running += 1
+    state.peak = Math.max(state.peak, state.running)
+    const signal = task.signal ?? new AbortController().signal
+    Promise.resolve()
+      .then(() => task.run(signal))
+      .then((value) => task.resolve(value as never), (error) => task.reject(error))
+      .finally(() => {
+        state.running -= 1
+        pumpScheduler(state)
+      })
+  }
+}
+
+/** Run one page request through the per-server concurrency queue. Queued tasks
+ * are removed when their caller signal aborts; running tasks forward it. */
+export function scheduleServerRequest<T>(
+  scope: string,
+  priority: RequestPriority,
+  run: (signal: AbortSignal) => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) return Promise.reject(new Error("aborted"))
+  const state = schedulerFor(scope)
+  return new Promise<T>((resolve, reject) => {
+    const task: ScheduledTask = {
+      priority: priorityRank(priority),
+      seq: scheduleSeq++,
+      run: run as (signal: AbortSignal) => Promise<unknown>,
+      resolve: resolve as (value: never) => void,
+      reject,
+      signal,
+    }
+    if (signal) {
+      task.onAbort = () => {
+        const index = state.queue.indexOf(task)
+        if (index < 0) return
+        state.queue.splice(index, 1)
+        reject(new Error("aborted"))
+      }
+      signal.addEventListener("abort", task.onAbort, { once: true })
+    }
+    state.queue.push(task)
+    state.queue.sort((a, b) => a.priority - b.priority || a.seq - b.seq)
+    pumpScheduler(state)
+  })
+}
+
+export function requestSchedulerStats(scope: string) {
+  const state = requestSchedulers.get(scope)
+  return { running: state?.running ?? 0, queued: state?.queue.length ?? 0, peak: state?.peak ?? 0 }
+}
+
+function disposeRequestSchedulers() {
+  for (const state of requestSchedulers.values()) {
+    const queued = state.queue.splice(0)
+    for (const task of queued) {
+      if (task.signal && task.onAbort) task.signal.removeEventListener("abort", task.onAbort)
+      task.reject(new Error("aborted"))
+    }
+  }
+}
+
+export interface BackfillRequestOptions {
+  scope?: string
+  priority?: RequestPriority
+}
+
 const SESSION_LIST_PAGE_LIMIT = 200
 const RETRY_BASE_MS = 30_000
 const RETRY_CAP_MS = 300_000
@@ -72,56 +177,83 @@ export async function fetchDescendantIDs(
   onParent?: (childID: string, parentID: string, info: SessionInfo) => void,
   cap: number = MAX_DESCENDANTS,
   onComplete?: (parentID: string) => void,
+  options?: BackfillRequestOptions,
 ): Promise<{ ids: string[]; truncated: boolean }> {
   const ids = [rootID]
   const visited = new Set(ids)
   let truncated = false
-  const queue = [rootID]
 
-  while (queue.length > 0) {
-    if (signal?.aborted) throw new Error("aborted")
-    const current = queue.shift()!
+  const fetchParent = async (current: string) => {
+    const infos: SessionInfo[] = []
     let cursor: string | undefined
     const cursors = new Set<string>()
-
     for (;;) {
       if (signal?.aborted) throw new Error("aborted")
-      const currentClient = typeof client === "function" ? client() : client
-      const requestSignal = signal
-        ? AbortSignal.any([signal, AbortSignal.timeout(HISTORY_PAGE_TIMEOUT_MS)])
-        : AbortSignal.timeout(HISTORY_PAGE_TIMEOUT_MS)
-      const response = await currentClient.session.list(
-        {
-          parentID: current,
-          limit: SESSION_LIST_PAGE_LIMIT,
-          ...(cursor ? { cursor } : {}),
-        },
-        { signal: requestSignal },
-      )
-      if (requestSignal.aborted) throw new Error("aborted")
-
-      for (const info of response.data) {
-        if (visited.has(info.id)) continue
-        if (ids.length - 1 >= cap) return { ids, truncated: true }
-        onParent?.(info.id, current, info)
-        visited.add(info.id)
-        ids.push(info.id)
-        queue.push(info.id)
+      const doRequest = (requestCaller: AbortSignal) => {
+        const currentClient = typeof client === "function" ? client() : client
+        const requestSignal = AbortSignal.any([requestCaller, AbortSignal.timeout(HISTORY_PAGE_TIMEOUT_MS)])
+        return currentClient.session.list(
+          {
+            parentID: current,
+            limit: SESSION_LIST_PAGE_LIMIT,
+            ...(cursor ? { cursor } : {}),
+          },
+          { signal: requestSignal },
+        ).then((response) => {
+          if (requestSignal.aborted) throw new Error("aborted")
+          return response
+        })
       }
-
+      const response = options?.scope
+        ? await scheduleServerRequest(options.scope, options.priority ?? "discovery", doRequest, signal)
+        : await doRequest(signal ?? new AbortController().signal)
+      infos.push(...response.data)
       const next = response.cursor.next ?? undefined
       if (!next) {
         // Only an exhausted cursor proves that an absent child was removed.
-        onComplete?.(current)
-        break
+        return { infos, complete: true, stalled: false }
       }
-      if (cursors.has(next) || cursors.size >= cap + 1) {
-        truncated = true
-        break
-      }
+      if (cursors.has(next) || cursors.size >= cap + 1) return { infos, complete: false, stalled: true }
       cursors.add(next)
       cursor = next
     }
+  }
+
+  let frontier = [rootID]
+  while (frontier.length > 0) {
+    if (signal?.aborted) throw new Error("aborted")
+    const results: Array<Awaited<ReturnType<typeof fetchParent>> | undefined> = new Array(frontier.length)
+    if (options?.scope && frontier.length > 1) {
+      let nextIndex = 0
+      const workers = Array.from({ length: Math.min(BACKFILL_CONCURRENCY, frontier.length) }, async () => {
+        while (nextIndex < frontier.length) {
+          if (signal?.aborted) return
+          const index = nextIndex++
+          results[index] = await fetchParent(frontier[index]!)
+        }
+      })
+      await Promise.all(workers)
+      if (signal?.aborted) throw new Error("aborted")
+    } else {
+      for (let index = 0; index < frontier.length; index++) results[index] = await fetchParent(frontier[index]!)
+    }
+
+    const nextFrontier: string[] = []
+    for (let index = 0; index < frontier.length; index++) {
+      const parent = frontier[index]!
+      const result = results[index]!
+      for (const info of result.infos) {
+        if (visited.has(info.id)) continue
+        if (ids.length - 1 >= cap) return { ids, truncated: true }
+        onParent?.(info.id, parent, info)
+        visited.add(info.id)
+        ids.push(info.id)
+        nextFrontier.push(info.id)
+      }
+      if (result.stalled) truncated = true
+      else onComplete?.(parent)
+    }
+    frontier = nextFrontier
   }
 
   return { ids, truncated }
@@ -144,6 +276,7 @@ export async function fetchHistory(
   sessionID: string,
   seed: (messages: readonly SessionMessageAssistant[]) => void,
   signal?: AbortSignal,
+  options?: BackfillRequestOptions,
 ): Promise<BackfillResult> {
   let cursor: string | undefined
   const cursors = new Set<string>()
@@ -151,24 +284,28 @@ export async function fetchHistory(
   for (let page = 0; page < MAX_HISTORY_PAGES; page++) {
     if (signal?.aborted) throw new Error("aborted")
 
-    const current = typeof client === "function" ? client() : client
-    const requestSignal = signal
-      ? AbortSignal.any([signal, AbortSignal.timeout(HISTORY_PAGE_TIMEOUT_MS)])
-      : AbortSignal.timeout(HISTORY_PAGE_TIMEOUT_MS)
-    const response = await current.message.list(
-      {
-        sessionID,
-        type: "assistant",
-        limit: HISTORY_PAGE_LIMIT,
-        ...(page === 0 ? { order: "desc" as const } : {}),
-        ...(cursor ? { cursor } : {}),
-      },
-      { signal: requestSignal },
-    )
-
-    // Some clients resolve an already-started request even after an abort;
-    // never seed a page that belongs to a transcript we no longer show.
-    if (requestSignal.aborted) throw new Error("aborted")
+    const doRequest = (requestCaller: AbortSignal) => {
+      const current = typeof client === "function" ? client() : client
+      const requestSignal = AbortSignal.any([requestCaller, AbortSignal.timeout(HISTORY_PAGE_TIMEOUT_MS)])
+      return current.message.list(
+        {
+          sessionID,
+          type: "assistant",
+          limit: HISTORY_PAGE_LIMIT,
+          ...(page === 0 ? { order: "desc" as const } : {}),
+          ...(cursor ? { cursor } : {}),
+        },
+        { signal: requestSignal },
+      ).then((response) => {
+        // Some clients resolve an already-started request even after an abort;
+        // never seed a page that belongs to a transcript we no longer show.
+        if (requestSignal.aborted) throw new Error("aborted")
+        return response
+      })
+    }
+    const response = options?.scope
+      ? await scheduleServerRequest(options.scope, options.priority ?? "history", doRequest, signal)
+      : await doRequest(signal ?? new AbortController().signal)
 
     const assistants = response.data.filter(
       (message): message is SessionMessageAssistant => message.type === "assistant",
@@ -259,4 +396,5 @@ export function disposeBackfills() {
   const controllers = Array.from(active.values())
   active.clear()
   for (const controller of controllers) controller.abort()
+  disposeRequestSchedulers()
 }

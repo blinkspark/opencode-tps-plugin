@@ -221,7 +221,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
     // Only the live and first-token readouts need deltas. Keep the six cards
     // mounted through waits, pauses and completions, including their graphics.
     const live = createMemo(() => {
-      tracker.version()
+      tracker.versionFor(props.session.server.id, props.session.id)
       const currentTime = now()
       const state = snapshot()
       const rate = state.running ? familyLiveRate(state.lives, currentTime) : undefined
@@ -289,7 +289,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
     // TTFT's headline is the last completed measurement. Current activity is
     // a separate note, even during a lengthy wait for a first token.
     const ttft = createMemo(() => {
-      tracker.version()
+      tracker.versionFor(props.session.server.id, props.session.id)
       const state = snapshot()
       const done = state.ttft
       const avg = state.ttftAverage
@@ -390,7 +390,7 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
             </Show>
           </MetricCard>
         </div>
-        <Show when={recent()}>{(chart) => <StepChart chart={chart()} recent clock={formatClock} />}</Show>
+        <Show when={recent()}>{(chart) => <StepChart chart={chart} recent clock={formatClock} />}</Show>
       </div>
     )
   }
@@ -499,10 +499,11 @@ export function TpsDetailsPanel(props: { session: MountedSession; countReasoning
         <Show when={chart()} fallback={<EmptyState icon="waveform" title={ctx.t("charts.empty")} hint={ctx.t("empty.stepsHint")} />}>
           {(data) => (
             <div>
-              <StepChart chart={data()} clock={formatClock} />
+              <StepChart chart={data} clock={formatClock} />
               <p class="opencode-tps-panel-note">
                 {ctx.t("charts.noteTotal", { total: data().total })}
                 <Show when={data().sampledCount < data().total}>{ctx.plural("charts.noteSampled", data().sampledCount)}</Show>
+                {ctx.t("charts.avgNote")}
                 {ctx.t("charts.noteApprox")}
               </p>
             </div>

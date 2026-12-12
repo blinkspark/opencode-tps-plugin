@@ -32,7 +32,7 @@ Five segments, one row:
 - Per model: once a session uses more than one model, the session-average, run-time and TTFT tooltips add a breakdown by `provider/model` (up to 6 rows, sorted by tokens, steps or run time). Cache hit rate is session-cumulative and cannot be split per model.
 - End of each step: the live value switches to the previous-step average and **stays** until the next generation, dimmed; the session average keeps accumulating.
 - Stats survive session or tab switches: the global tracker buckets events by `sessionID` and keeps its state inside the plugin.
-- Click the badge to open **TPS details**. Overview separates live TPS and the previous average into two of six cards, followed by the last 60 steps. Use **Models** for the full breakdown, **Steps** for tokens, generation time, waits and flags, and **Charts** for per-step TPS, run-time share and TTFT by model.
+- Click the badge to open **TPS details**. Overview separates live TPS and the previous average into two of six cards, followed by the last 60 steps. Use **Models** for the full breakdown, **Steps** for tokens, generation time, waits and flags, and **Charts** for per-step TPS, run-time share and TTFT by model. Charts label the dashed line as the **per-step average** (every step weighted equally), while the session card is generation-time weighted; when a long history is sampled, buckets keep their fastest and slowest steps so the plotted peak stays visible.
 - **Copy summary** copies the current session summary. **Export** saves it as Markdown or saves the step history as CSV. The panel follows the session, app theme and language (English/Chinese). Cards use one to three columns; narrow panels replace the collapsible sidebar with a horizontal navigation bar.
 
 Plugin id: `blinkspark-tps-meter`. Tested on OpenCode Desktop `2.2.5`.
@@ -93,6 +93,7 @@ npm install
 npm run build      # writes dist/gui-experimental.cjs
 npm run typecheck
 npm run verify     # offline metrics, tracker and GUI bundle tests; run build first
+npm run benchmark  # long-session sampling/concurrency benchmarks (prints JSON)
 npm run watch      # rebuild and reload the local GUI on changes
 ```
 
@@ -128,6 +129,7 @@ src/gui/detail.css           details panel styles
 scripts/verify-metrics.mjs   offline regression: metric math + tracker + history pagination (npm run verify)
 scripts/verify-gui.mjs       built GUI in Solid's browser runtime with a simulated host
 scripts/verify-pack.mjs      npm tarball manifest checks
+scripts/benchmark.mjs        long-session sampling and bounded-concurrency benchmarks
 dist/gui-experimental.cjs    build output (the GUI part must be a single CJS file)
 ```
 
@@ -138,6 +140,7 @@ dist/gui-experimental.cjs    build output (the GUI part must be a single CJS fil
 | Live TPS | character counts of `session.text.delta` / `session.reasoning.delta`, 2-second sliding window | Estimate, prefixed with `~`; the chars/token ratio adapts from the last completed step |
 | Previous-step average | `session.step.ended.data.tokens` | `(output + reasoning) / generation window`, excluding TTFT and long waits |
 | Session average | assistant messages loaded in the client + older ones fetched silently from the server (skipping errored / aborted) + observed `session.step.ended` | `Σ(output + reasoning) / Σ generation window`, deduped by `assistantMessageID`; failed / retried attempts excluded; long waits excluded from the denominator when visible (fully hidden steps keep the full duration, noted) |
+| Per-step average (chart dashed line) | the same counted steps, restricted to the chart range (last 60 in Overview, all steps in Charts) | Arithmetic mean of individual step rates, e.g. 100 tok/s and 10 tok/s average to 55 tok/s even when generation-weighted session average is 19 tok/s; chart sampling never changes it |
 | Session run time | model: `session.step.started → session.step.streamed` (fallback `ended/failed`); tools: `session.tool.called → success/failed`, with a question form's `form.created → form.replied/cancelled` cut out; history backfill uses `time.created → time.streamed` / `time.ran → time.completed` and skips `question` tool parts | Model and tool are accumulated **separately**; the total is their **union**; idle time, question-form waits and retry backoff excluded; permission prompts still count (a single tool is capped at 30 minutes); time actually spent in failed / interrupted turns is included |
 | TTFT | `session.step.started.data.started` → first text / reasoning event | **Only text / reasoning `started` / `delta` events count**; tool-call arguments only extend the generation window and never count for TTFT; counted even with `countReasoning: false`; **failed / retried attempts are excluded** |
 | Cache hit rate | cumulative session `tokens` | `cache.read / (input + cache.read + cache.write)` |
@@ -145,7 +148,7 @@ dist/gui-experimental.cjs    build output (the GUI part must be a single CJS fil
 
 Per-model rows appear only when a session used more than one model. Steps without model data are grouped as `unknown` (shown as 未知模型). Tool events carry no model, so their run time is attributed to the step that called them, even if the tool finishes after that step.
 
-**Subagent aggregation**: statistics are aggregated per session family. A parent session includes all descendant (subagent) sessions: steps (session average, charts, step list and CSV with a session column), run-time intervals (unioned across the family, so parallel subagents count wall-clock once), TTFT (the latest completed step wins; averages are summed), live TPS (all running members contribute) and cache tokens (summed across the family). Opening a subagent session shows that subagent's own subtree only. History backfill recursively discovers descendants through the parent-filtered session list, capped at 128 descendants; past the cap the read stays `partial` with the `≥` bound.
+**Subagent aggregation**: statistics are aggregated per session family. A parent session includes all descendant (subagent) sessions: steps (session average, charts, step list and CSV with a session column), run-time intervals (unioned across the family, so parallel subagents count wall-clock once), TTFT (the latest completed step wins; averages are summed), live TPS (all running members contribute) and cache tokens (summed across the family). Opening a subagent session shows that subagent's own subtree only. History backfill recursively discovers descendants through the parent-filtered session list, capped at 128 descendants; past the cap the read stays `partial` with the `≥` bound. The routed session's own history starts together with discovery (not after it), and page requests share a per-server queue capped at four in flight, with the root session first.
 
 `tokens.input` is uncached input, so the denominator adds `cache.read` and `cache.write` back. For each member the plugin uses the synced usage or, if unavailable, its server-reported usage from discovery. Missing usage is noted. The first request is usually 0%.
 
@@ -159,7 +162,7 @@ The server batches deltas at roughly 100 ms, and some providers flush whole chun
 
 A step with **no visible output at all** (reasoning tokens reported but nothing streamed) has no window to split. It keeps the full step duration, and the tooltip reports that count and its wait as **included** in the denominator, instead of pretending the wait was removed.
 
-The session average and run time are backfilled from the full assistant transcript: the messages already loaded in the client (about the last 20/40 on Desktop) are seeded immediately, and the older ones are then read page by page through `session.message.list` on the server's raw client — **without loading them into the chat view**. The read is limited to 10 pages of 200 messages; while older messages may still be missing (the read is in flight, truncated or failed), the run-time tooltip keeps a `≥` bound and the session-average tooltip says so, dropping both once complete. A failed read is retried up to three times with backoff (per session, for the rest of the plugin lifetime — switching tabs away and back does not re-arm the budget); after that the bound stays until the plugin is reloaded. When more than half of the accumulated time is estimated, the session average is marked `~` too.
+The session average and run time are backfilled from the full assistant transcript: the messages already loaded in the client (about the last 20/40 on Desktop) are seeded immediately, and the older ones are then read page by page through `session.message.list` on the server's raw client — **without loading them into the chat view**. The read is limited to 10 pages of 200 messages; while older messages may still be missing (the read is in flight, truncated or failed), the run-time tooltip keeps a `≥` bound and the session-average tooltip says so, dropping both once complete. A failed read is retried up to three times with backoff (per session, for the rest of the plugin lifetime — switching tabs away and back does not re-arm the budget); after that the bound stays until the plugin is reloaded. When more than half of the accumulated time is estimated, the session average is marked `~` too. Updates are scoped by session family: events in unrelated sessions do not rescan or recompute the visible family, and the header and panel share one family subscription and statistics derivation per routed root.
 
 A committed revert (`session.revert.committed`) discards the locally accumulated steps, run time and TTFT for that session and starts a fresh backfill: the removed messages no longer describe the transcript. A revert that happens while disconnected is reconciled the same way: only a complete backfill can prove a message is gone, and it then removes that message's steps, run intervals and TTFT samples (a partial or failed read keeps them and stays marked incomplete). Late or replayed deltas and tool settlements for finished steps are ignored for the current step, and descendant discovery drops members the server no longer returns while keeping newer live usage counters.
 
@@ -184,7 +187,7 @@ The session average (the second number) likewise counts only successfully comple
 - Failed attempts (including failures before an automatic retry) do not count toward the session average; errored / aborted assistant messages are skipped when reloading. If a step ultimately fails and never succeeds, it contributes nothing.
 - The tool part of run time caps a single tool at 30 minutes; background shells (`session.shell.*`) and compaction are not counted. Question-form waits are excluded live, and history skips `question` tool parts whole because form timestamps are not persisted. Permission prompts still count toward tool time (up to the cap): they happen after `tool.called` and there are no persisted timestamps to split them out.
 - Run-time history backfill can only see the `time.created` retained on the assistant message: retries overwrite the start time of the same message, so after a reload, failed attempts may be undercounted compared with live observation. If the plugin loads mid-step, the tooltip omits the first half until the step completes and is then filled in from the transcript. The rare old message without `time.streamed` falls back to `time.completed`, in which case model time includes tool execution.
-- The session cache targets 128 sessions. Mounted families, busy sessions and in-flight reads are protected from eviction, so the count can temporarily exceed 128. Evicted histories are rebuilt when revisited.
+- The session cache targets 128 sessions. Mounted families, busy sessions and in-flight reads are protected from eviction, so the count can temporarily exceed 128. Evicted histories are rebuilt when revisited. Live usage received before a session's parent link is known is kept in a bounded buffer (256 entries per server), and deleting a session releases its links, pending usage and affected family snapshots.
 - Panel and tooltip copy follows the app language (English/Chinese); the visible labels are language-neutral numbers and units.
 - Per-model breakdown depends on the model field on events and messages; steps without it are grouped as unknown. Tool events have no model, so their time is attributed to the requesting step — an approximation if models switch during a long tool call. Sessions using only one model show no breakdown.
 - Cache hit rate depends on server-reported cumulative session tokens; the segment is hidden when the model or platform does not return cache fields, and it cannot be attributed to individual models.
@@ -221,7 +224,7 @@ The session average (the second number) likewise counts only successfully comple
 - 分模型：一个会话用过多个模型后，会话平均、运行时间与 TTFT 的 tooltip 会按 `provider/model` 列出各自数值（最多 6 行，按 token、步数或运行时间排序）；缓存命中率是会话累计值，无法按模型拆分。
 - 每步结束：实时值切回上一轮平均值，并**一直保留**到下一次生成，颜色变淡；会话平均同时累计。
 - 切换会话或 tab 后统计不会丢失：事件由全局 tracker 按 `sessionID` 分桶记录，状态保存在插件内。
-- 点击徽标打开 **TPS 详情**。概览用六张卡片展示指标，实时 TPS 和上一轮平均各占一张，下方展示最近 60 步的趋势。**分模型**列出全部模型，**步历史**展示 token、生成时间、等待和估算标记，**图表**展示每步 TPS、运行时间构成和分模型 TTFT。
+- 点击徽标打开 **TPS 详情**。概览用六张卡片展示指标，实时 TPS 和上一轮平均各占一张，下方展示最近 60 步的趋势。**分模型**列出全部模型，**步历史**展示 token、生成时间、等待和估算标记，**图表**展示每步 TPS、运行时间构成和分模型 TTFT。图表虚线标为**逐步平均**（每步权重相同），与按生成时间加权的会话平均分开；长历史抽样按时间分桶保留最快/最慢步，峰值柱可见。
 - 点击**复制摘要**可复制当前会话统计，**导出**菜单可保存 Markdown 摘要或 CSV 步明细。面板跟随会话、应用主题和语言（中文 / English）切换。卡片根据可用宽度排成一至三列，窄面板自动将可折叠侧栏切换为横向导航。
 
 插件 id：`blinkspark-tps-meter`。测试于 OpenCode Desktop `2.2.5`。
@@ -282,6 +285,7 @@ npm install
 npm run build      # 生成 dist/gui-experimental.cjs
 npm run typecheck
 npm run verify     # 离线回归：指标、tracker 和 GUI 构建产物；先执行 build
+npm run benchmark  # 长会话抽样/并发基准（输出 JSON）
 npm run watch      # 监听构建，变更时重载本地 GUI
 ```
 
@@ -317,6 +321,7 @@ src/gui/detail.css           详情面板样式
 scripts/verify-metrics.mjs   离线回归：指标计算 + tracker + 历史分页（npm run verify）
 scripts/verify-gui.mjs       在 Solid 浏览器运行时中用模拟宿主测试 GUI 构建产物
 scripts/verify-pack.mjs      npm 发布包清单检查
+scripts/benchmark.mjs        长会话抽样与有限并发基准
 dist/gui-experimental.cjs    构建产物（GUI 部分必须是单个 CJS 文件）
 ```
 
@@ -327,6 +332,7 @@ dist/gui-experimental.cjs    构建产物（GUI 部分必须是单个 CJS 文件
 | 实时 TPS | `session.text.delta` / `session.reasoning.delta` 的字符数，2 秒滑动窗口 | 估算值，带 `~`；字符/token 比例从上一个完成的 step 自适应学习 |
 | 上一轮平均 | `session.step.ended.data.tokens` | `(output + reasoning) / 生成窗口`，排除 TTFT 与长等待 |
 | 本会话平均 | 客户端已加载的 assistant message + 从服务端静默拉取的更早历史（跳过出错 / 中止的）+ 观测到的 `session.step.ended` | `Σ(output + reasoning) / Σ生成窗口`，按 `assistantMessageID` 去重；失败 / 重试 attempt 不计入；有可见输出时长等待不计入分母（完全无可见输出的 step 保留整步耗时并注明） |
+| 逐步平均（图表虚线） | 同一批已计数 step，限于图表范围（概览近 60 步、图表页全部） | 每步速率的算术平均：100 tok/s 与 10 tok/s 平均为 55 tok/s（按生成时间加权的会话平均为 19 tok/s）；图表抽样不改变该值 |
 | 本会话运行时间 | 模型：`session.step.started → session.step.streamed`（缺失时退回 `ended/failed`）；工具：`session.tool.called → success/failed`，提问表单的 `form.created → form.replied/cancelled` 被剔除；历史回填用 `time.created → time.streamed` / `time.ran → time.completed`，并跳过 `question` 工具 | 模型与工具**分别累计**，合计取两者的**并集**；不含空闲、提问表单等待与重试退避；权限确认仍计入（单次工具 30 分钟封顶）；失败 / 中断轮次中实际跑过的时间计入 |
 | 首 token 延迟 | `session.step.started.data.started` → 首个 text / reasoning 事件 | **只认 text / reasoning 的 `started` / `delta`**；工具调用参数只用于生成窗口，不计入 TTFT；即使 `countReasoning: false` 也算；**失败 / 重试的 attempt 不计入** |
 | 缓存命中率 | 会话累计 `tokens` | `cache.read / (input + cache.read + cache.write)` |
@@ -334,7 +340,7 @@ dist/gui-experimental.cjs    构建产物（GUI 部分必须是单个 CJS 文件
 
 只有会话用过多个模型时才显示分模型行。没有模型数据的 step 归入 `unknown`（显示为“未知模型”）。工具事件不带模型，因此其运行时间归属发起调用的 step，即使工具在该 step 结束后才完成。
 
-**subagent 聚合**：统计按会话家族汇总。父会话包含全部后代（subagent）会话：steps（会话平均、图表、步数列表与 CSV 含 session 列）、运行时间区间（家族并集，并行 subagent 只算一次墙钟）、TTFT（以最近完成的 step 为准，平均求和）、实时 TPS（所有运行中成员共同贡献）与缓存 token（家族求和）。打开 subagent 会话时只看它自己的子树。历史回填通过按 parent 过滤的会话列表递归发现后代，上限 128 个；超出时保持 partial 与 `≥` 下界标记。
+**subagent 聚合**：统计按会话家族汇总。父会话包含全部后代（subagent）会话：steps（会话平均、图表、步数列表与 CSV 含 session 列）、运行时间区间（家族并集，并行 subagent 只算一次墙钟）、TTFT（以最近完成的 step 为准，平均求和）、实时 TPS（所有运行中成员共同贡献）与缓存 token（家族求和）。打开 subagent 会话时只看它自己的子树。历史回填通过按 parent 过滤的会话列表递归发现后代，上限 128 个；超出时保持 partial 与 `≥` 下界标记。当前会话自身历史与后代发现同时启动（不再等发现完成），分页请求进入每台服务器共享、最多 4 个在途的队列，当前会话优先。
 
 `tokens.input` 是非缓存输入，所以分母要把 `cache.read` 和 `cache.write` 加回来。每个会话优先使用客户端已同步的累计用量，未同步时使用服务端发现该会话时返回的用量；数据不全时会注明。首次请求通常是 0%。
 
@@ -348,7 +354,7 @@ dist/gui-experimental.cjs    构建产物（GUI 部分必须是单个 CJS 文件
 
 **完全无可见输出**（服务端报告了 reasoning token，但没有流式输出）的 step 没有可拆分的窗口：它保留整步耗时，tooltip 会注明这类 step 的数量，并说明其等待时间**包含在分母中**，不会假装已经剔除。
 
-会话平均和运行时间会从完整的 assistant 历史回填：先立即统计客户端已加载的消息（桌面端约最近 20/40 条），再通过服务端的原始 client 分页读取更早的消息（`session.message.list`），**不会把历史加载进聊天窗口**。读取上限为 10 页、每页 200 条；当更早的消息可能仍缺失时（正在补全、被截断或读取失败），运行时间会保留 `≥`，会话平均的悬停说明也会注明，补全完成后两者都去掉。失败后会自动退避重试，最多 3 次（按会话计算、插件存续期内有效，切走再切回不会重新计数）；之后只有重新加载插件才会再次读取。累计耗时中超过一半来自估算时，会话平均也会标 `~`。
+会话平均和运行时间会从完整的 assistant 历史回填：先立即统计客户端已加载的消息（桌面端约最近 20/40 条），再通过服务端的原始 client 分页读取更早的消息（`session.message.list`），**不会把历史加载进聊天窗口**。读取上限为 10 页、每页 200 条；当更早的消息可能仍缺失时（正在补全、被截断或读取失败），运行时间会保留 `≥`，会话平均的悬停说明也会注明，补全完成后两者都去掉。失败后会自动退避重试，最多 3 次（按会话计算、插件存续期内有效，切走再切回不会重新计数）；之后只有重新加载插件才会再次读取。累计耗时中超过一半来自估算时，会话平均也会标 `~`。更新按会话家族定向通知：无关会话的事件不会触发当前家族的历史重扫或统计重算，标题栏与详情面板共享同一份家族订阅和统计结果。
 
 提交回退（`session.revert.committed`）会使被移除消息对应的统计失效：该会话本地累计的 step、运行时间与 TTFT 会被清空，并重新读取历史回填。断线期间发生的回退同样会被核对：只有完整回填才能证明某条消息已被移除，并随之去掉它的 step、运行区间和 TTFT 样本（读取部分完成或失败时保留原记录并维持不完整提示）。已结束步骤迟到或重播的增量与工具结算不会再改写当前步骤；后代发现会移除服务端已不再返回的成员，同时保留更新的实时用量计数。
 
@@ -373,7 +379,7 @@ TTFT 主显示**上一轮**（最近一个**成功完成**且产出 text / reaso
 - 失败的 attempt（含自动重试前的失败）不计入会话平均；重新加载消息时出错 / 中止的 assistant message 也会跳过。若最终失败且从未成功，该 step 不贡献统计。
 - 运行时间的工具部分对单次工具封顶 30 分钟；后台 shell（`session.shell.*`）和 compaction 不计入。提问表单等待在实时路径上剔除；历史没有表单时间戳，回填时整段跳过 `question` 工具。权限确认发生在 `tool.called` 之后，仍计入工具时间（最多 30 分钟），且没有持久化时间戳可供拆分。
 - 运行时间的历史回填只能看到 assistant message 最终保留的 `time.created`：重试会覆盖同一 message 的起始时间，所以重新加载后可能比实时观测少算失败 attempt；插件在 step 中途加载时，该 step 完成前悬停不会包含前半段，完成后会由历史消息补齐。极少数没有 `time.streamed` 的旧消息会退回 `time.completed`，此时模型调用时间会包含工具执行时间。
-- 会话缓存目标为 128 个。已挂载视图的会话及其后代、忙碌会话和正在回填的会话不会被淘汰，因此总数可暂时超过 128。重新打开已淘汰的会话时会重读历史。
+- 会话缓存目标为 128 个。已挂载视图的会话及其后代、忙碌会话和正在回填的会话不会被淘汰，因此总数可暂时超过 128。重新打开已淘汰的会话时会重读历史。父子关系登记前到达的实时用量暂存在每台服务器有界缓冲区（256 条）中；删除会话时会释放其关系、暂存用量和受影响的家族快照。
 - 面板与提示文案跟随应用语言（English/中文）；可见标签是语言无关的数字与单位。
 - 分模型统计依赖事件与消息里的 model 字段，缺失时归入“未知模型”；工具事件不带模型，其耗时归属发起调用的 step——长时间工具调用期间切换模型时会是近似值。只用一个模型的会话不显示分模型明细。
 - 缓存命中率依赖服务端上报的会话累计 token；模型或平台不返回 cache 字段时该段不显示，且无法按模型拆分。
