@@ -33,6 +33,7 @@ README.md
 assets/icon.svg
 dist/gui-experimental.cjs
 package.json
+src/tui.tsx
 src/gui.tsx
 src/gui/badge.css
 src/gui/badge.tsx
@@ -142,7 +143,7 @@ npm view @blinkspark/opencode-tps-plugin version --registry=https://registry.npm
 opencode plugin add @blinkspark/opencode-tps-plugin
 ```
 
-检查插件状态（`features` 应包含 `server` 与 `gui`）：
+检查插件状态（`features` 应包含 `server`、`gui` 与 `tui`）：
 
 ```bash
 opencode api plugin.list
@@ -155,6 +156,11 @@ opencode api plugin.gui --param id=blinkspark-tps-meter
 - 会话标题栏出现 `tok/s`
 - 结束后保留上一轮平均；等待首 token 或工具执行时标题栏回退值变淡
 - 打开详情面板，等待首 token 时计时变化，无实时输出时显示 `—`
+
+在 OpenCode TUI 中确认：
+
+- 提示栏显示 TPS、会话平均、运行时间、TTFT 和缓存命中率
+- `/tps` 能打开详情面板，显示模型统计和最近步骤
 
 ## 6. 版本迭代
 

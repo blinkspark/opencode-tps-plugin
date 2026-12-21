@@ -10,7 +10,14 @@
 
 ## Overview
 
-Live, previous-step and session-average tokens per second, session run time, first-token latency and cache hit rate in the OpenCode Desktop **session header**, with per-model breakdowns in the tooltips.
+Live, previous-step and session-average tokens per second, session run time, first-token latency and cache hit rate in the OpenCode Desktop **session header** and TUI **prompt footer**, with per-model breakdowns in details.
+
+### TUI support
+
+- The prompt footer shows live or previous-step TPS, session-average TPS, run time, TTFT and cache hit rate.
+- Run `/tps` or choose **TPS: Open details** from the command palette for a panel with model stats and recent steps.
+- The TUI uses the same event tracker and full-history backfill as Desktop. Subagent descendants are included by default.
+- TUI options are configured in the plugin entry: `countReasoning`, `includeSubagents`, `liveWindowMs` (`1000`, `2000`, `3000` or `5000`) and `longWaitMs` (`5000`, `10000`, `15000` or `30000`). Desktop's native settings page remains available for its GUI preferences.
 
 Five segments, one row:
 
@@ -28,7 +35,7 @@ Five segments, one row:
 | TTFT | `TTFT 0.9s` | Time to first token; counts up live while waiting (`TTFT 1.2s…`). |
 | Cache | `87%` | Cumulative input cache hit rate of the current session. |
 
-- Hover: the merged segment shows current / previous details and their models; the session-average segment shows counted tokens, duration, steps, long waits and estimate notes; the run-time segment splits model calls, tool calls and the total; TTFT and cache show their own details.
+- Desktop hover: the merged segment shows current / previous details and their models; the session-average segment shows counted tokens, duration, steps, long waits and estimate notes; the run-time segment splits model calls, tool calls and the total; TTFT and cache show their own details.
 - Per model: once a session uses more than one model, the session-average, run-time and TTFT tooltips add a breakdown by `provider/model` (up to 6 rows, sorted by tokens, steps or run time). Cache hit rate is session-cumulative and cannot be split per model.
 - End of each step: the live value switches to the previous-step average and **stays** until the next generation, dimmed; the session average keeps accumulating.
 - Stats survive session or tab switches: the global tracker buckets events by `sessionID` and keeps its state inside the plugin.
@@ -55,11 +62,29 @@ Or add the package to the global `~/.config/opencode/opencode.jsonc`:
 }
 ```
 
-OpenCode Desktop only loads GUI plugins from the global `opencode.json(c)`.
+OpenCode Desktop loads GUI plugins from the global or active project `opencode.json(c)`. The TUI part loads from the active plugin list; for a TUI-only setup or a remote server, it can also be added to `cli.json`.
+
+For a TUI-only setup or a remote server, add the package and options to the global `cli.json`:
+
+```json
+{
+  "plugins": [
+    {
+      "package": "@blinkspark/opencode-tps-plugin",
+      "options": {
+        "countReasoning": true,
+        "includeSubagents": true,
+        "liveWindowMs": 2000,
+        "longWaitMs": 10000
+      }
+    }
+  ]
+}
+```
 
 ## Options
 
-Most preferences are available in the native **Settings → TPS statistics** page and persist across restarts. The JSON option below remains the fallback when the reasoning setting is set to “Follow configuration”:
+Desktop preferences are available in the native **Settings → TPS statistics** page and persist across restarts. TUI preferences use plugin options; the JSON values below also provide the reasoning fallback when Desktop is set to “Follow configuration”:
 
 To change that fallback, replace the entry with the object form:
 
@@ -78,9 +103,12 @@ To change that fallback, replace the entry with the object form:
 
 | Option | Default | Notes |
 | --- | --- | --- |
-| `countReasoning` | `true` | Whether reasoning tokens count toward TPS and totals. When off, reasoning stream deltas are excluded from TPS, but TTFT still treats a reasoning event as the first token. The settings page can override this later without discarding retained measurements. |
+| `countReasoning` | `true` | Whether reasoning tokens count toward TPS and totals. When off, reasoning stream deltas are excluded from TPS, but TTFT still treats a reasoning event as the first token. Desktop settings can override this without discarding retained measurements. |
+| `includeSubagents` | `true` | TUI option for aggregating descendant sessions into the parent. Desktop uses its native settings value. |
+| `liveWindowMs` | `2000` | TUI option: live TPS window; accepted values are `1000`, `2000`, `3000` and `5000`. |
+| `longWaitMs` | `10000` | TUI option: wait threshold used to mark TTFT as approximate; accepted values are `5000`, `10000`, `15000` and `30000`. |
 
-Settings groups: statistics (reasoning, subagent aggregation, live window, long-wait threshold), display (header density, live pulse, estimate markers, default chart range/type), and history (automatic backfill, messages per session, requests per server). The palette commands are **TPS: Open details**, **TPS: Copy summary** and **TPS: Open settings**; details are also available from the side-panel `+` menu.
+Settings groups: statistics (reasoning, subagent aggregation, live window, long-wait threshold), display (header density, live pulse, estimate markers, default chart range/type), and history (automatic backfill, messages per session, requests per server). Desktop's palette commands are **TPS: Open details**, **TPS: Copy summary** and **TPS: Open settings**; details are also available from the side-panel `+` menu. In the TUI, **TPS: Open details** and `/tps` open the statistics panel.
 
 ## Local Development
 
@@ -120,6 +148,7 @@ The GUI part is bundled into a single CJS file; the rest is a normal OpenCode pl
 
 ```text
 src/index.ts                 server side (Plugin.define, id: blinkspark-tps-meter)
+src/tui.tsx                  TUI entry: prompt-footer stats, detail panel and /tps command
 src/gui.tsx                  GUI entry: stores, panel/header slots, settings, commands and menu
 src/gui/badge.tsx            view: five segments, merge logic, tooltips
 src/gui/dashboard.tsx        metric cards, shared interactive charts and empty states
@@ -203,8 +232,7 @@ The session average (the second number) likewise counts only successfully comple
 - Per-model breakdown depends on the model field on events and messages; steps without it are grouped as unknown. Tool events have no model, so their time is attributed to the requesting step — an approximation if models switch during a long tool call. Sessions using only one model show no breakdown.
 - Cache hit rate depends on server-reported cumulative session tokens; the segment is hidden when the model or platform does not return cache fields, and it cannot be attributed to individual models.
 - Subagent aggregation discovers at most 128 descendant sessions during history backfill (live events are not capped); beyond that the totals keep the `≥` / partial-history note. A committed revert of the parent clears only the parent's own bucket; descendant sessions keep their statistics.
-- Only works in OpenCode Desktop; the TUI does not load the GUI part.
-- The GUI plugin API is experimental (`gui-experimental`); the plugin targets the Desktop `2.2.5` API (dependency pinned to `2.2.5`) and may need updates after a major OpenCode upgrade.
+- The Desktop header, settings page and details use the experimental GUI plugin API (`gui-experimental`) and target Desktop `2.2.5`. The TUI part targets the OpenCode `2.2.5` TUI plugin API. A major OpenCode upgrade may require adapting either entrypoint.
 - With a remote server, clock skew between client and server affects live estimates (final values are unaffected).
 
 ---
@@ -213,7 +241,14 @@ The session average (the second number) likewise counts only successfully comple
 
 ## 简介
 
-在 OpenCode Desktop 的**会话标题栏**显示实时 / 上一轮 / 本会话平均 tokens per second、本会话运行时间、首 token 延迟和缓存命中率，并在悬停信息里按模型拆分统计。
+在 OpenCode Desktop 的**会话标题栏**和 TUI 的**提示栏**显示实时 / 上一轮 / 本会话平均 tokens per second、本会话运行时间、首 token 延迟和缓存命中率；详情中按模型拆分统计。
+
+### TUI 支持
+
+- 提示栏显示实时或上一轮 TPS、本会话平均 TPS、运行时间、TTFT 和缓存命中率。
+- 输入 `/tps`，或在命令面板选择 **TPS: Open details**，打开包含模型统计和最近步骤的详情面板。
+- TUI 与 Desktop 共用事件 tracker 和完整历史回填；默认聚合 subagent 后代会话。
+- TUI 可在插件配置项中设置 `countReasoning`、`includeSubagents`、`liveWindowMs`（`1000`、`2000`、`3000` 或 `5000`）和 `longWaitMs`（`5000`、`10000`、`15000` 或 `30000`）。Desktop 的 GUI 偏好仍可在原生设置页中配置。
 
 五段，单行：
 
@@ -231,7 +266,7 @@ The session average (the second number) likewise counts only successfully comple
 | TTFT | `TTFT 0.9s` | 首 token 延迟；等待首 token 时实时累加（`TTFT 1.2s…`） |
 | 缓存 | `87%` | 当前会话累计的输入缓存命中率 |
 
-- 悬停：合并段显示本轮 / 上一轮明细及其模型；会话平均段显示已统计 token、耗时、步数、长等待与估算说明；运行时间段分开显示模型调用、工具调用与合计；TTFT / 缓存段显示各自明细。
+- Desktop 悬停：合并段显示本轮 / 上一轮明细及其模型；会话平均段显示已统计 token、耗时、步数、长等待与估算说明；运行时间段分开显示模型调用、工具调用与合计；TTFT / 缓存段显示各自明细。
 - 分模型：一个会话用过多个模型后，会话平均、运行时间与 TTFT 的 tooltip 会按 `provider/model` 列出各自数值（最多 6 行，按 token、步数或运行时间排序）；缓存命中率是会话累计值，无法按模型拆分。
 - 每步结束：实时值切回上一轮平均值，并**一直保留**到下一次生成，颜色变淡；会话平均同时累计。
 - 切换会话或 tab 后统计不会丢失：事件由全局 tracker 按 `sessionID` 分桶记录，状态保存在插件内。
@@ -258,11 +293,29 @@ opencode plugin add @blinkspark/opencode-tps-plugin
 }
 ```
 
-OpenCode Desktop 只从全局 `opencode.json(c)` 加载 GUI 插件。
+OpenCode Desktop 从全局或当前项目的 `opencode.json(c)` 加载 GUI 插件。TUI 部分从当前插件列表加载；仅用于 TUI 或连接远程 server 时，也可加入 `cli.json`。
+
+仅用于 TUI 或连接远程 server 时，可把插件和选项加入全局 `cli.json`：
+
+```json
+{
+  "plugins": [
+    {
+      "package": "@blinkspark/opencode-tps-plugin",
+      "options": {
+        "countReasoning": true,
+        "includeSubagents": true,
+        "liveWindowMs": 2000,
+        "longWaitMs": 10000
+      }
+    }
+  ]
+}
+```
 
 ## 配置项
 
-大部分偏好位于原生 **设置 → TPS 统计** 页面，并会持久保存。推理设置选择“跟随配置”时，下面的 JSON 选项仍是回退值：
+Desktop 偏好可在原生 **设置 → TPS 统计**页面中持久保存。TUI 偏好通过插件选项设置；下方 JSON 值也会在 Desktop 推理设置为“跟随配置”时作为回退值：
 
 需要改回退值时，把插件条目换成对象形式：
 
@@ -281,9 +334,12 @@ OpenCode Desktop 只从全局 `opencode.json(c)` 加载 GUI 插件。
 
 | 选项 | 默认 | 说明 |
 | --- | --- | --- |
-| `countReasoning` | `true` | 是否把 reasoning tokens 计入 TPS 与总量；关闭时 reasoning 流式增量不计入 TPS，但 TTFT 仍把 reasoning 事件视作首个 token。设置页可随时覆盖，且保留原始测量数据 |
+| `countReasoning` | `true` | 是否把 reasoning tokens 计入 TPS 与总量；关闭时 reasoning 流式增量不计入 TPS，但 TTFT 仍把 reasoning 事件视作首个 token。Desktop 设置可覆盖，且保留原始测量数据 |
+| `includeSubagents` | `true` | TUI 选项：是否把后代会话聚合到父会话；Desktop 使用原生设置值 |
+| `liveWindowMs` | `2000` | TUI 选项：实时 TPS 窗口；可选 `1000`、`2000`、`3000`、`5000` |
+| `longWaitMs` | `10000` | TUI 选项：将 TTFT 标记为估算值的等待阈值；可选 `5000`、`10000`、`15000`、`30000` |
 
-设置分为统计（推理、子代理聚合、实时窗口、长等待阈值）、显示（标题栏密度、呼吸指示灯、估算标记、默认图表范围/类型）和历史（自动补全、每会话上限、每服务器请求数）。命令面板提供 **TPS：打开详情**、**TPS：复制摘要** 和 **TPS：打开设置**；侧栏 `+` 菜单也可打开详情。
+设置分为统计（推理、子代理聚合、实时窗口、长等待阈值）、显示（标题栏密度、呼吸指示灯、估算标记、默认图表范围/类型）和历史（自动补全、每会话上限、每服务器请求数）。Desktop 命令面板提供 **TPS：打开详情**、**TPS：复制摘要** 和 **TPS：打开设置**；侧栏 `+` 菜单也可打开详情。TUI 可用 **TPS: Open details** 或 `/tps` 打开统计面板。
 
 ## 本地开发
 
@@ -323,6 +379,7 @@ GUI 部分会打包成单个 CJS 文件，其余部分按普通 OpenCode 插件�
 
 ```text
 src/index.ts                 服务端（Plugin.define，id: blinkspark-tps-meter）
+src/tui.tsx                  TUI 入口：提示栏统计、详情面板与 /tps 命令
 src/gui.tsx                  GUI 入口：Store、面板/标题栏槽位、设置、命令与菜单
 src/gui/badge.tsx            视图：五段、合并逻辑、悬停提示
 src/gui/dashboard.tsx        指标卡片、共用交互图表及空状态
@@ -406,8 +463,7 @@ TTFT 主显示**上一轮**（最近一个**成功完成**且产出 text / reaso
 - 分模型统计依赖事件与消息里的 model 字段，缺失时归入“未知模型”；工具事件不带模型，其耗时归属发起调用的 step——长时间工具调用期间切换模型时会是近似值。只用一个模型的会话不显示分模型明细。
 - 缓存命中率依赖服务端上报的会话累计 token；模型或平台不返回 cache 字段时该段不显示，且无法按模型拆分。
 - subagent 聚合的历史回填最多发现 128 个后代会话（实时事件不限）；超出时统计保留 `≥` / 部分历史提示。父会话提交回退只清除父会话自己的桶，后代会话的统计保留。
-- 只作用于 OpenCode Desktop；TUI 不加载 GUI 部分。
-- GUI 插件 API 目前是实验性的（`gui-experimental`），插件按 Desktop `2.2.5` 的 API 开发（依赖锁定 `2.2.5`），OpenCode 大版本升级后可能需要适配。
+- Desktop 标题栏、设置和详情使用实验性的 GUI 插件 API（`gui-experimental`），目标版本为 Desktop `2.2.5`；TUI 部分目标版本为 OpenCode `2.2.5` 的 TUI 插件 API。OpenCode 大版本升级后可能需要分别适配入口。
 - 远程 server 场景下，客户端与服务器时钟偏差会影响实时估算（最终值不受影响）。
 
 ## License

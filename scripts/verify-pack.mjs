@@ -5,7 +5,7 @@ process.stdin.setEncoding("utf8")
 for await (const chunk of process.stdin) json += chunk
 const [pkg] = JSON.parse(json)
 const paths = new Set(pkg.files.map((file) => file.path))
-for (const entry of ["dist/gui-experimental.cjs", "src/index.ts"]) {
+for (const entry of ["dist/gui-experimental.cjs", "src/index.ts", "src/tui.tsx"]) {
   assert.ok(paths.has(entry), `Missing entrypoint: ${entry}`)
 }
 for (const path of paths) {

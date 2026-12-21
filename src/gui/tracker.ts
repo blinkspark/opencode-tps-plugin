@@ -1,5 +1,6 @@
 import { batch, createRoot, createSignal, getOwner, runWithOwner, untrack, type Owner, type Setter } from "solid-js"
-import type { MountedSession } from "@opencode/plugin/gui"
+import type { OpenCodeClient } from "@opencode/client/promise"
+import type { Data } from "@opencode/plugin/tui/context"
 import { MAX_DESCENDANTS, abortBackfill, aggregateHistoryStatus, disposeBackfills, fetchDescendantIDs, type BackfillResult, type HistoryFailureReason, type HistoryStatus } from "./history"
 import {
   DEFAULT_CHARS_PER_TOKEN,
@@ -28,8 +29,6 @@ import {
   type TokenUsageLike,
   unionRunInfos,
 } from "./metrics"
-
-type Data = MountedSession["server"]["data"]
 
 export interface TtftInfo {
   ms: number
@@ -588,7 +587,7 @@ function registerParent(serverID: string, childID: string, parentID: string) {
 export async function discoverFamily(
   serverID: string,
   rootID: string,
-  client: () => MountedSession["server"]["client"],
+  client: () => OpenCodeClient,
   signal: AbortSignal,
   onResult?: (result: BackfillResult, reason?: HistoryFailureReason) => void,
 ): Promise<BackfillResult> {

@@ -1,7 +1,7 @@
 {
   "name": "@blinkspark/opencode-tps-plugin",
   "version": "0.2.0",
-  "description": "Shows live TPS, previous-step and session averages backfilled from full history, per-model breakdowns, model/tool run time, TTFT and cache hit rate in the OpenCode Desktop session header, aggregating subagent descendants into their parent session.",
+  "description": "Shows live and session-average TPS, run time, TTFT and cache hit rate in OpenCode Desktop and TUI, with per-model stats and subagent aggregation.",
   "type": "module",
   "license": "MIT",
   "author": "BlinkSpark",
@@ -20,10 +20,12 @@
     "tokens",
     "ttft",
     "cache",
-    "desktop"
+    "desktop",
+    "tui"
   ],
   "exports": {
     ".": "./src/index.ts",
+    "./tui": "./src/tui.tsx",
     "./gui-experimental": "./dist/gui-experimental.cjs"
   },
   "files": [
@@ -46,8 +48,15 @@
   "dependencies": {
     "@opencode/plugin": "2.2.5"
   },
+  "peerDependencies": {
+    "@opentui/core": ">=0.8.0",
+    "@opentui/solid": ">=0.8.0",
+    "solid-js": ">=1.9.0"
+  },
   "devDependencies": {
     "@opencode/client": "2.2.5",
+    "@opentui/core": "0.8.0",
+    "@opentui/solid": "0.8.0",
     "@types/node": "^24.12.0",
     "happy-dom": "^21.0.4",
     "solid-js": "^1.9.18",
