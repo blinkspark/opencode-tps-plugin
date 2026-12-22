@@ -1,6 +1,6 @@
 {
   "name": "@blinkspark/opencode-tps-plugin",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Shows live and session-average TPS, run time, TTFT and cache hit rate in OpenCode Desktop and TUI, with per-model stats and subagent aggregation.",
   "type": "module",
   "license": "MIT",
