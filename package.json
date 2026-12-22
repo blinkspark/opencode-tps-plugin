@@ -26,11 +26,11 @@
   "exports": {
     ".": "./src/index.ts",
     "./tui": "./src/tui.tsx",
-    "./gui-experimental": "./dist/gui-experimental.cjs"
+    "./gui-experimental": "./gui/plugin.toml"
   },
   "files": [
     "src",
-    "dist",
+    "gui",
     "assets"
   ],
   "publishConfig": {
@@ -38,15 +38,14 @@
     "access": "public"
   },
   "scripts": {
-    "build": "vite build",
-    "watch": "vite build --watch",
-    "typecheck": "tsc --noEmit",
-    "verify": "node --experimental-strip-types scripts/verify-metrics.mjs && node --conditions=browser scripts/verify-gui.mjs",
+    "typecheck": "tsc --noEmit && tsc -p gui --noEmit",
+    "verify": "node --experimental-strip-types scripts/verify-metrics.mjs && node --experimental-strip-types scripts/verify-gui.mjs",
+    "verify:pack": "npm pack --dry-run --json | node scripts/verify-pack.mjs",
     "benchmark": "node --experimental-strip-types scripts/benchmark.mjs",
-    "prepublishOnly": "npm run build && npm run typecheck && npm run verify && git diff --exit-code -- dist/gui-experimental.cjs"
+    "prepublishOnly": "npm run typecheck && npm run verify && npm run verify:pack"
   },
   "dependencies": {
-    "@opencode/plugin": "2.2.5"
+    "@opencode/plugin": "2.6.6"
   },
   "peerDependencies": {
     "@opentui/core": ">=0.8.0",
@@ -54,14 +53,11 @@
     "solid-js": ">=1.9.0"
   },
   "devDependencies": {
-    "@opencode/client": "2.2.5",
+    "@opencode/client": "2.6.6",
     "@opentui/core": "0.8.0",
     "@opentui/solid": "0.8.0",
     "@types/node": "^24.12.0",
-    "happy-dom": "^21.0.4",
     "solid-js": "^1.9.18",
-    "typescript": "^5.9.3",
-    "vite": "^7.3.7",
-    "vite-plugin-solid": "^2.11.15"
+    "typescript": "^5.9.3"
   }
 }

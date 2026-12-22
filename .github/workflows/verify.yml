@@ -29,12 +29,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run typecheck
-      - run: npm run build
       - run: npm run verify
       - run: npm run benchmark
       # The tarball must ship the entrypoints and nothing dev-only.
       - name: assert pack contents
-        run: |
-          npm pack --dry-run --json | node scripts/verify-pack.mjs
-      # The GUI bundle is committed; fail if a rebuild would change it.
-      - run: git diff --exit-code -- dist/gui-experimental.cjs
+        run: npm run verify:pack

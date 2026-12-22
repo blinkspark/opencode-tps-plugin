@@ -3,18 +3,11 @@
 //
 //   npm run verify
 //
-// Needs Node >= 22.6 (type stripping). The tracker half copies the two source
-// files into a gitignored `.verify/` directory at the repo root, so its
-// extensionless "./metrics" import can be rewritten to "./metrics.ts" for the
-// Node loader (type stripping is refused under node_modules).
+// Needs Node >= 22.6 for type stripping.
 
 import assert from "node:assert/strict"
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { dirname, join } from "node:path"
-import { fileURLToPath, pathToFileURL } from "node:url"
+import { readFileSync } from "node:fs"
 
-const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)))
-const metricsPath = join(repoRoot, "src/gui/metrics.ts")
 const {
   LONG_WAIT_MS,
   TOOL_RUN_CAP_MS,
@@ -59,8 +52,11 @@ const {
   trackOf,
   uiLangFromLocale,
   unionRunInfos,
-} = await import(pathToFileURL(metricsPath).href)
-const { guiCatalog } = await import(pathToFileURL(join(repoRoot, "src/gui/i18n.ts")).href)
+} = await import("../gui/core/metrics.ts")
+const guiCatalog = {
+  en: JSON.parse(readFileSync(new URL("../gui/locales/en.json", import.meta.url))),
+  "zh-CN": JSON.parse(readFileSync(new URL("../gui/locales/zh.json", import.meta.url))),
+}
 
 // ---- 1. A real 108s step from ses_e36ed12f9ffdpQuH27... -------------------
 // step.started.data.started = 1794375032216
@@ -329,28 +325,11 @@ assert.equal(formatSeconds(9_999), "10s", "9.999s must not render as 10.0s")
 assert.equal(formatDuration(9_999), "10s")
 
 // ---- 7. Tracker: TTFT and run-time event simulation ------------------------
-// Node refuses type stripping under node_modules, so the copies live in a
-// gitignored `.verify/` directory at the repo root.
-const trackerDir = join(repoRoot, ".verify")
-mkdirSync(trackerDir, { recursive: true })
-writeFileSync(join(trackerDir, "metrics.ts"), readFileSync(metricsPath, "utf8"))
-writeFileSync(
-  join(trackerDir, "tracker.ts"),
-  readFileSync(join(repoRoot, "src/gui/tracker.ts"), "utf8")
-    .replace('from "./metrics"', 'from "./metrics.ts"')
-    .replace('from "./history"', 'from "./history.ts"'),
-)
-writeFileSync(join(trackerDir, "history.ts"), readFileSync(join(repoRoot, "src/gui/history.ts"), "utf8"))
-writeFileSync(join(trackerDir, "filters.ts"), readFileSync(join(repoRoot, "src/gui/filters.ts"), "utf8")
-  .replace('from "./metrics"', 'from "./metrics.ts"'))
-writeFileSync(join(trackerDir, "seed.ts"), readFileSync(join(repoRoot, "src/gui/seed.ts"), "utf8")
-  .replace('from "./tracker"', 'from "./tracker.ts"'))
-const { seedTranscript } = await import(pathToFileURL(join(trackerDir, "seed.ts")).href)
-
-const tracker = await import(pathToFileURL(join(trackerDir, "tracker.ts")).href)
-const history = await import(pathToFileURL(join(trackerDir, "history.ts")).href)
-const filters = await import(pathToFileURL(join(trackerDir, "filters.ts")).href)
-const preferences = await import(pathToFileURL(join(repoRoot, "src/gui/preferences.ts")).href)
+const { seedTranscript } = await import("../gui/core/seed.ts")
+const tracker = await import("../gui/core/tracker.ts")
+const history = await import("../gui/core/history.ts")
+const filters = await import("../gui/core/filters.ts")
+const preferences = await import("../gui/preferences.ts")
 
 const handlers = new Map()
 const data = {
@@ -1364,20 +1343,29 @@ assert.equal(
 assert.equal(totalsOf(tracker.snapshot("srv", fullSES.sessionID).entries.values()).steps, 2)
 
 let cappedPages = 0
+let cappedMessages = 0
+let cappedHistoryResult
 const cappedClient = {
   message: {
-    async list() {
+    async list({ limit, type }) {
+      assert.equal(limit, 200)
+      assert.equal(type, "assistant")
       cappedPages += 1
-      return { data: [], cursor: { next: `c${cappedPages}` } }
+      return { data: Array.from({ length: limit }, (_, index) => ({ type, id: `${cappedPages}/${index}` })), cursor: { next: `c${cappedPages}` } }
     },
   },
 }
+const seedCapped = (messages) => { cappedMessages += messages.length }
 assert.equal(
-  await history.fetchHistory(cappedClient, "ses_capped_history", () => {}),
+  await history.fetchHistory(cappedClient, "ses_capped_history", seedCapped, undefined, {
+    onResult: (result) => { cappedHistoryResult = result },
+  }),
   "partial",
-  "an endless cursor is bounded",
+  "more history past the default cap is marked partial",
 )
-assert.equal(cappedPages, history.MAX_HISTORY_PAGES)
+assert.equal(cappedPages, 10)
+assert.equal(cappedMessages, 2_000)
+assert.equal(cappedHistoryResult.reason, "history-limit")
 
 // A cursor that does not advance must stop immediately instead of reading the
 // same page ten times.
@@ -1514,6 +1502,26 @@ for (let index = 0; index < 40; index++) {
 assert.equal(tracker.snapshot("srv", "ses_many_0").running, true, "busy sessions are never evicted")
 assert.equal(tracker.snapshot("srv", "ses_many_39").running, true)
 
+// The footer and details can hold the same idle family independently.
+const pinned = ["ses_pinned_root", "ses_pinned_child"]
+for (const id of pinned) tracker.seedStep("srv", id, id, 10, lruAt, lruAt + 1_000)
+const releaseFooter = tracker.retainFamily("srv", pinned)
+const releaseDetails = tracker.retainFamily("srv", pinned)
+releaseDetails()
+for (let index = 0; index < 140; index++) {
+  tracker.seedStep("srv", `ses_pressure_${index}`, `pressure_${index}`, 10, lruAt, lruAt + 1_000)
+}
+for (const id of pinned) {
+  assert.equal(tracker.snapshot("srv", id).entries.size, 1, "mounted family members survive cache pressure")
+}
+releaseFooter()
+for (let index = 140; index < 280; index++) {
+  tracker.seedStep("srv", `ses_pressure_${index}`, `pressure_${index}`, 10, lruAt, lruAt + 1_000)
+}
+for (const id of pinned) {
+  assert.equal(tracker.snapshot("srv", id).entries.size, 0, "unmounted family members become evictable")
+}
+
 let onceRuns = 0
 const first = history.backfillOnce("srv:ses_once", async () => {
   onceRuns += 1
@@ -1578,17 +1586,21 @@ tracker.attach(data, "srv")
 assert.ok(handlers.size > 0, "the same data can be attached again after dispose")
 
 // Scoped notifications: an unrelated session's deltas must not touch this
-// root's version, while a descendant's delta must.
+// root's view, while a descendant's delta must.
 emit("session.created", 9_000_000, { sessionID: "ses_scoped_child", parentID: "ses_scoped_root" })
-const scopedBefore = tracker.versionFor("srv", "ses_scoped_root")
+const scoped = []
+const unsubscribe = tracker.subscribe("srv", "ses_scoped_root", (membership) => scoped.push(membership))
 emit("session.text.delta", 9_000_100, {
   sessionID: "ses_unrelated", assistantMessageID: "other-msg", delta: "abcd", started: 9_000_100, model: MODEL_A,
 })
-assert.equal(tracker.versionFor("srv", "ses_scoped_root"), scopedBefore, "unrelated deltas do not bump this root")
+assert.deepEqual(scoped, [], "unrelated deltas do not notify this root")
 emit("session.step.started", 9_000_200, {
   sessionID: "ses_scoped_child", assistantMessageID: "child-msg", started: 9_000_200, model: MODEL_A,
 })
-assert.ok(tracker.versionFor("srv", "ses_scoped_root") > scopedBefore, "a descendant event bumps its root")
+assert.deepEqual(scoped, [false], "a descendant event notifies its root")
+unsubscribe()
+tracker.setHistory("srv", "ses_scoped_child", "idle", "network")
+assert.deepEqual(scoped, [false], "disposing the view withdraws its subscription")
 
 // Live usage arriving before any parent link stays buffered but bounded.
 for (let index = 0; index < 300; index++) {
@@ -1614,7 +1626,6 @@ assert.ok(handlers2.size > 0, "reconnect data object registers its handlers")
 tracker.dispose()
 assert.equal(handlers.size, 0)
 assert.equal(handlers2.size, 0)
-rmSync(trackerDir, { recursive: true, force: true })
 console.log("tracker TTFT, run-time, per-model and history assertions passed.")
 
 // ---- 10. Details-panel derivations: series, model rows, CSV, summary -------

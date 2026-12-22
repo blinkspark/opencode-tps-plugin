@@ -16,7 +16,7 @@ Live, previous-step and session-average tokens per second, session run time, fir
 
 - The prompt footer shows live or previous-step TPS, session-average TPS, run time, TTFT and cache hit rate.
 - Run `/tps` or choose **TPS: Open details** from the command palette for a panel with model stats and recent steps.
-- The TUI uses the same event tracker and full-history backfill as Desktop. Subagent descendants are included by default.
+- The TUI shares Desktop's event tracker and pages through up to **2,000 assistant messages per session** (10 pages of up to 200). Subagent descendants are included by default. The footer and `/tps` show `partial` when the limit leaves more history unread, and `failed` if the read fails; both mean the totals can be incomplete.
 - TUI options are configured in the plugin entry: `countReasoning`, `includeSubagents`, `liveWindowMs` (`1000`, `2000`, `3000` or `5000`) and `longWaitMs` (`5000`, `10000`, `15000` or `30000`). Desktop's native settings page remains available for its GUI preferences.
 
 Five segments, one row:
@@ -44,7 +44,7 @@ Five segments, one row:
 - **Copy summary** copies the current session summary. **Export** saves it as Markdown, the full step history as CSV, or the filtered steps as CSV, JSON or a Markdown table. Commands in the palette and the side-panel `+` menu can open details or copy a summary without opening the panel first. The panel follows the session, app theme and language (English/Chinese). Cards use one to three columns; narrow panels replace the collapsible sidebar with a horizontal navigation bar.
 - **Settings**: OpenCode **Settings → TPS statistics** stores statistics, display and history preferences. Metric changes reproject retained measurements instead of clearing the session, and each session remembers its page, chart range/type and filters.
 
-Plugin id: `blinkspark-tps-meter`. Tested on OpenCode Desktop `2.2.5`.
+Plugin id: `blinkspark-tps-meter`. Targets OpenCode Desktop **2.6.6** (GUI contract **1.22**) and the OpenCode **2.6.6** TUI API.
 
 ## Install
 
@@ -62,7 +62,7 @@ Or add the package to the global `~/.config/opencode/opencode.jsonc`:
 }
 ```
 
-OpenCode Desktop loads GUI plugins from the global or active project `opencode.json(c)`. The TUI part loads from the active plugin list; for a TUI-only setup or a remote server, it can also be added to `cli.json`.
+OpenCode Desktop loads GUI plugins from the global or active project `opencode.json(c)`. Enable this plugin under **Settings → Extensions → Plugins** when prompted. The GUI requests `workspace-write` for the native Save As dialog used by **Export**. The TUI part loads from the active plugin list; for a TUI-only setup or a remote server, it can also be added to `cli.json`.
 
 For a TUI-only setup or a remote server, add the package and options to the global `cli.json`:
 
@@ -124,12 +124,13 @@ Use a current Node.js 22 or 24 release and npm:
 
 ```bash
 npm install
-npm run build      # writes dist/gui-experimental.cjs
 npm run typecheck
-npm run verify     # offline metrics, tracker and GUI bundle tests; run build first
+npm run verify     # offline metrics, tracker and GUI contract tests
+npm run verify:pack # check the npm tarball's entrypoints
 npm run benchmark  # long-session sampling/concurrency benchmarks (prints JSON)
-npm run watch      # rebuild and reload the local GUI on changes
 ```
+
+Run `opencode-desktop --plugin-dir ./gui --plugin-hot` to load and hot-reload the GUI directly in Desktop. The host loads the TypeScript source from `gui/plugin.toml`.
 
 See the [optimization roadmap (in Chinese)](https://github.com/blinkspark/opencode-tps-plugin/blob/main/docs/OPTIMIZATION.md) for reproduced issues, performance measurements and proposed improvements.
 
@@ -140,37 +141,26 @@ npm login --registry=https://registry.npmjs.org/
 npm publish        # publishConfig already targets the official registry and public access
 ```
 
-`prepublishOnly` runs the build, type check and offline verify first. See [docs/PUBLISH.md](https://github.com/blinkspark/opencode-tps-plugin/blob/main/docs/PUBLISH.md) for the full release flow, 2FA handling, verification and common errors.
+`prepublishOnly` checks types, runs the offline regression suite and verifies the npm archive contents. See [docs/PUBLISH.md](https://github.com/blinkspark/opencode-tps-plugin/blob/main/docs/PUBLISH.md) for the full release flow, 2FA handling, verification and common errors.
 
 ## Structure
 
-The GUI part is bundled into a single CJS file; the rest is a normal OpenCode plugin.
-
 ```text
-src/index.ts                 server side (Plugin.define, id: blinkspark-tps-meter)
-src/tui.tsx                  TUI entry: prompt-footer stats, detail panel and /tps command
-src/gui.tsx                  GUI entry: stores, panel/header slots, settings, commands and menu
-src/gui/badge.tsx            view: five segments, merge logic, tooltips
-src/gui/dashboard.tsx        metric cards, shared interactive charts and empty states
-src/gui/detail-panel.tsx     side-region details panel: sections, filters, charts, copy/export
-src/gui/preferences.ts       persistent global/session preference schemas and normalization
-src/gui/settings.tsx         native TPS settings page
-src/gui/filters.ts           composable step filters, chart ranges and slow-step classification
-src/gui/summary.ts           shared summary builder for the panel and copy command
-src/gui/i18n.ts              bilingual copy catalog (en/zh) for the host translator
-src/gui/seed.ts              shared transcript seeding for badge and panel
-src/gui/family.ts            family membership, transcript queue and cumulative cache usage
-src/gui/tracker.ts           global event subscription, per-sessionID state machine
-src/gui/history.ts           silent paged read of the full assistant transcript
-src/gui/metrics.ts           pure math: windows, wait splitting, totals, formatting, exports
-src/gui/badge.css            badge styles
-src/gui/detail.css           details panel styles
-src/gui/settings.css         settings page styles
-scripts/verify-metrics.mjs   offline regression: metric math + tracker + history pagination (npm run verify)
-scripts/verify-gui.mjs       built GUI in Solid's browser runtime with a simulated host
-scripts/verify-pack.mjs      npm tarball manifest checks
-scripts/benchmark.mjs        long-session sampling and bounded-concurrency benchmarks
-dist/gui-experimental.cjs    build output (the GUI part must be a single CJS file)
+src/index.ts              server entry (Plugin.define, id: blinkspark-tps-meter)
+src/tui.tsx               prompt footer, details and /tps command
+gui/plugin.toml           Desktop manifest (./gui-experimental)
+gui/init.ts               Desktop header, panel, commands and menu
+gui/family.ts             routed family, history queue and cache usage
+gui/server.ts             Desktop server requests and event adapter
+gui/badge.ts              header metrics and tooltips
+gui/dashboard.ts          shared metric readouts for header and panel
+gui/detail-panel.ts       sections, filters, step history and exports
+gui/charts.ts             interactive charts drawn by the host
+gui/settings.ts           native settings page
+gui/locales/              English and Chinese GUI catalogs
+gui/core/                 tracker, metrics, history, seeding and step filters
+scripts/verify-*.mjs      offline regression and npm package checks
+scripts/benchmark.mjs     long-session sampling and bounded-concurrency benchmarks
 ```
 
 ## How It Works
@@ -202,7 +192,7 @@ The server batches deltas at roughly 100 ms, and some providers flush whole chun
 
 A step with **no visible output at all** (reasoning tokens reported but nothing streamed) has no window to split. It keeps the full step duration, and the tooltip reports that count and its wait as **included** in the denominator, instead of pretending the wait was removed.
 
-The session average and run time are backfilled from the full assistant transcript: the messages already loaded in the client (about the last 20/40 on Desktop) are seeded immediately, and the older ones are then read page by page through `session.message.list` on the server's raw client — **without loading them into the chat view**. The default read limit is 2,000 messages per session (10 pages of 200; configurable in Settings), with a default of four in-flight page requests per server. While older messages may still be missing (the read is in flight, truncated or failed), the run-time tooltip keeps a `≥` bound and the session-average tooltip says so, dropping both once complete. **Definitions** shows discovered/completed/loading/failed/partial counts and the failure reason; **Retry failed items** rereads only failed members. A failed read is also retried automatically up to three times with backoff. When more than half of the accumulated time is estimated, the session average is marked `~` too. Updates are scoped by session family: events in unrelated sessions do not rescan or recompute the visible family, and the header and panel share one family subscription and statistics derivation per routed root.
+The session average and run time are backfilled from assistant messages, newest first, **without loading them into the chat view**. The TUI seeds messages already loaded in the client and reads up to 2,000 assistant messages per session from the server. Desktop pages through the same endpoint (`GET /api/session/{id}/message`); its limit defaults to 2,000 per session and is configurable in Settings. With automatic backfill off, Desktop reads only the most recent 40 assistant messages per session. Page requests are capped at four per server by default. While older messages may still be missing (the read is in flight, truncated or failed), Desktop's run time keeps a `≥` bound and the session-average tooltip says so. **Definitions** shows discovered/completed/loading/failed/partial counts and reasons; **Retry failed items** rereads only failed items. Failed reads are also retried automatically up to three times with backoff. When more than half of the accumulated time is estimated, the session average is marked `~`. Updates are scoped by session family; the Desktop header and panel share one family subscription and statistics derivation per routed root.
 
 A committed revert (`session.revert.committed`) discards the locally accumulated steps, run time and TTFT for that session and starts a fresh backfill: the removed messages no longer describe the transcript. A revert that happens while disconnected is reconciled the same way: only a complete backfill can prove a message is gone, and it then removes that message's steps, run intervals and TTFT samples (a partial or failed read keeps them and stays marked incomplete). Late or replayed deltas and tool settlements for finished steps are ignored for the current step, and descendant discovery drops members the server no longer returns while keeping newer live usage counters.
 
@@ -222,7 +212,7 @@ The session average (the second number) likewise counts only successfully comple
 - TTFT only counts the first text / reasoning token; tool-only steps keep the previous value (noted in the tooltip); failed / retried attempts neither update the main display nor count toward the average.
 - The TTFT average only includes steps the plugin observed and that completed successfully; historical messages have no first-token timestamps, so they cannot be backfilled.
 - Tool-argument tokens count toward the average numerator, and their generation time is estimated from `tool.input.started` / `.ended`; the server provides no finer timing.
-- The session average now includes the full assistant history fetched silently from the server (up to the configured per-session limit, 2,000 by default); **historical messages have no first-token timestamps, so waits cannot be split out — they use the full step duration and are marked `~`**. If the read is truncated or fails, the run-time tooltip keeps `≥` and the session-average tooltip says so.
+- Historical messages have no first-token timestamps, so waits cannot be split out: they use the full step duration and are marked `~`. Backfill reads up to 2,000 assistant messages per session in the TUI and defaults to the same limit on Desktop. If the read is truncated or fails, the TUI shows the history status and Desktop keeps the incomplete-history note and run-time bound.
 - An interrupted or failed step drops its live stats (no completed `step.ended` / `step.failed` with tokens) and does not enter the session average; the step is filled in from the backfilled transcript after a reload.
 - Failed attempts (including failures before an automatic retry) do not count toward the session average; errored / aborted assistant messages are skipped when reloading. If a step ultimately fails and never succeeds, it contributes nothing.
 - The tool part of run time caps a single tool at 30 minutes; background shells (`session.shell.*`) and compaction are not counted. Question-form waits are excluded live, and history skips `question` tool parts whole because form timestamps are not persisted. Permission prompts still count toward tool time (up to the cap): they happen after `tool.called` and there are no persisted timestamps to split them out.
@@ -232,8 +222,8 @@ The session average (the second number) likewise counts only successfully comple
 - Per-model breakdown depends on the model field on events and messages; steps without it are grouped as unknown. Tool events have no model, so their time is attributed to the requesting step — an approximation if models switch during a long tool call. Sessions using only one model show no breakdown.
 - Cache hit rate depends on server-reported cumulative session tokens; the segment is hidden when the model or platform does not return cache fields, and it cannot be attributed to individual models.
 - Subagent aggregation discovers at most 128 descendant sessions during history backfill (live events are not capped); beyond that the totals keep the `≥` / partial-history note. A committed revert of the parent clears only the parent's own bucket; descendant sessions keep their statistics.
-- The Desktop header, settings page and details use the experimental GUI plugin API (`gui-experimental`) and target Desktop `2.2.5`. The TUI part targets the OpenCode `2.2.5` TUI plugin API. A major OpenCode upgrade may require adapting either entrypoint.
-- With a remote server, clock skew between client and server affects live estimates (final values are unaffected).
+- The Desktop header, settings and details use the experimental `gui-experimental` API (contract `1.22`), targeting Desktop `2.6.6`. Older Electron hosts require the legacy GUI bundle shipped with earlier versions of this plugin.
+- Desktop uses local receipt time for live events whose payload does not include a server timestamp. Network delay and clock differences can affect live timing estimates; the server still supplies the final token counts.
 
 ---
 
@@ -247,7 +237,7 @@ The session average (the second number) likewise counts only successfully comple
 
 - 提示栏显示实时或上一轮 TPS、本会话平均 TPS、运行时间、TTFT 和缓存命中率。
 - 输入 `/tps`，或在命令面板选择 **TPS: Open details**，打开包含模型统计和最近步骤的详情面板。
-- TUI 与 Desktop 共用事件 tracker 和完整历史回填；默认聚合 subagent 后代会话。
+- TUI 与 Desktop 共用事件 tracker，默认聚合 subagent 后代会话。TUI **每个会话最多回填 2,000 条 assistant 消息**（最多 10 页，每页最多 200 条）；达到上限后还有更早历史时，提示栏和 `/tps` 详情显示 `partial`，读取失败时显示 `failed`，两者都表示统计可能不完整。
 - TUI 可在插件配置项中设置 `countReasoning`、`includeSubagents`、`liveWindowMs`（`1000`、`2000`、`3000` 或 `5000`）和 `longWaitMs`（`5000`、`10000`、`15000` 或 `30000`）。Desktop 的 GUI 偏好仍可在原生设置页中配置。
 
 五段，单行：
@@ -275,7 +265,7 @@ The session average (the second number) likewise counts only successfully comple
 - 点击**复制摘要**可复制当前会话统计，**导出**菜单可保存 Markdown 摘要、全量 CSV，以及筛选后的 CSV、JSON 或 Markdown 表格。命令面板与侧栏 `+` 菜单可直接打开详情或复制摘要，无需先打开面板。面板跟随会话、应用主题和语言（中文 / English）切换。卡片根据可用宽度排成一至三列，窄面板自动将可折叠侧栏切换为横向导航。
 - **设置**：OpenCode **设置 → TPS 统计**可持久保存统计、显示和历史偏好。修改指标设置会重算已保留的测量数据，不清空会话；每个会话还会记住自己打开的页面、图表范围、类型和筛选条件。
 
-插件 id：`blinkspark-tps-meter`。测试于 OpenCode Desktop `2.2.5`。
+插件 id：`blinkspark-tps-meter`。目标版本为 OpenCode Desktop **2.6.6**（GUI contract **1.22**）和 OpenCode **2.6.6** TUI API。
 
 ## 安装
 
@@ -293,7 +283,7 @@ opencode plugin add @blinkspark/opencode-tps-plugin
 }
 ```
 
-OpenCode Desktop 从全局或当前项目的 `opencode.json(c)` 加载 GUI 插件。TUI 部分从当前插件列表加载；仅用于 TUI 或连接远程 server 时，也可加入 `cli.json`。
+OpenCode Desktop 从全局或当前项目的 `opencode.json(c)` 加载 GUI 插件。首次使用时在 **设置 → 扩展 → 插件** 中启用；GUI 申请 `workspace-write` 权限，用于点击**导出**后打开原生「另存为」对话框。TUI 部分从当前插件列表加载；仅用于 TUI 或连接远程 server 时，也可加入 `cli.json`。
 
 仅用于 TUI 或连接远程 server 时，可把插件和选项加入全局 `cli.json`：
 
@@ -355,12 +345,13 @@ Desktop 偏好可在原生 **设置 → TPS 统计**页面中持久保存。TUI 
 
 ```bash
 npm install
-npm run build      # 生成 dist/gui-experimental.cjs
 npm run typecheck
-npm run verify     # 离线回归：指标、tracker 和 GUI 构建产物；先执行 build
+npm run verify     # 离线回归：指标、tracker 和 GUI contract
+npm run verify:pack # 核对 npm 包入口
 npm run benchmark  # 长会话抽样/并发基准（输出 JSON）
-npm run watch      # 监听构建，变更时重载本地 GUI
 ```
+
+运行 `opencode-desktop --plugin-dir ./gui --plugin-hot` 可直接加载本地 GUI 并热重载；宿主通过 `gui/plugin.toml` 读取 TypeScript 源码。
 
 已复现的问题、性能观测数据和后续改进建议见[项目优化建议](https://github.com/blinkspark/opencode-tps-plugin/blob/main/docs/OPTIMIZATION.md)。
 
@@ -371,37 +362,26 @@ npm login --registry=https://registry.npmjs.org/
 npm publish        # publishConfig 已指向官方 registry 且为 public access
 ```
 
-`prepublishOnly` 会先执行构建、类型检查和离线回归（`verify`）。完整的发布流程、2FA 处理、验证与常见错误见 [docs/PUBLISH.md](https://github.com/blinkspark/opencode-tps-plugin/blob/main/docs/PUBLISH.md)。
+`prepublishOnly` 会执行类型检查、离线回归和发布包清单检查。完整的发布流程、2FA 处理、验证与常见错误见 [docs/PUBLISH.md](https://github.com/blinkspark/opencode-tps-plugin/blob/main/docs/PUBLISH.md)。
 
 ## 结构
 
-GUI 部分会打包成单个 CJS 文件，其余部分按普通 OpenCode 插件组织。
-
 ```text
-src/index.ts                 服务端（Plugin.define，id: blinkspark-tps-meter）
-src/tui.tsx                  TUI 入口：提示栏统计、详情面板与 /tps 命令
-src/gui.tsx                  GUI 入口：Store、面板/标题栏槽位、设置、命令与菜单
-src/gui/badge.tsx            视图：五段、合并逻辑、悬停提示
-src/gui/dashboard.tsx        指标卡片、共用交互图表及空状态
-src/gui/detail-panel.tsx     侧区详情面板：章节、筛选、图表、复制/导出
-src/gui/preferences.ts       全局/会话偏好 Schema、默认值与格式归一化
-src/gui/settings.tsx         原生 TPS 设置页
-src/gui/filters.ts           组合筛选、图表范围与相对低速分类
-src/gui/summary.ts           面板与复制命令共用的摘要构建器
-src/gui/i18n.ts              中英双语文案目录（en/zh），供宿主翻译器读取
-src/gui/seed.ts              徽标和面板共用的历史播种
-src/gui/family.ts            会话成员、转录回填队列和缓存用量汇总
-src/gui/tracker.ts           全局事件订阅，按 sessionID 分桶的状态机
-src/gui/history.ts           静默分页读取完整 assistant 历史
-src/gui/metrics.ts           纯计算：窗口、等待拆分、汇总、格式化、导出
-src/gui/badge.css            徽标样式
-src/gui/detail.css           详情面板样式
-src/gui/settings.css         设置页样式
-scripts/verify-metrics.mjs   离线回归：指标计算 + tracker + 历史分页（npm run verify）
-scripts/verify-gui.mjs       在 Solid 浏览器运行时中用模拟宿主测试 GUI 构建产物
-scripts/verify-pack.mjs      npm 发布包清单检查
-scripts/benchmark.mjs        长会话抽样与有限并发基准
-dist/gui-experimental.cjs    构建产物（GUI 部分必须是单个 CJS 文件）
+src/index.ts              服务端入口（Plugin.define，id: blinkspark-tps-meter）
+src/tui.tsx               TUI 提示栏、详情和 /tps 命令
+gui/plugin.toml           Desktop 清单（./gui-experimental）
+gui/init.ts               Desktop 标题栏、面板、命令和菜单
+gui/family.ts             当前会话家族、历史队列和缓存用量
+gui/server.ts             Desktop 服务端请求和事件适配
+gui/badge.ts              标题栏统计和悬停提示
+gui/dashboard.ts          标题栏与详情共用的指标计算
+gui/detail-panel.ts       详情分页、筛选、步历史和导出
+gui/charts.ts             宿主原生交互图表
+gui/settings.ts           原生设置页
+gui/locales/              中英双语 GUI 文案
+gui/core/                 tracker、指标、历史回填和步骤筛选
+scripts/verify-*.mjs      离线回归与 npm 发布包检查
+scripts/benchmark.mjs     长会话抽样与有限并发基准
 ```
 
 ## 计算方式
@@ -433,7 +413,7 @@ dist/gui-experimental.cjs    构建产物（GUI 部分必须是单个 CJS 文件
 
 **完全无可见输出**（服务端报告了 reasoning token，但没有流式输出）的 step 没有可拆分的窗口：它保留整步耗时，tooltip 会注明这类 step 的数量，并说明其等待时间**包含在分母中**，不会假装已经剔除。
 
-会话平均和运行时间会从完整的 assistant 历史回填：先立即统计客户端已加载的消息（桌面端约最近 20/40 条），再通过服务端的原始 client 分页读取更早的消息（`session.message.list`），**不会把历史加载进聊天窗口**。默认每个会话读取上限为 2,000 条（10 页、每页 200 条；可在设置中调整），每台服务器默认最多 4 个在途分页请求。当更早的消息可能仍缺失时（正在补全、被截断或读取失败），运行时间会保留 `≥`，会话平均的悬停说明也会注明，补全完成后两者都去掉。**口径说明**会显示已发现、已完成、读取中、失败和部分完成的计数及失败原因，并可通过**重试失败项**只重读失败成员；失败后也会自动退避重试，最多 3 次。累计耗时中超过一半来自估算时，会话平均也会标 `~`。更新按会话家族定向通知：无关会话的事件不会触发当前家族的历史重扫或统计重算，标题栏与详情面板共享同一份家族订阅和统计结果。
+会话平均和运行时间按从新到旧的顺序从 assistant 消息回填，**不会把历史加载进聊天窗口**。TUI 先统计客户端已加载的消息，再从服务端为每个会话最多回填 2,000 条 assistant 消息。Desktop 通过同一分页接口（`GET /api/session/{id}/message`）读取，默认每会话 2,000 条，可在设置中调整；关闭自动回填时仅取每个会话最近 40 条 assistant 消息。每台服务器默认最多有 4 个在途分页请求。当更早的消息可能仍缺失时（正在补全、被截断或读取失败），Desktop 的运行时间会保留 `≥`，会话平均的悬停说明也会注明。**口径说明**显示已发现、已完成、读取中、失败和部分完成的计数及原因，**重试失败项**只重读失败项；读取失败后也会自动退避重试，最多 3 次。累计耗时中超过一半来自估算时，会话平均会标 `~`。更新按会话家族定向通知，Desktop 标题栏与详情面板共享同一份家族订阅和统计结果。
 
 提交回退（`session.revert.committed`）会使被移除消息对应的统计失效：该会话本地累计的 step、运行时间与 TTFT 会被清空，并重新读取历史回填。断线期间发生的回退同样会被核对：只有完整回填才能证明某条消息已被移除，并随之去掉它的 step、运行区间和 TTFT 样本（读取部分完成或失败时保留原记录并维持不完整提示）。已结束步骤迟到或重播的增量与工具结算不会再改写当前步骤；后代发现会移除服务端已不再返回的成员，同时保留更新的实时用量计数。
 
@@ -463,8 +443,8 @@ TTFT 主显示**上一轮**（最近一个**成功完成**且产出 text / reaso
 - 分模型统计依赖事件与消息里的 model 字段，缺失时归入“未知模型”；工具事件不带模型，其耗时归属发起调用的 step——长时间工具调用期间切换模型时会是近似值。只用一个模型的会话不显示分模型明细。
 - 缓存命中率依赖服务端上报的会话累计 token；模型或平台不返回 cache 字段时该段不显示，且无法按模型拆分。
 - subagent 聚合的历史回填最多发现 128 个后代会话（实时事件不限）；超出时统计保留 `≥` / 部分历史提示。父会话提交回退只清除父会话自己的桶，后代会话的统计保留。
-- Desktop 标题栏、设置和详情使用实验性的 GUI 插件 API（`gui-experimental`），目标版本为 Desktop `2.2.5`；TUI 部分目标版本为 OpenCode `2.2.5` 的 TUI 插件 API。OpenCode 大版本升级后可能需要分别适配入口。
-- 远程 server 场景下，客户端与服务器时钟偏差会影响实时估算（最终值不受影响）。
+- Desktop 标题栏、设置和详情使用实验性的 `gui-experimental` API（contract `1.22`），目标版本为 Desktop `2.6.6`。旧 Electron 宿主需使用包含旧 GUI 构建产物的插件版本。
+- Desktop 对缺少服务器时间戳的实时事件使用本地接收时间。网络延迟和时钟偏差可能影响实时计时估算；最终 token 数仍由服务端提供。
 
 ## License
 

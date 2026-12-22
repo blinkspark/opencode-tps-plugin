@@ -4,13 +4,8 @@
 //
 //   npm run benchmark
 
-import { pathToFileURL } from "node:url"
-import { dirname, join } from "node:path"
-import { fileURLToPath } from "node:url"
-
-const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)))
-const metrics = await import(pathToFileURL(join(repoRoot, "src/gui/metrics.ts")).href)
-const history = await import(pathToFileURL(join(repoRoot, "src/gui/history.ts")).href)
+import * as metrics from "../gui/core/metrics.ts"
+import * as history from "../gui/core/history.ts"
 
 const heapStart = process.memoryUsage().heapUsed
 const results = {}

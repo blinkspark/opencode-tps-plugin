@@ -1,4 +1,4 @@
-import { stepKey, type StepPoint } from "./metrics"
+import { stepKey, type StepPoint } from "./metrics.ts"
 
 export type StepSourceFilter = "all" | "live" | "history"
 export type StepAccuracyFilter = "all" | "measured" | "estimated"

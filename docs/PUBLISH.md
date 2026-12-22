@@ -9,7 +9,7 @@
 | npm 账号 | `blinkspark`，拥有 `@blinkspark` scope（用户名即 scope，无需建 organization） |
 | 发布源 | `https://registry.npmjs.org/`（已写入 `package.json` 的 `publishConfig`） |
 | 可见性 | public（`publishConfig.access`） |
-| 工作区 | 干净的 git 工作区，`npm run typecheck` / `npm run build` 通过 |
+| 工作区 | 干净的 git 工作区，类型检查、离线回归和打包检查通过 |
 
 本机日常 `npm install` 走的是淘宝镜像，**发布必须走官方源**。`publishConfig` 只影响发布，不影响日常安装，无需切换 `~/.npmrc`。
 
@@ -20,9 +20,8 @@ cd /e/dev/opencode-tps-plugin
 
 git status                     # 应为 clean
 npm run typecheck
-npm run build
-npm run verify                 # 离线回归：指标、tracker、已构建的 GUI 与模拟宿主
-npm pack --dry-run --json | node scripts/verify-pack.mjs
+npm run verify                 # 离线回归：指标、tracker 和模拟 Desktop GUI 宿主
+npm run verify:pack            # npm pack --dry-run 并检查文件清单
 ```
 
 `npm pack --dry-run` 预期包含：
@@ -31,30 +30,18 @@ npm pack --dry-run --json | node scripts/verify-pack.mjs
 LICENSE
 README.md
 assets/icon.svg
-dist/gui-experimental.cjs
+gui/plugin.toml
+gui/init.ts
+gui/core/*.ts
+gui/locales/*.json
+gui/*.ts
+gui/tsconfig.json
 package.json
 src/tui.tsx
-src/gui.tsx
-src/gui/badge.css
-src/gui/badge.tsx
-src/gui/dashboard.tsx
-src/gui/detail-panel.tsx
-src/gui/detail.css
-src/gui/family.ts
-src/gui/filters.ts
-src/gui/history.ts
-src/gui/i18n.ts
-src/gui/metrics.ts
-src/gui/preferences.ts
-src/gui/seed.ts
-src/gui/settings.css
-src/gui/settings.tsx
-src/gui/summary.ts
-src/gui/tracker.ts
 src/index.ts
 ```
 
-不应出现 `node_modules/`、`package-lock.json`、`scripts/`（仅开发用）、`*.tgz`。
+Desktop 2.6.6 通过 `./gui-experimental` 解析 `gui/plugin.toml`，并直接加载其 `entry`；本地可用 `opencode-desktop --plugin-dir ./gui --plugin-hot` 验证。包内不应出现 `dist/`、`node_modules/`、`package-lock.json`、`scripts/`（仅开发用）或 `*.tgz`。
 
 ## 2. 登录官方 registry
 
@@ -114,7 +101,7 @@ npm publish
 `prepublishOnly` 会自动执行：
 
 ```
-npm run build && npm run typecheck && npm run verify && git diff --exit-code -- dist/gui-experimental.cjs
+npm run typecheck && npm run verify && npm run verify:pack
 ```
 
 `publishConfig` 自动确保：
@@ -143,42 +130,42 @@ npm view @blinkspark/opencode-tps-plugin version --registry=https://registry.npm
 opencode plugin add @blinkspark/opencode-tps-plugin
 ```
 
-检查插件状态（`features` 应包含 `server`、`gui` 与 `tui`）：
+检查插件状态（`features.server`、`features.gui` 与 `features.tui` 应为 `true`）：
 
 ```bash
 opencode api plugin.list
 opencode api plugin.gui --param id=blinkspark-tps-meter
 ```
 
-然后在 OpenCode Desktop 中确认：
+然后在 OpenCode Desktop 2.6.6 中确认：
 
-- Settings → Extensions → Plugins 中出现 `blinkspark-tps-meter`
+- Settings → Extensions → Plugins 中出现 `blinkspark-tps-meter`，启用后在 TPS statistics 页能修改设置
 - 会话标题栏出现 `tok/s`
 - 结束后保留上一轮平均；等待首 token 或工具执行时标题栏回退值变淡
 - 打开详情面板，等待首 token 时计时变化，无实时输出时显示 `—`
+- 可在图表选中一个数据点跳到步历史；复制摘要与原生「另存为」导出可用
 
 在 OpenCode TUI 中确认：
 
 - 提示栏显示 TPS、会话平均、运行时间、TTFT 和缓存命中率
 - `/tps` 能打开详情面板，显示模型统计和最近步骤
+- 每个会话的自动回填最多读取 2,000 条 assistant 消息；还有更早历史时显示 `partial`
 
 ## 6. 版本迭代
 
-npm 不允许覆盖已发布版本。先提交已验证的源码和 `dist/`，再单独准备版本提交和带注释的标签。以下以补丁版本为例：
+npm 不允许覆盖已发布版本。先提交已验证的源码，再单独准备版本提交和带注释的标签。以下以补丁版本为例：
 
 ```bash
 npm version patch --no-git-tag-version
 version=$(node -p 'require("./package.json").version')
-# 同步本文件中的版本示例，再执行第 1 节检查，确认差异仅为发版元数据
-git add package.json package-lock.json docs/PUBLISH.md
+# 将 gui/plugin.toml 的 version 同步为 $version，再执行第 1 节检查
+git add package.json package-lock.json gui/plugin.toml
 git commit -m "chore: release $version"
 git tag -a "v$version" -m "v$version"
 git push origin main "v$version"
 ```
 
 标签只创建一次。确认 CI 通过后由发布人手动执行第 4 节的 `npm publish`，再按第 5 节验证。若标签已推送后需要改代码，准备新版本，不移动旧标签。
-
-> 因为 `dist/` 也入库，发布前确认 `npm run build` 后 `git status` 干净；如果 `dist` 有变化，先提交再发布。
 
 ## 7. 常见错误
 
@@ -194,6 +181,6 @@ git push origin main "v$version"
 
 ## 8. 安全检查
 
-- `.npmrc`、`*.token`、`*.pem` 不得提交；当前仓库 `.gitignore` 已忽略 `node_modules/`、`*.log`、`.verify/`、`*.tgz`、`.npmrc`、`*.token`、`*.pem`、`.env`、`.env.*`（`dist/` 内的构建产物是刻意入库的例外）；token 只写用户级 `~/.npmrc`，不要写项目级 `.npmrc`。
+- `.npmrc`、`*.token`、`*.pem` 不得提交；当前仓库 `.gitignore` 已忽略 `node_modules/`、`*.log`、`.verify/`、`*.tgz`、`.npmrc`、`*.token`、`*.pem`、`.env`、`.env.*`；token 只写用户级 `~/.npmrc`，不要写项目级 `.npmrc`。
 - 发布前执行 `git diff --cached` 确认没有把 token 或本机绝对路径带进包。
 - token 泄露时立即到 npmjs.com 撤销并重新生成。

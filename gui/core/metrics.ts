@@ -1,5 +1,4 @@
-// Pure metric math. No Solid, no DOM, no imports: this module can be replayed
-// offline with `node --experimental-strip-types` to verify the numbers.
+// Metric calculations and formatting shared by Desktop and the TUI.
 
 export const WINDOW_MS = 2_000
 export const MIN_SPAN_MS = 350
@@ -188,6 +187,13 @@ export function formatTokens(value: number): string {
 
 export function formatExactNumber(value: number, lang: UiLang = "en", maximumFractionDigits = 0): string {
   if (!Number.isFinite(value)) return "0"
+  // The Desktop plugin VM has no Intl. Both supported catalogs use the same
+  // decimal and grouping separators.
+  if (typeof Intl === "undefined") {
+    const [whole, fraction] = String(Number(value.toFixed(maximumFractionDigits))).split(".")
+    const grouped = whole!.replace(/\B(?=(\d{3})+(?!\d))/g, ",")
+    return fraction ? `${grouped}.${fraction}` : grouped
+  }
   return new Intl.NumberFormat(lang === "zh" ? "zh-CN" : "en-US", {
     maximumFractionDigits,
     minimumFractionDigits: 0,

@@ -1,5 +1,4 @@
-import { Schema } from "effect"
-import type { StepFilter } from "./filters"
+import type { StepFilter } from "./core/filters.ts"
 
 export type CountReasoningMode = "follow" | "on" | "off"
 export type CompactMode = "auto" | "compact" | "full"
@@ -46,21 +45,6 @@ export const DEFAULT_GLOBAL_PREFERENCES: GlobalPreferences = {
   backfillConcurrency: 4,
 }
 
-export const GLOBAL_PREFERENCES_SCHEMA = Schema.Struct({
-  countReasoning: Schema.Literals(["follow", "on", "off"]),
-  includeSubagents: Schema.Boolean,
-  liveWindowMs: Schema.Number,
-  longWaitMs: Schema.Number,
-  compactMode: Schema.Literals(["auto", "compact", "full"]),
-  showPulse: Schema.Boolean,
-  showApprox: Schema.Boolean,
-  chartRange: Schema.Literals(["10", "30", "60", "all"]),
-  chartType: Schema.Literals(["bar", "line"]),
-  autoBackfill: Schema.Boolean,
-  historyLimit: Schema.Number,
-  backfillConcurrency: Schema.Number,
-})
-
 export interface SessionPreferences extends StepFilter {
   section: PanelSectionPreference
   chartRange: ChartRangePreference
@@ -78,18 +62,6 @@ export const DEFAULT_SESSION_PREFERENCES: SessionPreferences = {
   wait: "all",
   slowOnly: false,
 }
-
-export const SESSION_PREFERENCES_SCHEMA = Schema.Struct({
-  section: Schema.Literals(["overview", "models", "steps", "charts", "notes"]),
-  chartRange: Schema.Literals(["10", "30", "60", "all"]),
-  chartType: Schema.Literals(["bar", "line"]),
-  model: Schema.String,
-  sessionID: Schema.String,
-  source: Schema.Literals(["all", "live", "history"]),
-  accuracy: Schema.Literals(["all", "measured", "estimated"]),
-  wait: Schema.Literals(["all", "long", "ordinary", "invisible"]),
-  slowOnly: Schema.Boolean,
-})
 
 function oneOf<T extends readonly unknown[]>(value: unknown, options: T, fallback: T[number]): T[number] {
   return options.includes(value as T[number]) ? value as T[number] : fallback

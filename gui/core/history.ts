@@ -1,5 +1,11 @@
 import type { OpenCodeClient, SessionInfo, SessionMessageAssistant } from "@opencode/client/promise"
 
+/** Transcript reads used by both the TUI client and the Desktop Server service. */
+export interface HistoryClient {
+  session: Pick<OpenCodeClient["session"], "list">
+  message: Pick<OpenCodeClient["message"], "list">
+}
+
 export type BackfillResult = "complete" | "partial" | "failed"
 
 /** How much of a session's older transcript has been backfilled. */
@@ -209,7 +215,7 @@ export function aggregateHistoryStatus(statuses: readonly HistoryStatus[]): Hist
  * the same tree. `truncated` marks the descendant cap (or a stalled cursor).
  */
 export async function fetchDescendantIDs(
-  client: OpenCodeClient | (() => OpenCodeClient),
+  client: HistoryClient | (() => HistoryClient),
   rootID: string,
   signal?: AbortSignal,
   onParent?: (childID: string, parentID: string, info: SessionInfo) => void,
@@ -306,8 +312,8 @@ export async function fetchDescendantIDs(
 }
 
 /**
- * Read the full assistant transcript from the server without loading it into
- * the client store (and therefore without changing the user's chat view).
+ * Read assistant history up to the requested limit without loading it into
+ * the client store or changing the chat view.
  *
  * The first page mirrors the client's own initial sync (`order: "desc"`); later
  * pages follow the server cursor, as `session.message.loadMore` does. Seeding
@@ -318,7 +324,7 @@ export async function fetchHistory(
   // A getter lets callers re-read the current client per page: a server
   // restart swaps client controllers under the same server identity, and a
   // multi-page read must not burn its remaining pages on the dead one.
-  client: OpenCodeClient | (() => OpenCodeClient),
+  client: HistoryClient | (() => HistoryClient),
   sessionID: string,
   seed: (messages: readonly SessionMessageAssistant[]) => void,
   signal?: AbortSignal,

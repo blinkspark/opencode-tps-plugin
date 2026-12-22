@@ -1,7 +1,5 @@
-import { batch, createRoot, createSignal, getOwner, runWithOwner, untrack, type Owner, type Setter } from "solid-js"
-import type { OpenCodeClient } from "@opencode/client/promise"
 import type { Data } from "@opencode/plugin/tui/context"
-import { MAX_DESCENDANTS, abortBackfill, aggregateHistoryStatus, disposeBackfills, fetchDescendantIDs, type BackfillResult, type HistoryFailureReason, type HistoryStatus } from "./history"
+import { MAX_DESCENDANTS, abortBackfill, aggregateHistoryStatus, disposeBackfills, fetchDescendantIDs, type BackfillResult, type HistoryClient, type HistoryFailureReason, type HistoryStatus } from "./history.ts"
 import {
   DEFAULT_CHARS_PER_TOKEN,
   LONG_WAIT_MS,
@@ -28,7 +26,7 @@ import {
   type StoredStepTiming,
   type TokenUsageLike,
   unionRunInfos,
-} from "./metrics"
+} from "./metrics.ts"
 
 export interface TtftInfo {
   ms: number
@@ -235,8 +233,13 @@ const familyCache = new Map<string, { signature: string; versions: string; steps
 /** Family copies of raw entries, so unchanged steps keep one stable object. */
 const familyEntryCopies = new WeakMap<StepEntry, StepEntry>()
 
+export interface TrackerSource {
+  on: Data["on"]
+  session?: { status(sessionID: string): "idle" | "running" }
+}
+
 interface Attachment {
-  data: Data
+  data: TrackerSource
   unsubscribes: Array<() => void>
 }
 
@@ -252,10 +255,6 @@ let metricSettings: MetricSettings = {
   longWaitMs: LONG_WAIT_MS,
 }
 
-/** Current metric settings (read inside an already-subscribed memo). */
-export function currentMetricSettings(): MetricSettings {
-  return { ...metricSettings }
-}
 /** Defer notifications while a page of history is seeded (see batchSeeds). */
 let batchDepth = 0
 const pendingStructural = new Set<string>()
@@ -263,86 +262,24 @@ const pendingLive = new Set<string>()
 const pendingMembership = new Set<string>()
 let pendingGlobal = false
 
-// A private, never-disposed owner keeps the event subscriptions alive for the
-// whole plugin lifetime. Header badges come and go as tabs are cached, so their
-// owner is not a safe place for the single global subscription.
-let owner: Owner | null = null
-let rootAlive = false
-let disposeRoot: () => void = () => {}
-let readVersion: () => number = () => 0
-let bump: () => void = () => {}
-let liveBump: () => void = () => {}
-let readMembers = () => 0
-let refreshMembers: () => void = () => {}
+let globalVersion = 0
+const structuralVersions = new Map<string, number>()
+const listeners = new Map<string, Set<(membershipChanged: boolean) => void>>()
 
-/** Monotonic structural bump counter kept for the legacy global version signal. */
-let bumpCount = 0
-
-interface ScopedSignal {
-  get: () => number
-  set: Setter<number>
-}
-
-const structuralSignals = new Map<string, ScopedSignal>()
-const liveSignals = new Map<string, ScopedSignal>()
-const membershipSignals = new Map<string, ScopedSignal>()
-
-function scopedSignal(map: Map<string, ScopedSignal>, id: string): ScopedSignal {
-  let entry = map.get(id)
-  if (entry) return entry
-  const create = (): ScopedSignal => {
-    const [get, set] = createSignal(0)
-    return { get, set }
-  }
-  entry = owner ? runWithOwner(owner, create)! : create()
-  map.set(id, entry)
-  return entry
-}
-
-function signalValue(map: Map<string, ScopedSignal>, id: string): number {
-  return untrack(() => map.get(id)?.get() ?? 0)
-}
-
-function initRoot() {
-  if (rootAlive) return
-  rootAlive = true
-  createRoot((dispose) => {
-    disposeRoot = dispose
-    owner = getOwner()
-    const [version, setVersion] = createSignal(0)
-    const [members, setMembers] = createSignal(0)
-    readMembers = members
-    refreshMembers = () => setMembers((value) => value + 1)
-    readVersion = version
-    liveBump = () => setVersion((value) => value + 1)
-    bump = () => {
-      bumpCount += 1
-      liveBump()
-    }
-  })
-}
-
-initRoot()
-
-/** Subscribe to version changes so a header re-renders after any event. */
 export function version(): number {
-  return readVersion()
+  return globalVersion
 }
 
-/** Only membership, invalidations and retry readiness drive transcript work. */
-export function membershipVersion() {
-  return readMembers()
-}
-
-/** Structural + live version of one root: subscribing scopes a view to its family. */
-export function versionFor(serverID: string, sessionID: string): number {
+/** Observe one family. Only membership, invalidation and retry readiness drive history reads. */
+export function subscribe(serverID: string, sessionID: string, onChange: (membershipChanged: boolean) => void) {
   const id = key(serverID, sessionID)
-  return scopedSignal(structuralSignals, id).get() + scopedSignal(liveSignals, id).get()
-}
-
-/** Membership version of one root (its descendant set changed). */
-export function membershipVersionFor(serverID: string, sessionID: string): number {
-  return scopedSignal(membershipSignals, key(serverID, sessionID)).get()
+  const callbacks = listeners.get(id) ?? new Set()
+  callbacks.add(onChange)
+  listeners.set(id, callbacks)
+  return () => {
+    callbacks.delete(onChange)
+    if (callbacks.size === 0 && listeners.get(id) === callbacks) listeners.delete(id)
+  }
 }
 
 function ancestorsOf(serverID: string, sessionID: string): string[] {
@@ -377,26 +314,25 @@ function queueExact(serverID: string, sessionID: string, kind: "structural" | "l
 function flushPending() {
   if (!pendingStructural.size && !pendingLive.size && !pendingMembership.size && !pendingGlobal) return
   if (batchDepth > 0) return
-  for (const id of pendingStructural) scopedSignal(structuralSignals, id).set((value) => value + 1)
-  for (const id of pendingLive) scopedSignal(liveSignals, id).set((value) => value + 1)
-  for (const id of pendingMembership) scopedSignal(membershipSignals, id).set((value) => value + 1)
-  const structural = pendingGlobal
-  const live = pendingLive.size > 0
+  for (const id of pendingStructural) {
+    if (sessions.has(id)) structuralVersions.set(id, (structuralVersions.get(id) ?? 0) + 1)
+  }
+  if (pendingGlobal || pendingLive.size > 0) globalVersion++
+  const changes = new Map<string, boolean>()
+  for (const id of pendingStructural) changes.set(id, false)
+  for (const id of pendingLive) changes.set(id, false)
+  for (const id of pendingMembership) changes.set(id, true)
   pendingStructural.clear()
   pendingLive.clear()
   pendingMembership.clear()
   pendingGlobal = false
-  if (structural) bump()
-  else if (live) liveBump()
+  for (const [id, membershipChanged] of changes) {
+    for (const onChange of listeners.get(id) ?? []) onChange(membershipChanged)
+  }
 }
 
 function signalChange(serverID: string, sessionID: string, kind: "structural" | "live" | "membership") {
   queueChange(serverID, sessionID, kind)
-  flushPending()
-}
-
-function signalExact(serverID: string, sessionID: string, kind: "structural" | "live" | "membership") {
-  queueExact(serverID, sessionID, kind)
   flushPending()
 }
 
@@ -466,29 +402,14 @@ export function dispose() {
   parents.clear()
   children.clear()
   familyCache.clear()
-  structuralSignals.clear()
-  liveSignals.clear()
-  membershipSignals.clear()
+  structuralVersions.clear()
+  listeners.clear()
   pendingStructural.clear()
   pendingLive.clear()
   pendingMembership.clear()
   pendingGlobal = false
   batchDepth = 0
-  owner = null
-  // Drop the disposed signal accessors so version()/bump() stay safe no-ops
-  // until the next attach/configure recreates the root.
-  readVersion = () => 0
-  bump = () => {}
-  liveBump = refreshMembers = () => {}
-  readMembers = () => 0
-  const dispose = disposeRoot
-  disposeRoot = () => {}
-  try {
-    dispose()
-  } catch {
-    // Teardown already reset every field the next root depends on.
-  }
-  rootAlive = false
+  globalVersion = 0
 }
 
 export function key(serverID: string, sessionID: string): string {
@@ -574,11 +495,8 @@ function registerParent(serverID: string, childID: string, parentID: string) {
   if (previous?.parentID === parentID && !pending) return
   const roots = new Set<string>([...oldRoots, ...ancestorsOf(serverID, childID)])
   invalidateFamilyCaches(serverID, roots)
-  batch(() => {
-    queueRoots(serverID, roots, "membership")
-    queueRoots(serverID, roots, "structural")
-    refreshMembers()
-  })
+  queueRoots(serverID, roots, "membership")
+  queueRoots(serverID, roots, "structural")
   flushPending()
 }
 
@@ -587,7 +505,7 @@ function registerParent(serverID: string, childID: string, parentID: string) {
 export async function discoverFamily(
   serverID: string,
   rootID: string,
-  client: () => OpenCodeClient,
+  client: () => HistoryClient,
   signal: AbortSignal,
   onResult?: (result: BackfillResult, reason?: HistoryFailureReason) => void,
 ): Promise<BackfillResult> {
@@ -684,8 +602,8 @@ export function setHistory(serverID: string, sessionID: string, status: HistoryS
     state.historyReason = reason
   }
   state.history = status
+  if (status === "idle") queueChange(serverID, sessionID, "membership")
   notify(state)
-  if (status === "idle") signalChange(serverID, sessionID, "membership")
 }
 
 export function discoveryStatus(serverID: string, sessionID: string) {
@@ -696,11 +614,8 @@ export function setDiscovery(serverID: string, sessionID: string, status: Histor
   const state = ensure(key(serverID, sessionID))
   state.discovery = status
   state.discoveryReason = status === "loading" ? undefined : reason
-  batch(() => {
-    notify(state)
-    if (status !== "loading") queueExact(serverID, sessionID, "membership")
-  })
-  flushPending()
+  if (status !== "loading") queueExact(serverID, sessionID, "membership")
+  notify(state)
 }
 
 function freshLive(ratio = DEFAULT_CHARS_PER_TOKEN, model?: string, stepID = ""): LiveState {
@@ -887,6 +802,7 @@ function ensure(id: string): SessionState {
       const evicted = sessions.get(idle)
       const roots = evicted ? ancestorsOf(evicted.serverID, evicted.sessionID) : []
       sessions.delete(idle)
+      structuralVersions.delete(idle)
       abortBackfill(idle)
       abortBackfill(`tree:${idle}`)
       familyCache.delete(idle)
@@ -895,10 +811,8 @@ function ensure(id: string): SessionState {
         pendingFor(evicted.serverID)?.delete(evicted.sessionID)
         // Let affected headers notice that their state was dropped: they can
         // then seed and backfill the transcript again.
+        queueRoots(evicted.serverID, roots, "membership")
         notify(evicted)
-        structuralSignals.delete(idle)
-        liveSignals.delete(idle)
-        membershipSignals.delete(idle)
       }
     }
   }
@@ -988,7 +902,6 @@ function normalizeMetricSettings(next: boolean | Partial<MetricSettings>): Metri
 }
 
 export function configure(next: boolean | Partial<MetricSettings>) {
-  initRoot()
   const settings = normalizeMetricSettings(next)
   if (
     settings.countReasoning === metricSettings.countReasoning &&
@@ -1022,10 +935,8 @@ export function configure(next: boolean | Partial<MetricSettings>) {
       queueChange(state.serverID, state.sessionID, "structural")
       queueChange(state.serverID, state.sessionID, "live")
     }
-  } else {
-    for (const id of liveSignals.keys()) pendingLive.add(id)
   }
-  for (const id of structuralSignals.keys()) pendingStructural.add(id)
+  for (const id of listeners.keys()) pendingStructural.add(id)
   pendingGlobal = true
   flushPending()
 }
@@ -1078,7 +989,6 @@ export function snapshot(serverID: string, sessionID: string): Snapshot {
   // Plain field update, no bump, so this cannot loop a render.
   state.touched = Date.now()
 
-  // A fresh object so a memo reading `version()` always propagates.
   return {
     running: state.running,
     live: state.live,
@@ -1166,10 +1076,10 @@ function modelRunInfoOf(state: SessionState, model: string): RunInfo {
  * history status is the family's aggregate. Results are cached until the
  * next structural change. Live deltas mutate the referenced windows only.
  */
-export function snapshotFamily(serverID: string, rootID: string, ids = familyIDsOf(serverID, rootID)): Snapshot {
+export function snapshotFamily(serverID: string, rootID: string, ids = familyIDsOf(serverID, rootID), includeDiscovery = true): Snapshot {
   const cacheKey = key(serverID, rootID)
-  const signature = ids.join("\n")
-  const versions = ids.map((id) => signalValue(structuralSignals, key(serverID, id))).join(",")
+  const signature = `${includeDiscovery}\n${ids.join("\n")}`
+  const versions = ids.map((id) => structuralVersions.get(key(serverID, id)) ?? 0).join(",")
   const cached = familyCache.get(cacheKey)
   if (cached && cached.signature === signature && cached.versions === versions) {
     familyCache.delete(cacheKey)
@@ -1185,17 +1095,20 @@ export function snapshotFamily(serverID: string, rootID: string, ids = familyIDs
   const present = states.filter((state): state is SessionState => state !== undefined)
 
   const steps = states.map((state) => state?.entriesVersion ?? 0).join(",")
-  const entries = new Map<string, StepEntry>()
-  for (const [index, sessionID] of ids.entries()) {
-    const state = states[index]
-    if (!state) continue
-    for (const entry of state.entries.values()) {
-      let copy = familyEntryCopies.get(entry)
-      if (!copy) {
-        copy = { ...entry, sessionID }
-        familyEntryCopies.set(entry, copy)
+  let entries = cached?.signature === signature && cached.steps === steps ? cached.snapshot.entries : undefined
+  if (!entries) {
+    entries = new Map<string, StepEntry>()
+    for (const [index, sessionID] of ids.entries()) {
+      const state = states[index]
+      if (!state) continue
+      for (const entry of state.entries.values()) {
+        let copy = familyEntryCopies.get(entry)
+        if (!copy) {
+          copy = { ...entry, sessionID }
+          familyEntryCopies.set(entry, copy)
+        }
+        entries.set(`${sessionID}:${entry.id}`, copy)
       }
-      entries.set(`${sessionID}:${entry.id}`, copy)
     }
   }
 
@@ -1226,15 +1139,16 @@ export function snapshotFamily(serverID: string, rootID: string, ids = familyIDs
 
   const cappedStates = states.slice(0, MAX_DESCENDANTS + 1)
   const statuses = cappedStates.map((state) => state?.history ?? "idle")
-  if (states[0]?.discovery) statuses.push(states[0].discovery)
+  const discovery = includeDiscovery ? states[0]?.discovery : undefined
+  if (discovery) statuses.push(discovery)
   if (ids.length > MAX_DESCENDANTS + 1) statuses.push("partial")
   const countStatus = (status: HistoryStatus) => statuses.filter((item) => item === status).length
-  const progressTotal = cappedStates.length + (states[0]?.discovery ? 1 : 0)
+  const progressTotal = cappedStates.length + (discovery ? 1 : 0)
   const historyReason =
     cappedStates.find((state) => state?.history === "failed")?.historyReason ??
-    (states[0]?.discovery === "failed" ? states[0].discoveryReason : undefined) ??
+    (discovery === "failed" ? states[0]?.discoveryReason : undefined) ??
     cappedStates.find((state) => state?.history === "partial")?.historyReason ??
-    (states[0]?.discovery === "partial" ? states[0].discoveryReason : undefined) ??
+    (discovery === "partial" ? states[0]?.discoveryReason : undefined) ??
     (ids.length > MAX_DESCENDANTS + 1 ? "descendant-limit" as const : undefined)
   const merged: Snapshot = {
     running: runningStates.length > 0,
@@ -1925,6 +1839,7 @@ function removeSession(serverID: string, sessionID: string) {
   abortBackfill(id)
   abortBackfill(`tree:${id}`)
   sessions.delete(id)
+  structuralVersions.delete(id)
   familyCache.delete(id)
   invalidateFamilyCaches(serverID, affected)
   // A pending list response can still contain the deleted child.
@@ -1932,19 +1847,19 @@ function removeSession(serverID: string, sessionID: string) {
     if (!member.startsWith(`${serverID}\n`) || state.discovery !== "loading") continue
     abortBackfill(`tree:${member}`)
     state.discovery = "idle"
+    affected.add(state.sessionID)
   }
   for (const root of affected) {
     queueExact(serverID, root, "membership")
     queueExact(serverID, root, "structural")
   }
-  refreshMembers()
   flushPending()
 }
 
 // The host refreshes its activity list asynchronously on server.connected.
 // Observe status only for work that was already open at disconnect. Never
 // close an unconfirmed interval at the reconnect time (it may be hours old).
-export function reconcileActivity(serverID: string, sessionID: string, data: Data) {
+export function reconcileActivity(serverID: string, sessionID: string, data: TrackerSource) {
   const state = sessions.get(key(serverID, sessionID))
   if (!state?.reconciling || data.session?.status?.(sessionID) === "running") return
   state.reconciling = false
@@ -1958,7 +1873,7 @@ export function reconcileActivity(serverID: string, sessionID: string, data: Dat
   notify(state)
 }
 
-function reconnect(serverID: string, data: Data) {
+function reconnect(serverID: string, data: TrackerSource) {
   // Counters observed before the disconnect may be stale now: the next
   // discovery snapshot is authoritative until a fresh live event arrives.
   pendingUsage.delete(serverID)
@@ -1980,7 +1895,6 @@ function reconnect(serverID: string, data: Data) {
     queueExact(serverID, state.sessionID, "membership")
     queueExact(serverID, state.sessionID, "structural")
   }
-  refreshMembers()
   flushPending()
 }
 
@@ -2067,8 +1981,7 @@ function formSettled(serverID: string, sessionID: string, formID: string, at: nu
  * backoff out of model time and stops the TTFT count-up. The next
  * `session.step.started` starts a fresh attempt.
  */
-export function attach(data: Data, serverID: string) {
-  initRoot()
+export function attach(data: TrackerSource, serverID: string) {
   // One subscription set per server: a reconnect presenting a new data object
   // for the same server must withdraw the old object's handlers, or events
   // both objects emit would be counted twice.
@@ -2081,15 +1994,11 @@ export function attach(data: Data, serverID: string) {
 
   const attachment: Attachment = { data, unsubscribes: [] }
   attachments.set(serverID, attachment)
-  const on = ((type: string, handler: (event: never) => void) => {
-    const subscribe = data.on as unknown as (
-      type: string,
-      handler: (event: never) => void,
-    ) => () => void
-    const unsubscribe = subscribe(type, handler)
+  const on: TrackerSource["on"] = (type, handler) => {
+    const unsubscribe = data.on(type, handler)
     attachment.unsubscribes.push(unsubscribe)
     return unsubscribe
-  }) as typeof data.on
+  }
 
   const stale = (event: { created: number; data: { sessionID: string; assistantMessageID?: string } }) => {
     const state = sessions.get(key(serverID, event.data.sessionID))
@@ -2104,8 +2013,8 @@ export function attach(data: Data, serverID: string) {
     return Boolean(live.stepID && id && live.stepID !== id)
   }
   const register = () => {
-    on("server.connected", () => batch(() => reconnect(serverID, data)))
-    on("session.deleted", (event) => batch(() => removeSession(serverID, event.data.sessionID)))
+    on("server.connected", () => batchSeeds(() => reconnect(serverID, data)))
+    on("session.deleted", (event) => batchSeeds(() => removeSession(serverID, event.data.sessionID)))
     on("session.usage.updated", (event) => {
       const { sessionID, tokens } = event.data
       const usage = { tokens, revision: ++familyRevision, live: true }
@@ -2231,14 +2140,13 @@ export function attach(data: Data, serverID: string) {
       stop(serverID, event.data.sessionID, event.created)
     })
     on("session.revert.committed", (event) => {
-      batch(() => reset(serverID, event.data.sessionID))
+      batchSeeds(() => reset(serverID, event.data.sessionID))
     })
   }
 
   try {
-    if (owner) runWithOwner(owner, register)
-    else register()
-    if (replacing) batch(() => reconnect(serverID, data))
+    register()
+    if (replacing) batchSeeds(() => reconnect(serverID, data))
   } catch (error) {
     // Never leave a half-registered server attached: a retry must be able to
     // register every handler, not just the ones after the failure point.

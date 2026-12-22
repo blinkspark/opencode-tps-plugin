@@ -1,13 +1,8 @@
 import type { SessionMessageInfo } from "@opencode/client/promise"
-import type { MountedSession } from "@opencode/plugin/gui"
-import * as tracker from "./tracker"
-
-type Data = MountedSession["server"]["data"]
+import * as tracker from "./tracker.ts"
 
 /**
- * Seed run time and session-average steps from a transcript page. Shared by
- * the header badge (loaded messages plus silently fetched older history) and
- * the details panel, which may mount before the badge seeds this session.
+ * Seed run time and session-average steps from a transcript page.
  * Observed steps win over these entries when both refer to the same
  * assistantMessageID, and repeated reads are idempotent.
  */
@@ -81,25 +76,4 @@ export function seedTranscript(
       tokenCount(message.tokens.reasoning),
     )
   }
-}
-
-/**
- * Seed the already-loaded transcript of every session in a family (the
- * routed session plus its subagent descendants) into their own buckets.
- * Members the client has not synced simply contribute no messages; the
- * server backfill covers them.
- */
-export function seedLoadedFamily(
-  data: Data,
-  serverID: string,
-  familyIDs: readonly string[],
-  countReasoning: boolean,
-) {
-  tracker.batchSeeds(() => {
-    for (const sessionID of familyIDs) {
-      if (data.session.missing(sessionID)) continue
-      const messages = data.session.message.list(sessionID)
-      if (messages.length) seedTranscript(messages, serverID, sessionID, countReasoning)
-    }
-  })
 }

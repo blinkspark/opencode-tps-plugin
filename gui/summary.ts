@@ -3,8 +3,8 @@ import {
   rateOf,
   type SessionSummary,
   type Totals,
-} from "./metrics"
-import type { Snapshot } from "./tracker"
+} from "./core/metrics.ts"
+import type { Snapshot } from "./core/tracker.ts"
 
 export interface CacheTotals {
   input: number

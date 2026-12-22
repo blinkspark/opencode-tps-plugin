@@ -1,6 +1,6 @@
 /** @jsxImportSource @opentui/solid */
 
-import { createEffect, createMemo, createSignal, onCleanup } from "solid-js"
+import { Show, batch, createComputed, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
 import { Plugin } from "@opencode/plugin/tui"
 import type { Context } from "@opencode/plugin/tui/plugin"
 import {
@@ -9,13 +9,14 @@ import {
   fetchHistory,
   readWithRetry,
   setServerConcurrency,
-} from "./gui/history"
-import { seedTranscript } from "./gui/seed"
+} from "../gui/core/history.ts"
+import { seedTranscript } from "../gui/core/seed.ts"
 import {
   TICK_MS,
   familyLiveRate,
   familyLiveTokens,
   formatCompactDuration,
+  formatExactNumber,
   formatPercent,
   formatRate,
   formatSeconds,
@@ -27,8 +28,8 @@ import {
   sumTokenUsage,
   totalsOf,
   trackOf,
-} from "./gui/metrics"
-import * as tracker from "./gui/tracker"
+} from "../gui/core/metrics.ts"
+import * as tracker from "../gui/core/tracker.ts"
 
 const PANEL_ID = "blinkspark-tps-meter.details"
 const BACKFILL_LIMIT = HISTORY_PAGE_LIMIT * MAX_HISTORY_PAGES
@@ -61,9 +62,22 @@ function useSessionView(
   sessionID: string,
   options: ReturnType<typeof readOptions>,
 ) {
+  const [version, bumpVersion] = createSignal(0)
+  const [membership, bumpMembership] = createSignal(0)
+  onCleanup(tracker.subscribe(serverID, sessionID, (changed) => batch(() => {
+    if (changed) bumpMembership((value) => value + 1)
+    bumpVersion((value) => value + 1)
+  })))
+
   const ids = createMemo(() => {
-    tracker.membershipVersionFor(serverID, sessionID)
+    membership()
     return options.includeSubagents ? tracker.familyIDsOf(serverID, sessionID) : [sessionID]
+  }, undefined, {
+    equals: (previous, next) => previous.length === next.length && previous.every((id, index) => id === next[index]),
+  })
+
+  createComputed(() => {
+    onCleanup(tracker.retainFamily(serverID, ids()))
   })
 
   createEffect(() => {
@@ -75,9 +89,8 @@ function useSessionView(
   })
 
   createEffect(() => {
-    tracker.versionFor(serverID, sessionID)
-    const discovery = tracker.discoveryStatus(serverID, sessionID) ?? "idle"
-    if (!options.includeSubagents || discovery !== "idle") return
+    membership()
+    if (!options.includeSubagents || tracker.discoveryStatus(serverID, sessionID) !== "idle") return
 
     let reason: Parameters<typeof tracker.setDiscovery>[3]
     void readWithRetry(
@@ -94,11 +107,11 @@ function useSessionView(
   })
 
   createEffect(() => {
+    membership()
     const members = ids()
     setServerConcurrency(serverID, 4)
 
     for (const id of members) {
-      tracker.versionFor(serverID, id)
       if (tracker.historyStatus(serverID, id) !== "idle") continue
 
       let reason: Parameters<typeof tracker.setHistory>[3]
@@ -123,9 +136,8 @@ function useSessionView(
 
   const [tick, setTick] = createSignal(0)
   const snapshot = createMemo(() => {
-    tracker.membershipVersionFor(serverID, sessionID)
-    tracker.versionFor(serverID, sessionID)
-    return tracker.snapshotFamily(serverID, sessionID, ids())
+    version()
+    return tracker.snapshotFamily(serverID, sessionID, ids(), options.includeSubagents)
   })
 
   createEffect(() => {
@@ -233,6 +245,9 @@ function statusLine(view: SessionView) {
   if (view.cacheRate !== undefined) {
     pieces.push(`cache ${view.cacheIncomplete ? "≥" : ""}${formatPercent(view.cacheRate)}`)
   }
+  if (view.state.history === "partial" || view.state.history === "failed") {
+    pieces.push(`history ${view.state.history}`)
+  }
 
   return pieces.join(" · ")
 }
@@ -291,6 +306,7 @@ function TpsDetails(props: {
     .sort((left, right) => right.totals.tokens - left.totals.tokens))
   const lines = createMemo(() => {
     const current = view()
+    const history = current.state.historyProgress
     const rows = [
       `Live TPS: ${current.liveRate === undefined ? "—" : `~${formatRate(current.liveRate)} tok/s (${formatTokens(current.liveTokens)} tokens)`}`,
       `Previous step: ${previousStepLine(current)}`,
@@ -298,8 +314,11 @@ function TpsDetails(props: {
       `Run time: ${formatCompactDuration(current.runMs)} · model ${formatCompactDuration(current.modelRunMs)} · tools ${formatCompactDuration(current.toolRunMs)}`,
       `TTFT: ${ttftLine(current)}`,
       `Cache hit: ${current.cacheRate === undefined ? "unavailable" : `${current.cacheIncomplete ? "≥" : ""}${formatPercent(current.cacheRate)}`}`,
-      `History: ${current.state.history} · ${current.state.historyProgress.complete}/${current.state.historyProgress.discovered} sessions complete`,
+      `History: ${current.state.history} · ${history.complete}/${history.total} reads complete`,
     ]
+    if (current.state.historyReason === "history-limit") {
+      rows.push(`Backfill limit: ${formatExactNumber(BACKFILL_LIMIT)} assistant messages per session.`)
+    }
 
     const models = modelRows()
     if (models.length > 1) {
@@ -345,15 +364,19 @@ export default Plugin.define({
 
     const removeStatus = context.ui.slot({
       append: "prompt.footer.status",
-      render: ({ sessionID, mode }) => sessionID && mode === "normal"
-        ? <TpsStatus context={context} serverID={serverID} sessionID={sessionID} options={options} />
-        : null,
+      render: (input) => (
+        <Show when={input.mode === "normal" && input.sessionID} keyed>
+          {(sessionID) => <TpsStatus context={context} serverID={serverID} sessionID={sessionID} options={options} />}
+        </Show>
+      ),
     })
     const removePanel = context.ui.slot({
       append: "session.panel",
-      render: (panel) => panel.name === PANEL_ID
-        ? <TpsDetails context={context} serverID={serverID} sessionID={panel.sessionID} options={options} />
-        : null,
+      render: (panel) => (
+        <Show when={panel.name === PANEL_ID && panel.sessionID} keyed>
+          {(sessionID) => <TpsDetails context={context} serverID={serverID} sessionID={sessionID} options={options} />}
+        </Show>
+      ),
     })
 
     context.keymap.layer(() => ({

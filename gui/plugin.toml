@@ -1,0 +1,15 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "blinkspark-tps-meter"
+name = "TPS statistics"
+version = "0.3.0"
+contract = "1.22"
+entry = "init.ts"
+description = "Live TPS, run time, TTFT and cache statistics for a session and its subagents"
+capabilities = ["workspace-write"] # Native Save-As for explicit exports
+
+[[stores]]
+name = "globalPreferences"
+
+[[stores]]
+name = "sessionView"
+scope = "session"
