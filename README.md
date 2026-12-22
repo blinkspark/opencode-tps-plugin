@@ -136,12 +136,7 @@ See the [optimization roadmap (in Chinese)](https://github.com/blinkspark/openco
 
 ## Publishing
 
-```bash
-npm login --registry=https://registry.npmjs.org/
-npm publish        # publishConfig already targets the official registry and public access
-```
-
-`prepublishOnly` checks types, runs the offline regression suite and verifies the npm archive contents. See [docs/PUBLISH.md](https://github.com/blinkspark/opencode-tps-plugin/blob/main/docs/PUBLISH.md) for the full release flow, 2FA handling, verification and common errors.
+Push an annotated `v<version>` tag after updating `package.json`, `package-lock.json` and `gui/plugin.toml` to the same version. GitHub Actions runs the checks and publishes to npm using Trusted Publishing (OIDC); no npm token or local `npm publish` command is needed. The one time setup and full release steps are in [docs/PUBLISH.md](https://github.com/blinkspark/opencode-tps-plugin/blob/main/docs/PUBLISH.md).
 
 ## Structure
 
@@ -357,12 +352,7 @@ npm run benchmark  # 长会话抽样/并发基准（输出 JSON）
 
 ## 发布
 
-```bash
-npm login --registry=https://registry.npmjs.org/
-npm publish        # publishConfig 已指向官方 registry 且为 public access
-```
-
-`prepublishOnly` 会执行类型检查、离线回归和发布包清单检查。完整的发布流程、2FA 处理、验证与常见错误见 [docs/PUBLISH.md](https://github.com/blinkspark/opencode-tps-plugin/blob/main/docs/PUBLISH.md)。
+将 `package.json`、`package-lock.json` 和 `gui/plugin.toml` 更新为相同版本后，推送带注释的 `v<版本号>` 标签。GitHub Actions 会运行检查并通过 npm Trusted Publishing（OIDC）自动发布；无需 npm token，也无需在本机执行 `npm publish`。首次配置和完整步骤见 [docs/PUBLISH.md](https://github.com/blinkspark/opencode-tps-plugin/blob/main/docs/PUBLISH.md)。
 
 ## 结构
 

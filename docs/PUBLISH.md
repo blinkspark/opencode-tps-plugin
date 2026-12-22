@@ -1,28 +1,29 @@
 # 发布流程
 
-本文记录 `@blinkspark/opencode-tps-plugin` 发布到 npm 的完整步骤。发布不可逆：**同一个版本号一旦发布成功就不能覆盖**，改代码后必须升版本。
+`@blinkspark/opencode-tps-plugin` 通过 GitHub Actions 发布到 npm。发布不可逆：**同一个版本号一旦发布成功就不能覆盖**，改代码后必须升版本。
 
 ## 0. 前置条件
 
 | 项 | 要求 |
 | --- | --- |
-| npm 账号 | `blinkspark`，拥有 `@blinkspark` scope（用户名即 scope，无需建 organization） |
-| 发布源 | `https://registry.npmjs.org/`（已写入 `package.json` 的 `publishConfig`） |
-| 可见性 | public（`publishConfig.access`） |
-| 工作区 | 干净的 git 工作区，类型检查、离线回归和打包检查通过 |
-
-本机日常 `npm install` 走的是淘宝镜像，**发布必须走官方源**。`publishConfig` 只影响发布，不影响日常安装，无需切换 `~/.npmrc`。
+| npm 包 | `@blinkspark/opencode-tps-plugin` 已由 `blinkspark` 账号管理 |
+| GitHub 仓库 | `blinkspark/opencode-tps-plugin` |
+| 发布触发 | 推送格式为 `v<major>.<minor>.<patch>` 的 Git 标签 |
+| 发布认证 | npm Trusted Publishing；不需要 GitHub secret 或长期 npm token |
 
 ## 1. 发布前检查
 
-```bash
-cd /e/dev/opencode-tps-plugin
+本机可在准备发布前运行：
 
-git status                     # 应为 clean
+```bash
+npm ci
 npm run typecheck
-npm run verify                 # 离线回归：指标、tracker 和模拟 Desktop GUI 宿主
-npm run verify:pack            # npm pack --dry-run 并检查文件清单
+npm run verify
+npm run verify:pack
+npm run benchmark
 ```
+
+GitHub Actions 也会在标签对应的提交上运行 `prepublishOnly` 检查和 benchmark。`prepublishOnly` 会执行类型检查、离线回归与 npm 包清单检查。
 
 `npm pack --dry-run` 预期包含：
 
@@ -41,86 +42,48 @@ src/tui.tsx
 src/index.ts
 ```
 
-Desktop 2.6.6 通过 `./gui-experimental` 解析 `gui/plugin.toml`，并直接加载其 `entry`；本地可用 `opencode-desktop --plugin-dir ./gui --plugin-hot` 验证。包内不应出现 `dist/`、`node_modules/`、`package-lock.json`、`scripts/`（仅开发用）或 `*.tgz`。
+Desktop 2.6.6 通过 `./gui-experimental` 解析 `gui/plugin.toml`，并直接加载其 `entry`。包内不应出现 `dist/`、`node_modules/`、`package-lock.json`、`scripts/` 或 `*.tgz`。
 
-## 2. 登录官方 registry
+## 2. 一次性配置 npm Trusted Publishing
 
-npm 的登录凭证按 registry 存储，**必须显式指定官方源**：
+发布 workflow 必须先存在于 GitHub，然后才能在 npm 上登记。将 `.github/workflows/publish.yml` 推送到仓库后：
 
-```bash
-npm login --registry=https://registry.npmjs.org/
-npm whoami --registry=https://registry.npmjs.org/   # 应输出 blinkspark
-```
+1. 打开 npm 上 `@blinkspark/opencode-tps-plugin` 的 **Settings → Trusted Publishers**。
+2. 添加 **GitHub Actions** publisher：
+   - Organization or user: `blinkspark`
+   - Repository: `opencode-tps-plugin`
+   - Workflow filename: `publish.yml`
+   - Environment name: 留空
+   - 允许的操作: **npm publish**
+3. 保存配置。npm 要求新建 publisher 后 2 天内完成首次成功发布；配置 workflow 后尽快发布 `0.4.0`，完成绑定。
 
-如果 `whoami` 不是 `blinkspark`，先 `npm logout --registry=https://registry.npmjs.org/` 再重新登录。
+Workflow 使用 Node.js 24 和 npm CLI 11.5.1 或更新版本，通过 GitHub OIDC 取得短期发布凭证。npm 会自动为公开 GitHub 仓库上的公开包生成 provenance。无需在 GitHub secrets 或仓库 `.npmrc` 中放置 npm token。
 
-## 3. 处理 2FA（首次发布会遇到）
+## 3. 发布一个版本
 
-账号开启 2FA 后，直接 `npm publish` 会返回：
-
-```
-npm error code E403
-npm error 403 Forbidden - PUT https://registry.npmjs.org/@blinkspark%2fopencode-tps-plugin
-npm error Two-factor authentication or granular access token with bypass 2fa enabled is required to publish packages.
-```
-
-这不是包名或权限问题，是缺少一次性验证码。两种处理方式：
-
-### 方式 A：发布时带 OTP
-
-打开验证器 App，取 6 位动态码后立即执行（验证码约 30 秒过期）：
+先提交源码，再准备独立的版本提交。以下以补丁版本为例：
 
 ```bash
-npm publish --otp=123456
+npm version patch --no-git-tag-version
+version=$(node -p 'require("./package.json").version')
+# 把 gui/plugin.toml 的 version 同步为 $version
+git add package.json package-lock.json gui/plugin.toml
+git commit -m "chore: release $version"
+git tag -a "v$version" -m "v$version"
+git push origin main "v$version"
 ```
 
-### 方式 B：创建可绕过 2FA 的 Granular Token
+推送 `v*` 标签会启动 `.github/workflows/publish.yml`。它会检查标签、package.json、lockfile 和 GUI manifest 的版本一致性，运行 benchmark，再由 `npm publish` 执行 `prepublishOnly` 检查并发布到官方 npm registry。发布状态和日志可在 GitHub 仓库的 **Actions → publish** 查看。
 
-1. 打开 <https://www.npmjs.com/settings/blinkspark/tokens>
-2. **Generate New Token → Granular Access Token**
-3. 配置：
-   - Permissions: **Read and write**
-   - Packages: **All packages**（或限定 `@blinkspark/*`）
-   - 勾选 **Bypass two-factor authentication**
-4. 复制 token（`npm_...`），在本机配置：
-
-```bash
-npm config set --location=user //registry.npmjs.org/:_authToken=npm_你的token
-```
-
-之后 `npm publish` 不再需要 OTP。
-
-> token 等同账号写权限：不要提交到仓库、不要贴到聊天或日志里。CI 中用 `NPM_TOKEN` secret + `.npmrc` 的 `${NPM_TOKEN}` 引用。
-
-## 4. 发布
-
-```bash
-npm publish
-```
-
-`prepublishOnly` 会自动执行：
-
-```
-npm run typecheck && npm run verify && npm run verify:pack
-```
-
-`publishConfig` 自动确保：
-
-- 发布到 `https://registry.npmjs.org/`
-- `access: public`
-
-成功输出类似：
-
-```
-npm notice Publishing to https://registry.npmjs.org/ with tag latest and public access
-+ @blinkspark/opencode-tps-plugin@0.4.0
-```
-
-## 5. 发布后验证
+发布完成后可检查：
 
 ```bash
 npm view @blinkspark/opencode-tps-plugin version --registry=https://registry.npmjs.org/
 ```
+
+已推送的标签只使用一次。若发布失败，先修复失败原因；如果 npm 已接受该版本，则不要重跑或移动标签，准备一个新版本。
+
+## 4. 发布后验证
 
 安装到 OpenCode：
 
@@ -151,36 +114,18 @@ opencode api plugin.gui --param id=blinkspark-tps-meter
 - `/tps` 能打开详情面板，显示模型统计和最近步骤
 - 每个会话的自动回填最多读取 2,000 条 assistant 消息；还有更早历史时显示 `partial`
 
-## 6. 版本迭代
-
-npm 不允许覆盖已发布版本。先提交已验证的源码，再单独准备版本提交和带注释的标签。以下以补丁版本为例：
-
-```bash
-npm version patch --no-git-tag-version
-version=$(node -p 'require("./package.json").version')
-# 将 gui/plugin.toml 的 version 同步为 $version，再执行第 1 节检查
-git add package.json package-lock.json gui/plugin.toml
-git commit -m "chore: release $version"
-git tag -a "v$version" -m "v$version"
-git push origin main "v$version"
-```
-
-标签只创建一次。确认 CI 通过后由发布人手动执行第 4 节的 `npm publish`，再按第 5 节验证。若标签已推送后需要改代码，准备新版本，不移动旧标签。
-
-## 7. 常见错误
+## 5. 常见错误
 
 | 错误 | 原因 | 处理 |
 | --- | --- | --- |
-| `E403 ... Two-factor authentication` | 缺少 OTP | `npm publish --otp=xxxxxx`，或使用 bypass 2FA 的 granular token |
-| `E403 ... not have permission` | 账号不属于 `@blinkspark` scope | 用 `blinkspark` 账号登录，或改用账号 scope |
-| `E404 ... Not found` | 包名拼错，或 token 无该 scope 权限 | 检查包名与 token 权限 |
-| `E409 ... cannot publish over` | 版本号已存在 | `npm version patch` 后重发 |
-| `npm ERR! need auth` | 未登录，或登录到了淘宝镜像 | `npm login --registry=https://registry.npmjs.org/` |
-| 发布成功但 `opencode plugin add` 找不到 | 镜像同步延迟 / 安装源不是官方 | 等待同步，或用 `@0.4.0` 指定版本重试 |
+| npm `ENEEDAUTH` 或 GitHub Actions OIDC 错误 | npm Trusted Publisher 信息和 workflow 不匹配 | 核对 npm publisher 上的 GitHub 用户、仓库和 `publish.yml` 文件名，并确认 workflow 有 `id-token: write` |
+| `Release tag must match package.json` | 标签和 package.json 版本不一致 | 删除尚未推送的错误标签，使用匹配版本重新创建；已推送标签不要移动 |
+| `E409 ... cannot publish over` | 该版本已存在于 npm | 递增版本，重新提交版本变更并创建新标签 |
+| 发布成功但 `opencode plugin add` 找不到 | registry 镜像同步延迟 / 安装源不是官方 | 等待同步，或用 `@版本号` 指定版本重试 |
 | 桌面端出现两个 TPS 徽标 | 本地路径与 npm 包同时配置 | 删除全局配置里的本地路径条目后重载 |
 
-## 8. 安全检查
+## 6. 安全检查
 
-- `.npmrc`、`*.token`、`*.pem` 不得提交；当前仓库 `.gitignore` 已忽略 `node_modules/`、`*.log`、`.verify/`、`*.tgz`、`.npmrc`、`*.token`、`*.pem`、`.env`、`.env.*`；token 只写用户级 `~/.npmrc`，不要写项目级 `.npmrc`。
-- 发布前执行 `git diff --cached` 确认没有把 token 或本机绝对路径带进包。
-- token 泄露时立即到 npmjs.com 撤销并重新生成。
+- Trusted Publishing 使用短期 OIDC 凭证；不要新增 npm 发布 token 到 GitHub secrets、项目 `.npmrc` 或仓库文件。
+- 发布前执行 `git diff --cached` 确认没有把凭证或本机绝对路径带进提交和 npm 包。
+- 若过去配置过 npm 发布 token，确认 Trusted Publishing 工作正常后，在 npm 上撤销不再需要的 token。
