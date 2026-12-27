@@ -54,7 +54,7 @@ export function classifySlowSteps(points: readonly StepPoint[]): Set<string> {
   const slow = new Set<string>()
   const recentByModel = new Map<string, number[]>()
   for (const point of points) {
-    if (point.approx) continue
+    if (point.rate === undefined) continue
     const recent = recentByModel.get(point.model) ?? []
     if (recent.length >= 5 && point.rate < median(recent) * 0.5) slow.add(stepKey(point))
     recent.push(point.rate)
@@ -81,8 +81,8 @@ export function filterSteps(
     }
     if (filter.source === "live" && point.fromHistory) return false
     if (filter.source === "history" && !point.fromHistory) return false
-    if (filter.accuracy === "measured" && point.approx) return false
-    if (filter.accuracy === "estimated" && !point.approx) return false
+    if (filter.accuracy === "measured" && point.rate === undefined) return false
+    if (filter.accuracy === "estimated" && point.rate !== undefined) return false
     if (filter.wait === "long" && (point.invisible || !point.longWait)) return false
     if (filter.wait === "ordinary" && (point.invisible || point.longWait)) return false
     if (filter.wait === "invisible" && !point.invisible) return false

@@ -48,6 +48,7 @@ const {
   stepsToJson,
   stepsToMarkdown,
   sumTokenUsage,
+  timedRate,
   totalsOf,
   trackOf,
   uiLangFromLocale,
@@ -58,7 +59,7 @@ const guiCatalog = {
   "zh-CN": JSON.parse(readFileSync(new URL("../gui/locales/zh.json", import.meta.url))),
 }
 
-// ---- 1. A real 108s step from ses_e36ed12f9ffdpQuH27... -------------------
+// ---- 1. A real step whose provider flushed the output in one chunk ------
 // step.started.data.started = 1794375032216
 // first reasoning part      = 1794375181571  (149.4s later)
 // step.streamed             = 1794375184023
@@ -68,105 +69,69 @@ const startedAt = 1794375032216
 const firstOutputAt = 1794375181571
 const streamedAt = 1794375184023
 const end = 1794375184411
-const produced = 223 + 124
-
 const m = measureStep({
   startedAt,
   firstOutputAt,
   firstCountedAt: firstOutputAt,
+  firstDeltaAt: firstOutputAt,
   lastDeltaAt: streamedAt,
-  lastActivityAt: streamedAt,
   streamedAt,
   countedDeltas: 1,
   ignoredReasoning: false,
   end,
 })
 
-const oldTps = produced / ((end - startedAt) / 1_000)
-const newTps = rateOf(produced, m.genMs)
-console.log("long-wait step:", {
-  ...m,
-  waitS: +(m.waitMs / 1_000).toFixed(1),
-  genS: +(m.genMs / 1_000).toFixed(2),
-  oldTps: +oldTps.toFixed(2),
-  newTps: +newTps.toFixed(2),
-})
-
-assert.equal(m.reliable, false, "one-shot flush is not a reliable window")
-assert.equal(m.approx, true, "should carry the ~ marker")
-assert.equal(m.longWait, true, "149s wait must be flagged")
+assert.equal(m.genMs, undefined, "one-shot flush has no measurable generation timing")
 assert.ok(m.waitMs > LONG_WAIT_MS)
-assert.ok(m.genMs < 5_000, "genMs must exclude the 149s wait")
-assert.ok(newTps > 50, "avg must not be ~1.8 tok/s anymore")
-assert.ok(newTps > oldTps * 10, "avg must be far above the old full-step value")
 
 const flush = measureStep({
-  startedAt: 1_000, firstOutputAt: 121_000, firstCountedAt: 121_000, lastDeltaAt: 121_000,
-  lastActivityAt: 121_000, streamedAt: 121_000, countedDeltas: 1, ignoredReasoning: false, end: 121_200,
+  startedAt: 1_000, firstOutputAt: 121_000, firstCountedAt: 121_000, firstDeltaAt: 121_000, lastDeltaAt: 121_060,
+  streamedAt: 123_000, countedDeltas: 5, ignoredReasoning: false, end: 123_200,
 })
-assert.equal(flush.genMs, 250, "same-ms visible flush excludes its 120s wait")
+assert.equal(flush.genMs, undefined, "a late stream end cannot make a short burst measurable")
 assert.equal(flush.invisible, false)
 
-// ---- 2. totalsOf keeps waiting out of the denominator --------------------
+// ---- 2. Session throughput always uses request timing ---------------------
 const entries = [
-  { id: "a", tokens: 100, genMs: 1_000, waitMs: 0, approx: false, longWait: false, fromHistory: false, at: 1 },
-  { id: "b", tokens: 200, genMs: 2_000, waitMs: 108_000, approx: true, longWait: true, fromHistory: false, at: 2 },
-  { id: "c", tokens: 50, genMs: 500, waitMs: 0, approx: true, longWait: false, fromHistory: true, at: 3 },
+  { id: "a", tokens: 100, requestMs: 1_000, genMs: 800, waitMs: 200, longWait: false, fromHistory: false, at: 1 },
+  { id: "b", tokens: 200, requestMs: 110_000, waitMs: 108_000, longWait: true, fromHistory: false, at: 2 },
+  { id: "c", tokens: 50, requestMs: 500, requestApprox: true, waitMs: 0, longWait: false, fromHistory: true, at: 3 },
+  { id: "d", tokens: 100, requestMs: 0, waitMs: 0, longWait: false, fromHistory: true, at: 4 },
 ]
 const t = totalsOf(entries)
-console.log("totals:", t, "sessionTps:", +rateOf(t.tokens, t.ms).toFixed(2))
 
-assert.equal(t.tokens, 350)
-assert.equal(t.ms, 3_500, "waitMs must NOT enter the denominator")
-assert.equal(t.waitMs, 108_000, "waitMs is reported separately")
+assert.equal(t.tokens, 450)
+assert.equal(t.requestTokens, 350, "tokens without a usable duration cannot inflate the throughput")
+assert.equal(t.requestMs, 111_500, "request throughput includes first-token waits in every source")
+assert.equal(t.waitMs, 108_200, "waitMs is also reported separately")
 assert.equal(t.longWaitSteps, 1)
-assert.equal(t.steps, 3)
-assert.ok(rateOf(t.tokens, t.ms) > 90)
-assert.equal(t.approxMs, 2_500)
+assert.equal(t.steps, 4)
+assert.equal(t.requestSteps, 3)
+assert.equal(formatRate(timedRate(t.requestTokens, t.requestMs)), "3.1")
+assert.equal(t.requestApprox, true)
 
 // ---- 3. Normal streaming step stays precise and excludes TTFT -------------
 const n = measureStep({
   startedAt: 200,
   firstOutputAt: 1_000,
   firstCountedAt: 1_000,
+  firstDeltaAt: 1_000,
   lastDeltaAt: 5_000,
-  lastActivityAt: 5_000,
   streamedAt: 5_000,
   countedDeltas: 10,
   ignoredReasoning: false,
   end: 5_100,
 })
-console.log("normal step:", n)
-assert.equal(n.reliable, true)
-assert.equal(n.approx, false)
 assert.equal(n.genMs, 4_000)
 assert.equal(n.waitMs, 800)
-assert.equal(n.longWait, false)
 
-// ---- 4. Hidden reasoning with no visible event falls back -----------------
-const h = measureStep({
-  startedAt: 0,
-  firstOutputAt: 0,
-  firstCountedAt: 0,
-  lastDeltaAt: 0,
-  lastActivityAt: 0,
-  streamedAt: 3_000,
-  countedDeltas: 0,
-  ignoredReasoning: true,
-  end: 3_100,
-})
-console.log("hidden reasoning:", h)
-assert.equal(h.reliable, false)
-assert.ok(h.genMs >= 3_000, "falls back to full step duration")
-
-// With a real start, fully hidden output is reported as an invisible step: the
-// wait is measured and the full duration stays in the denominator.
+// ---- 4. Hidden reasoning has no generation measurement -------------------
 const invisible = measureStep({
   startedAt: 1_000,
   firstOutputAt: 0,
   firstCountedAt: 0,
+  firstDeltaAt: 0,
   lastDeltaAt: 0,
-  lastActivityAt: 0,
   streamedAt: 61_000,
   countedDeltas: 0,
   ignoredReasoning: true,
@@ -174,53 +139,31 @@ const invisible = measureStep({
 })
 assert.equal(invisible.invisible, true)
 assert.equal(invisible.waitMs, 60_000, "the whole attempt is the invisible wait")
-assert.equal(invisible.longWait, true)
-assert.equal(invisible.approx, true)
-assert.ok(invisible.genMs >= 60_000)
-const invisibleTotals = totalsOf([
-  {
-    id: "invisible",
-    tokens: 100,
-    genMs: invisible.genMs,
-    waitMs: invisible.waitMs,
-    approx: invisible.approx,
-    longWait: invisible.longWait,
-    fromHistory: false,
-    at: 1,
-    invisible: true,
-  },
-])
-assert.equal(invisibleTotals.invisibleSteps, 1)
-assert.equal(invisibleTotals.invisibleWaitMs, 60_000)
+assert.equal(invisible.genMs, undefined)
 const mixedWaits = totalsOf([
-  { ...invisible, tokens: 10 },
-  { ...n, tokens: 20 },
+  { ...invisible, tokens: 10, requestMs: 60_000, longWait: true },
+  { ...n, tokens: 20, requestMs: 4_800 },
   entries[1],
 ])
-assert.equal(mixedWaits.longWaitSteps, 1, "only excluded long waits count toward the exclusion note")
+assert.equal(mixedWaits.longWaitSteps, 1, "invisible waits are reported separately")
 assert.equal(mixedWaits.longWaitMs, 108_000)
 assert.equal(mixedWaits.ordinaryWaitMs, 800)
 assert.equal(mixedWaits.invisibleWaitMs, 60_000)
 
-// ---- 5. Tool-only step: window starts at the tool input, not the request --
-// TTFT itself is not computed here: tracker only uses firstTextAt for that.
+// ---- 5. Tool timing alone cannot measure generation ---------------------
 const tool = measureStep({
   startedAt: 1_000,
   firstOutputAt: 2_000,
   firstCountedAt: 0,
+  firstDeltaAt: 0,
   lastDeltaAt: 0,
-  lastActivityAt: 5_000,
   streamedAt: 6_000,
   countedDeltas: 0,
   ignoredReasoning: false,
   end: 6_100,
 })
-console.log("tool-only step:", tool)
-assert.equal(tool.reliable, false)
 assert.equal(tool.waitMs, 1_000, "wait ends at the first tool output")
-assert.equal(tool.genMs, 4_000, "window is tool output -> stream end")
-assert.equal(tool.longWait, false)
-assert.equal(rateOf(80, tool.genMs), 20)
+assert.equal(tool.genMs, undefined)
 
 // Tool activity after the provider stream must not extend the generation
 // window: step.streamed is the model boundary, tool.success comes later.
@@ -228,8 +171,8 @@ const afterStream = measureStep({
   startedAt: 1_000,
   firstOutputAt: 1_500,
   firstCountedAt: 1_500,
-  lastDeltaAt: 1_900,
-  lastActivityAt: 61_000,
+  firstDeltaAt: 1_500,
+  lastDeltaAt: 2_000,
   streamedAt: 2_000,
   countedDeltas: 5,
   ignoredReasoning: false,
@@ -353,6 +296,102 @@ const tokens = (output) => ({
 tracker.attach(data, "srv")
 const SES = { sessionID: "ses_test" }
 const snap = () => tracker.snapshot("srv", SES.sessionID)
+
+// Reproduce the 1,228 TPS report: 307 tokens appear in a 61 ms burst after
+// nearly 11 seconds. Both live completion and history must report 27.78 tok/s
+// of request throughput and leave generation TPS unavailable.
+{
+  const step = { sessionID: "ses_burst", assistantMessageID: "burst" }
+  const start = 500_000
+  const firstToken = start + 10_991
+  const streamEnd = start + 11_052
+  const usage = { ...tokens(175), reasoning: 132 }
+  emit("session.step.started", start, { ...step, started: start })
+  emit("session.reasoning.started", firstToken, step)
+  for (const offset of [10, 30, 60]) {
+    emit("session.text.delta", firstToken + offset, { ...step, delta: "Visible output" })
+  }
+  const burst = () => tracker.snapshot("srv", step.sessionID)
+  assert.equal(familyLiveRate(burst().lives, streamEnd), undefined, "a burst cannot inflate live TPS either")
+  emit("session.step.streamed", streamEnd, step)
+  emit("session.step.ended", streamEnd + 84, { ...step, tokens: usage })
+
+  const historyMessage = {
+    id: step.assistantMessageID, type: "assistant", tokens: usage,
+    time: { created: start, firstToken, streamed: streamEnd, completed: streamEnd + 84 },
+  }
+  seedTranscript([historyMessage], "srv", "burst_backfill", true, true)
+  const live = burst()
+  const history = tracker.snapshot("srv", "burst_backfill")
+  assert.equal(live.ttft.ms, 10_991)
+  assert.deepEqual(totalsOf(live.entries.values()), totalsOf(history.entries.values()))
+  for (const snapshot of [live, history]) {
+    const [point] = stepSeries(snapshot.entries.values())
+    assert.equal(point.rate, undefined)
+    assert.equal(point.requestMs, 11_052)
+    assert.equal(formatRate(point.requestRate), "28")
+    assert.equal(stepBars([point], { width: 400, height: 100, maxBars: 10 }).maxRate, point.requestRate)
+    const [exported] = JSON.parse(stepsToJson([point])).steps
+    assert.equal(exported.rateTps, null)
+    assert.equal(exported.genMs, null)
+    assert.equal(exported.requestTps, 27.78)
+  }
+}
+
+// A history page can supply a missed stream end before or after settlement.
+// Keep the same request and its live deltas in both orders.
+for (const historyFirst of [true, false]) {
+  const step = { sessionID: `ses_boundary_${historyFirst}`, assistantMessageID: "stream", model: { providerID: "p", id: "m" } }
+  const start = 550_000
+  const firstToken = start + 500
+  const streamEnd = start + 2_000
+  const settlement = start + 5_000
+  const usage = { ...tokens(100), reasoning: 20 }
+  const seed = (streamed) => seedTranscript([{
+    id: step.assistantMessageID, type: "assistant", model: step.model, tokens: usage,
+    time: { created: start, firstToken, streamed, completed: settlement },
+  }], "srv", step.sessionID, true, true)
+  const read = () => tracker.snapshot("srv", step.sessionID)
+  const entry = () => read().entries.get(step.assistantMessageID)
+
+  emit("session.step.started", start, { ...step, started: start })
+  emit("session.reasoning.started", firstToken, step)
+  for (const offset of [1_000, 1_300, 1_800]) {
+    emit("session.text.delta", start + offset, { ...step, delta: "streaming text" })
+  }
+  if (historyFirst) seed(streamEnd)
+  emit("session.step.ended", settlement, { ...step, tokens: usage })
+  if (!historyFirst) {
+    assert.equal(entry().requestMs, 5_000)
+    assert.equal(entry().requestApprox, true)
+    const estimated = stepBars(stepSeries(read().entries.values()), { width: 400, height: 100, maxBars: 10 })
+    assert.equal(estimated.average, 24)
+    assert.equal(estimated.averageApprox, true)
+    assert.equal(estimated.peakApprox, true)
+    seed(streamEnd)
+  }
+  const exact = entry()
+  assert.equal(exact.fromHistory, false)
+  assert.equal(exact.requestMs, 2_000)
+  assert.equal(exact.requestApprox, false)
+  assert.equal(exact.genMs, undefined, "reasoning.started alone cannot time counted reasoning tokens")
+  seed(streamEnd)
+  seed(0)
+  assert.equal(entry(), exact, "rereads cannot duplicate or downgrade the measurement")
+  assert.equal(read().entries.size, 1)
+  const [{ totals }] = groupTotalsByModel(read().entries.values())
+  assert.equal(timedRate(totals.requestTokens, totals.requestMs), 60)
+  assert.equal(totals.requestApprox, false)
+
+  tracker.configure({ countReasoning: false })
+  assert.equal(entry().genMs, 1_000, "excluding hidden reasoning restores the generation timing from live text deltas")
+  assert.equal(entry().requestMs, 2_000, "reasoning does not change the request duration")
+  assert.equal(entry().tokens, 100)
+  assert.equal(read().ttft.ms, 500)
+  assert.equal(read().ttft.approx, false)
+  assert.equal(read().ttftAverage.steps, 1)
+  tracker.configure({ countReasoning: true })
+}
 
 // Attempt 1 streams text and then fails. Its 500ms latency must not reach the
 // main display or the TTFT average, and its partial tokens must not enter the
@@ -860,7 +899,8 @@ for (const result of ["success", "failed"]) {
   assert.equal(current().live.lastActivityAt, 0)
   emit("session.step.ended", 4000, { ...next, tokens: tokens(10) })
   assert.equal(current().entries.get("next").invisible, true)
-  assert.equal(current().entries.get("next").genMs, 2000)
+  assert.equal(current().entries.get("next").genMs, undefined)
+  assert.equal(current().entries.get("next").requestMs, 2000)
 }
 
 {
@@ -926,8 +966,8 @@ emit("session.step.started", toolFirstAt, { ...toolFirstSES, started: toolFirstA
 emit("session.tool.input.started", toolFirstAt + 1_000, { ...toolFirstSES })
 emit("session.tool.input.ended", toolFirstAt + 2_000, { ...toolFirstSES, text: '{"x":1}' })
 emit("session.text.delta", toolFirstAt + 3_000, { ...toolFirstSES, delta: "aaa" })
-emit("session.text.delta", toolFirstAt + 3_100, { ...toolFirstSES, delta: "bbb" })
-emit("session.text.delta", toolFirstAt + 3_200, { ...toolFirstSES, delta: "ccc" })
+emit("session.text.delta", toolFirstAt + 3_300, { ...toolFirstSES, delta: "bbb" })
+emit("session.text.delta", toolFirstAt + 3_600, { ...toolFirstSES, delta: "ccc" })
 emit("session.step.streamed", toolFirstAt + 4_000, { ...toolFirstSES })
 emit("session.step.ended", toolFirstAt + 4_100, {
   ...toolFirstSES,
@@ -1245,16 +1285,17 @@ await history.backfillOnce("srv:ses_sync_throw", async () => {
 assert.equal(afterThrow, 1, "a synchronous failure releases the backfill slot")
 
 // Malformed historical timestamps must not create epoch-sized rates. A positive
-// start and an end at/after it are required; same-millisecond steps keep a 1 ms
-// floor so their tokens are not dropped.
+// start and an end at/after it are required. Same-millisecond steps stay in
+// history but do not contribute to request throughput.
 const badTimeSES = { sessionID: "ses_bad_time" }
 tracker.seedStep("srv", badTimeSES.sessionID, "bad_zero", 100, 0, 5_000)
 tracker.seedStep("srv", badTimeSES.sessionID, "bad_nan", 100, Number.NaN, 5_000)
 tracker.seedStep("srv", badTimeSES.sessionID, "bad_reverse", 100, 5_000, 4_000)
 tracker.seedStep("srv", badTimeSES.sessionID, "same_ms", 100, 5_000, 5_000)
 const sameMs = tracker.snapshot("srv", badTimeSES.sessionID)
-assert.equal(sameMs.entries.size, 1, "zero-length steps are kept with a floor")
-assert.equal(sameMs.entries.get("same_ms")?.genMs, 1)
+assert.equal(sameMs.entries.size, 1, "zero-length steps stay in history")
+assert.equal(sameMs.entries.get("same_ms")?.requestMs, 0)
+assert.equal(timedRate(sameMs.entries.get("same_ms").tokens, 0), undefined)
 tracker.seedStep("srv", badTimeSES.sessionID, "good_time", 100, 5_000, 6_000)
 assert.equal(tracker.snapshot("srv", badTimeSES.sessionID).entries.size, 2)
 tracker.seedStep("srv", badTimeSES.sessionID, "bad_tokens_nan", Number.NaN, 5_000, 6_000)
@@ -1634,8 +1675,8 @@ assert.equal(modelLabel(UNKNOWN_MODEL), "未知模型")
 assert.equal(modelLabel("anthropic/claude-sonnet-4"), "anthropic/claude-sonnet-4")
 
 const unordered = [
-  { id: "b", tokens: 200, genMs: 2_000, waitMs: 0, approx: false, longWait: false, fromHistory: false, at: 2_000, model: "p/b" },
-  { id: "a", tokens: 100, genMs: 1_000, waitMs: 500, approx: true, longWait: false, fromHistory: true, at: 1_000 },
+  { id: "b", tokens: 200, requestMs: 3_000, genMs: 2_000, waitMs: 0, longWait: false, fromHistory: false, at: 2_000, model: "p/b" },
+  { id: "a", tokens: 100, requestMs: 1_000, waitMs: 500, longWait: false, fromHistory: true, at: 1_000 },
 ]
 const series = stepSeries(unordered)
 const tied = [
@@ -1648,9 +1689,9 @@ for (const order of [tied, tied.toReversed()]) {
   assert.deepEqual(stepSeries(order).map((point) => `${point.id}/${point.sessionID}`), ["a/z", "b/a", "b/z"])
 }
 assert.deepEqual(series.map((point) => point.id), ["a", "b"], "the step series is chronological")
-assert.equal(series[0].rate, 100)
+assert.equal(series[0].requestRate, 100)
+assert.equal(series[0].rate, undefined, "transcript rows do not estimate generation TPS")
 assert.equal(series[0].model, UNKNOWN_MODEL, "a step without a model joins the unknown bucket")
-assert.equal(series[0].approx, true)
 assert.equal(series[0].invisible, false, "invisible defaults to false")
 assert.equal(series[1].model, "p/b")
 
@@ -1722,9 +1763,9 @@ const csv = stepsToCsv(
     {
       id: "s1",
       tokens: 100,
-      genMs: 1_000,
+      requestMs: 2_000,
+      requestApprox: true,
       waitMs: 0,
-      approx: true,
       longWait: true,
       fromHistory: false,
       at: 0,
@@ -1732,11 +1773,12 @@ const csv = stepsToCsv(
     },
   ]),
 )
-assert.ok(csv.startsWith("at,session,model,tokens,gen_ms,wait_ms,rate_tps,approx,long_wait,from_history,invisible\n"))
+const csvHeader = "at,session,model,tokens,gen_ms,wait_ms,rate_tps,approx,long_wait,from_history,invisible,request_ms,request_tps,request_approx\n"
+assert.ok(csv.startsWith(csvHeader))
 assert.ok(csv.includes('"p/m,""x"""'), "commas and quotes in model keys are CSV-escaped")
 assert.ok(csv.includes("1970-01-01T00:00:00.000Z"), "timestamps are ISO instants")
-assert.ok(csv.endsWith("100,1000,0,100,~,long-wait,,\n"), "flags ride in their own columns")
-assert.equal(stepsToCsv([]), "at,session,model,tokens,gen_ms,wait_ms,rate_tps,approx,long_wait,from_history,invisible\n")
+assert.ok(csv.endsWith("100,,0,,,long-wait,,,2000,50,~\n"), "request throughput never fills the generation columns")
+assert.equal(stepsToCsv([]), csvHeader)
 
 const summaryText = formatSessionSummary({
   avgSuffix: "~",
@@ -1762,7 +1804,7 @@ const summaryText = formatSessionSummary({
   note: "历史补全失败，部分历史未计入",
 })
 assert.ok(summaryText.includes("# TPS 会话统计"))
-assert.ok(summaryText.includes("会话平均：~42 tok/s"), "the estimate suffix and rounded rate survive")
+assert.ok(summaryText.includes("会话请求吞吐：~42 tok/s"), "the estimate suffix and rounded rate survive")
 assert.ok(summaryText.includes("本会话运行：≥"), "an incomplete history keeps the lower-bound marker")
 assert.ok(summaryText.includes("缓存命中率：87%"), "cache rate uses read / (input + read + write)")
 assert.ok(summaryText.includes("未知模型：~10 tok/s"), "per-model rows use the display label")
@@ -1803,10 +1845,10 @@ const point = (rate, overrides = {}) => ({
   at: 0,
   model: "p/m",
   tokens: 100,
-  genMs: 1_000,
+  requestMs: 100_000 / rate,
+  requestApprox: false,
+  requestRate: rate,
   waitMs: 0,
-  rate,
-  approx: false,
   longWait: false,
   fromHistory: false,
   invisible: false,
@@ -1826,7 +1868,7 @@ assert.equal(barSet.bars[0].last, false)
 const manyPoints = Array.from({ length: 1_000 }, (_, index) => point(index + 1, { at: index }))
 const sampledBars = stepBars(manyPoints, { width: 640, height: 96, maxBars: 240 })
 assert.ok(sampledBars.sampledCount <= 240, "sampling keeps the bar count bounded")
-assert.equal(sampledBars.bars[sampledBars.bars.length - 1].rate, 1_000, "the newest point is always sampled")
+assert.equal(sampledBars.bars[sampledBars.bars.length - 1].requestRate, 1_000, "the newest point is always sampled")
 assert.equal(sampledBars.bars[sampledBars.bars.length - 1].last, true)
 for (const count of [480, 150_000]) {
   const slow = stepBars(Array(count).fill(point(0.5)), { width: 640, height: 180, maxBars: 240 })
@@ -1841,25 +1883,27 @@ const peakPoints = Array.from({ length: 1_000 }, (_, index) =>
 )
 const peakBars = stepBars(peakPoints, { width: 640, height: 180, maxBars: 240 })
 assert.equal(peakBars.maxRate, 250)
-assert.equal(Math.max(...peakBars.bars.map((bar) => bar.rate)), 250, "the plotted peak matches the unbinned peak")
+assert.equal(Math.max(...peakBars.bars.map((bar) => bar.requestRate)), 250, "the plotted peak matches the unbinned peak")
 assert.ok(peakBars.bars.some((bar) => bar.id === "peak-1"), "the peak step itself is sampled")
-assert.equal(peakBars.bars[0].rate, 15, "the first step is sampled")
-assert.equal(peakBars.bars.at(-1).rate, 15, "the last step is sampled")
+assert.equal(peakBars.bars[0].requestRate, 15, "the first step is sampled")
+assert.equal(peakBars.bars.at(-1).requestRate, 15, "the last step is sampled")
 assert.equal(peakBars.sampledCount, 240)
 assert.ok(Math.abs(peakBars.average - (250 + 999 * 15) / 1_000) < 1e-9, "per-step average uses every point")
 
 const meanPair = stepBars(
   stepSeries([
-    { id: "mean-a", tokens: 100, genMs: 1_000, waitMs: 0, approx: false, longWait: false, fromHistory: false, at: 1, model: "p/m" },
-    { id: "mean-b", tokens: 90, genMs: 9_000, waitMs: 0, approx: false, longWait: false, fromHistory: false, at: 2, model: "p/m" },
+    { id: "mean-a", tokens: 100, requestMs: 1_000, genMs: 650, waitMs: 350, longWait: false, fromHistory: false, at: 1, model: "p/m" },
+    { id: "mean-b", tokens: 90, requestMs: 9_000, waitMs: 0, longWait: false, fromHistory: true, at: 2, model: "p/m" },
+    { id: "untimed", tokens: 500, requestMs: 0, waitMs: 0, longWait: false, fromHistory: true, at: 3, model: "p/m" },
   ]),
   { width: 640, height: 180, maxBars: 240 },
 )
-assert.equal(meanPair.sessionAverage, 19, "session average weights steps by generation time")
+assert.equal(meanPair.sessionAverage, 19, "session throughput weights all steps by request time")
 assert.equal(meanPair.average, 55, "per-step average weights every step equally")
+assert.equal(meanPair.total, 2, "requests without a duration stay out of the chart and both averages")
 
 const stableSource = [
-  { id: "stable-1", tokens: 20, genMs: 1_000, waitMs: 0, approx: false, longWait: false, fromHistory: false, at: 1, model: "p/m" },
+  { id: "stable-1", tokens: 20, requestMs: 1_000, waitMs: 0, longWait: false, fromHistory: true, at: 1, model: "p/m" },
 ]
 assert.equal(stepSeries(stableSource)[0], stepSeries(stableSource)[0], "unchanged entries reuse their chart point")
 
@@ -1923,7 +1967,7 @@ const enSummary = formatSessionSummary(
   "en",
 )
 assert.ok(enSummary.includes("# TPS session summary"), "English summary heading")
-assert.ok(enSummary.includes("Session average: ~42 tok/s"))
+assert.ok(enSummary.includes("Session request throughput: ~42 tok/s"))
 assert.ok(enSummary.includes("Session run: ≥"), "the lower-bound marker survives")
 assert.ok(enSummary.includes("Cache hit rate: 87%"))
 assert.ok(enSummary.includes("Unknown model: ~10 tok/s"), "per-model rows use the English label")
@@ -2005,30 +2049,36 @@ assert.deepEqual(mergedTtftByModel.get("p/b"), { totalMs: 200, steps: 1, longWai
 
 const liveA = {
   samples: [
-    { at: 9_000, chars: 400 },
-    { at: 9_500, chars: 400 },
+    { at: 9_000, chars: 240 },
+    { at: 9_300, chars: 280 },
+    { at: 9_600, chars: 280 },
   ],
-  firstCountedAt: 9_000,
+  textFirstCountedAt: 9_000,
+  reasoningFirstCountedAt: 0,
   ratio: 4,
-  stepChars: 400,
+  textChars: 800,
+  reasoningChars: 0,
   toolChars: 400,
   startedAt: 8_000,
   firstOutputAt: 9_000,
+  streamedAt: 0,
 }
 const liveB = {
-  samples: [{ at: 9_800, chars: 800 }],
-  firstCountedAt: 9_800,
+  ...liveA,
+  samples: [{ at: 9_400, chars: 200 }, { at: 9_650, chars: 300 }, { at: 9_900, chars: 300 }],
+  textFirstCountedAt: 9_400,
   ratio: 8,
-  stepChars: 800,
   toolChars: 0,
-  startedAt: 9_500,
+  startedAt: 9_200,
   firstOutputAt: 0,
 }
 assert.equal(familyLiveRate([liveA, liveB], 10_000), 300, "parallel members sum converted window tokens over the window")
-assert.equal(familyLiveRate([liveA], 10_000), 200, "a single member matches the plain live rate")
+assert.equal(familyLiveRate([liveA], 10_000), 200)
+assert.equal(familyLiveRate([liveA, { ...liveB, samples: [{ at: 9_900, chars: 8_000 }] }], 10_000), 200,
+  "a buffered member cannot inflate the family live rate")
 assert.equal(familyLiveRate([liveA, liveB], 30_000), undefined, "an empty window yields no rate, never ~0")
-assert.equal(familyLiveRate([{ ...liveA, firstCountedAt: 0 }], 10_000), undefined)
-assert.equal(familyLiveTokens([liveA, liveB]), 300)
+assert.equal(familyLiveRate([{ ...liveA, streamedAt: 9_900 }], 10_000), undefined, "tool settlement no longer shows live TPS")
+assert.equal(familyLiveTokens([liveA, liveB]), 400)
 assert.equal(familyFirstOutputAt([liveA, liveB]), 9_000)
 assert.equal(familyFirstOutputAt([liveB]), 0)
 assert.equal(familyStartedAt([liveA, liveB]), 8_000)
@@ -2064,9 +2114,8 @@ const taggedCsv = stepsToCsv(
       id: "s1",
       sessionID: "ses_child",
       tokens: 10,
-      genMs: 1_000,
+      requestMs: 1_000,
       waitMs: 0,
-      approx: false,
       longWait: false,
       fromHistory: true,
       at: 0,
@@ -2181,10 +2230,12 @@ famEmit("session.step.started", 200_000, {
   assistantMessageID: "msg_fam_child",
 })
 famEmit("session.text.delta", 200_900, { sessionID: "fam_child", delta: "wxyz" })
+famEmit("session.text.delta", 201_150, { sessionID: "fam_child", delta: "wxyz" })
+famEmit("session.text.delta", 201_400, { sessionID: "fam_child", delta: "wxyz" })
 const liveFam = tracker.snapshotFamily("srvfam", "fam_root")
 assert.equal(liveFam.running, true, "the family is running while the child streams")
 assert.equal(liveFam.lives.length, 1, "only the streaming member contributes a live state")
-assert.ok(familyLiveRate(liveFam.lives, 200_900) > 0, "the family live rate reads the child's stream")
+assert.ok(familyLiveRate(liveFam.lives, 201_400) > 0, "the family live rate reads the child's stream")
 famEmit("session.step.ended", 201_900, {
   sessionID: "fam_child",
   assistantMessageID: "msg_fam_child",
@@ -2346,6 +2397,7 @@ console.log("subagent family aggregation assertions passed.")
   for (const offset of [3_000, 4_000, 5_500]) {
     emit("session.text.delta", base + offset, { ...dynSES, assistantMessageID: "dyn1", delta: "answer", model: MODEL_A })
   }
+  emit("session.step.streamed", base + 5_500, { ...dynSES, assistantMessageID: "dyn1" })
   emit("session.step.ended", base + 6_500, {
     ...dynSES,
     assistantMessageID: "dyn1",
@@ -2380,7 +2432,7 @@ console.log("subagent family aggregation assertions passed.")
   assert.equal(tracker.snapshot("srv", "ses_dynhist").entries.get("rh1")?.tokens, 50)
 
   const projected = projectStepEntry(
-    { id: "p1", tokens: 1_000, genMs: 10_000, waitMs: 0, approx: true, longWait: false, fromHistory: true, at: 1, outputTokens: 100, reasoningTokens: 900 },
+    { id: "p1", tokens: 1_000, requestMs: 10_000, waitMs: 0, longWait: false, fromHistory: true, at: 1, outputTokens: 100, reasoningTokens: 900 },
     { countReasoning: false, longWaitMs: 10_000 },
   )
   assert.equal(projected.tokens, 100)
@@ -2391,7 +2443,7 @@ console.log("subagent family aggregation assertions passed.")
 {
   const mk = (id, overrides = {}) => ({
     id, at: 1_000, sessionID: "root", model: "p/m", tokens: 100, genMs: 1_000, waitMs: 0,
-    rate: 100, approx: false, longWait: false, fromHistory: false, invisible: false,
+    rate: 100, requestMs: 1_000, requestRate: 100, requestApprox: false, longWait: false, fromHistory: false, invisible: false,
     ...overrides,
   })
   const points = [
@@ -2401,7 +2453,7 @@ console.log("subagent family aggregation assertions passed.")
     mk("d", { at: 4 }),
     mk("e", { at: 5 }),
     mk("slow", { at: 6, rate: 10 }),
-    mk("hist", { at: 7, model: "p/other", fromHistory: true, approx: true }),
+    mk("hist", { at: 7, model: "p/other", fromHistory: true, rate: undefined, genMs: undefined }),
     mk("child", { at: 8, sessionID: "child", model: "p/other", longWait: true, waitMs: 20_000 }),
     mk("inv", { at: 9, sessionID: "child", model: "p/other", invisible: true, waitMs: 5_000 }),
   ]

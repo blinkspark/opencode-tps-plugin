@@ -15,9 +15,8 @@ const results = {}
   const entries = Array.from({ length: 150_000 }, (_, index) => ({
     id: `bench-${index}`,
     tokens: index === 1 ? 250_000 : 15_000,
-    genMs: 1_000,
+    requestMs: 1_000,
     waitMs: 0,
-    approx: false,
     longWait: false,
     fromHistory: true,
     at: index + 1,
@@ -32,7 +31,7 @@ const results = {}
     elapsedMs: Math.round(elapsedMs * 10) / 10,
     sampled: bars.sampledCount,
     peak: bars.maxRate,
-    plottedPeak: Math.max(...bars.bars.map((bar) => bar.rate)),
+    plottedPeak: Math.max(...bars.bars.map((bar) => bar.requestRate)),
     perStepAverage: Math.round(bars.average * 1000) / 1000,
     sessionAverage: bars.sessionAverage,
   }

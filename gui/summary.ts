@@ -1,6 +1,6 @@
 import {
   groupTotalsByModel,
-  rateOf,
+  timedRate,
   type SessionSummary,
   type Totals,
 } from "./core/metrics.ts"
@@ -26,11 +26,11 @@ export function buildSessionSummary(input: {
 }): SessionSummary {
   const { snapshot, totals, cache } = input
   return {
-    avgSuffix: totals.steps > 0 && totals.approxMs > totals.ms / 2 ? "~" : "",
-    avgRate: totals.steps > 0 ? rateOf(totals.tokens, totals.ms) : 0,
-    tokens: totals.tokens,
-    ms: totals.ms,
-    steps: totals.steps,
+    avgSuffix: totals.requestApprox ? "~" : "",
+    avgRate: timedRate(totals.requestTokens, totals.requestMs),
+    tokens: totals.requestTokens,
+    ms: totals.requestMs,
+    steps: totals.requestSteps,
     runBound: input.incomplete,
     runTotalMs: input.runTotalMs,
     runModelMs: input.runModelMs,
@@ -48,10 +48,10 @@ export function buildSessionSummary(input: {
       .sort((left, right) => right.totals.tokens - left.totals.tokens)
       .map((item) => ({
         key: item.key,
-        rate: rateOf(item.totals.tokens, item.totals.ms),
-        suffix: item.totals.approxMs > item.totals.ms / 2 ? "~" : "",
-        tokens: item.totals.tokens,
-        steps: item.totals.steps,
+        rate: timedRate(item.totals.requestTokens, item.totals.requestMs),
+        suffix: item.totals.requestApprox ? "~" : "",
+        tokens: item.totals.requestTokens,
+        steps: item.totals.requestSteps,
       })),
     note: input.note,
   }

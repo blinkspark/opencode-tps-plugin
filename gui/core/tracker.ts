@@ -11,7 +11,6 @@ import {
   WINDOW_MS,
   clamp,
   insertSpan,
-  measureStep,
   mergeTtftBuckets,
   mergeTtftByModel,
   modelKey,
@@ -46,17 +45,12 @@ export interface LiveState {
   /** Assistant message ID from `session.step.started`; empty when unknown. */
   stepID: string
   startedAt: number
-  /** First output of any kind: drives the generation window and averages. */
+  /** First output of any kind: separates the observed wait from output. */
   firstOutputAt: number
   /** First text/reasoning output only: drives TTFT. */
   firstTextAt: number
-  firstCountedAt: number
-  lastDeltaAt: number
   lastActivityAt: number
   streamedAt: number
-  sawReasoningOutput: boolean
-  countedDeltas: number
-  stepChars: number
   toolChars: number
   samples: Sample[]
   ratio: number
@@ -65,10 +59,10 @@ export interface LiveState {
   toolFirstCountedAt: number
   textLastDeltaAt: number
   reasoningLastDeltaAt: number
-  textLastActivityAt: number
-  allLastActivityAt: number
   textCountedDeltas: number
   reasoningCountedDeltas: number
+  /** A start event can time TTFT but does not establish a reasoning stream. */
+  reasoningStarted: boolean
   textChars: number
   reasoningChars: number
 }
@@ -90,7 +84,7 @@ export interface Snapshot {
   live: LiveState
   entries: Map<string, StepEntry>
   ttft: TtftInfo | undefined
-  /** Only steps observed live: the transcript has no first-token timestamp. */
+  /** Only live steps can identify the first text/reasoning token for TTFT. */
   ttftAverage: TtftAverage
   /** Same TTFT average, bucketed by model key. */
   ttftByModel: ReadonlyMap<string, TtftAverage>
@@ -625,13 +619,8 @@ function freshLive(ratio = DEFAULT_CHARS_PER_TOKEN, model?: string, stepID = "")
     startedAt: 0,
     firstOutputAt: 0,
     firstTextAt: 0,
-    firstCountedAt: 0,
-    lastDeltaAt: 0,
     lastActivityAt: 0,
     streamedAt: 0,
-    sawReasoningOutput: false,
-    countedDeltas: 0,
-    stepChars: 0,
     toolChars: 0,
     samples: [],
     ratio,
@@ -640,10 +629,9 @@ function freshLive(ratio = DEFAULT_CHARS_PER_TOKEN, model?: string, stepID = "")
     toolFirstCountedAt: 0,
     textLastDeltaAt: 0,
     reasoningLastDeltaAt: 0,
-    textLastActivityAt: 0,
-    allLastActivityAt: 0,
     textCountedDeltas: 0,
     reasoningCountedDeltas: 0,
+    reasoningStarted: false,
     textChars: 0,
     reasoningChars: 0,
   }
@@ -848,19 +836,34 @@ export function batchSeeds<T>(run: () => T): T {
   }
 }
 
+function withStreamBoundary(step: StepEntry, source: StepEntry): StepEntry {
+  return projectStepEntry({ ...step, requestMs: source.requestMs, requestApprox: false, at: source.at }, metricSettings)
+}
+
 /**
- * An observed step always wins over a transcript-seeded one (which only has
- * full-step timing). Among observed steps, a precise delta-timed measurement
- * replaces an approximate one, never the other way round.
+ * Keep live generation evidence, but fill a missing request boundary from
+ * the transcript when the stream-end timestamp becomes available.
  */
 function mergeStep(state: SessionState, step: StepEntry): boolean {
   if (state.removed.has(step.id)) return false
   const previous = state.rawSteps.get(step.id) ?? state.entries.get(step.id)
 
   if (previous) {
-    if (step.fromHistory) return false
-    if (!previous.approx) return false
-    if (!previous.fromHistory && step.approx) return false
+    if (step.fromHistory) {
+      if (!previous.requestApprox || step.requestApprox) return false
+      if (!previous.fromHistory) {
+        step = withStreamBoundary(previous, step)
+      }
+    } else {
+      if (step.requestApprox && !previous.requestApprox) {
+        step = withStreamBoundary(step, previous)
+      }
+      if (!previous.fromHistory) {
+        const betterBoundary = previous.requestApprox && !step.requestApprox
+        const betterGeneration = previous.genMs === undefined && step.genMs !== undefined
+        if (!betterBoundary && !betterGeneration) return false
+      }
+    }
   }
 
   state.rawSteps.set(step.id, step)
@@ -1186,7 +1189,7 @@ export function snapshotFamily(serverID: string, rootID: string, ids = familyIDs
   return merged
 }
 
-/** Seed a step from the loaded transcript. Full-step timing is all it has. */
+/** The transcript can time the request, but cannot establish streaming cadence. */
 export function seedStep(
   serverID: string,
   sessionID: string,
@@ -1196,12 +1199,10 @@ export function seedStep(
   end: number,
   model?: ModelRef,
   reasoningTokens = 0,
+  clock?: { fromSettlement: boolean; firstToken?: number },
 ) {
-  // A message without a usable start cannot contribute a rate. Millisecond
-  // timestamps can legitimately be equal for a very fast step; keep it with a
-  // 1 ms floor instead of dropping its tokens. Non-finite token counts are
-  // rejected too: NaN comparisons are false, so they would otherwise slip
-  // through and poison every total.
+  // Keep a same-millisecond request in the step list, without inventing a
+  // duration for the throughput calculation.
   const output = Number.isFinite(outputTokens) ? Math.max(0, outputTokens) : Number.NaN
   const reasoning = Number.isFinite(reasoningTokens) ? Math.max(0, reasoningTokens) : Number.NaN
   if (!Number.isFinite(output) || !Number.isFinite(reasoning) || output + reasoning <= 0 || !Number.isFinite(created) || !Number.isFinite(end)) return
@@ -1210,13 +1211,15 @@ export function seedStep(
   const state = ensure(key(serverID, sessionID))
   if (state.removed.has(id)) return
   messageStats(state, id)
+  const firstToken = clock?.firstToken
+  const waitMs = firstToken !== undefined && firstToken >= created && firstToken <= end ? firstToken - created : 0
   const canonical: StepEntry = {
     id,
     tokens: output + (metricSettings.countReasoning ? reasoning : 0),
-    genMs: Math.max(1, end - created),
-    waitMs: 0,
-    approx: true,
-    longWait: false,
+    requestMs: end - created,
+    requestApprox: clock?.fromSettlement,
+    waitMs,
+    longWait: waitMs > metricSettings.longWaitMs,
     fromHistory: true,
     at: end,
     model: modelKey(model),
@@ -1431,7 +1434,7 @@ function begin(
   // the stream boundary was missed, the last observed activity is the best
   // end estimate — closing at the new start would count the whole idle gap
   // (a missed step end, then hours until the next prompt) as model time.
-  const lastActivity = Math.max(state.live.lastDeltaAt, state.live.lastActivityAt)
+  const lastActivity = state.live.lastActivityAt
   const previousEnd =
     state.live.streamedAt > 0
       ? Math.min(start, state.live.streamedAt)
@@ -1483,30 +1486,20 @@ function push(
   // TTFT only counts text/reasoning. Both kinds are retained separately so a
   // later reasoning-setting change can reproject the live and finished step.
   markFirstText(live, time)
-  live.allLastActivityAt = Math.max(live.allLastActivityAt, time)
+  live.lastActivityAt = Math.max(live.lastActivityAt, time)
 
   if (kind === "reasoning") {
-    live.sawReasoningOutput = true
     if (live.reasoningFirstCountedAt === 0) live.reasoningFirstCountedAt = time
-    live.reasoningLastDeltaAt = time
+    live.reasoningLastDeltaAt = Math.max(live.reasoningLastDeltaAt, time)
     live.reasoningCountedDeltas += 1
     live.reasoningChars += delta.length
   } else {
     if (live.textFirstCountedAt === 0) live.textFirstCountedAt = time
-    live.textLastDeltaAt = time
-    live.textLastActivityAt = Math.max(live.textLastActivityAt, time)
+    live.textLastDeltaAt = Math.max(live.textLastDeltaAt, time)
     live.textCountedDeltas += 1
     live.textChars += delta.length
   }
 
-  const counted = kind === "text" || metricSettings.countReasoning
-  if (counted) {
-    if (live.firstCountedAt === 0) live.firstCountedAt = time
-    live.lastDeltaAt = time
-    live.lastActivityAt = time
-    live.countedDeltas += 1
-    live.stepChars += delta.length
-  }
   live.samples.push({ at: time, chars: delta.length, kind })
 
   const cutoff = time - MAX_LIVE_WINDOW_MS
@@ -1529,7 +1522,6 @@ function toolInputStart(serverID: string, sessionID: string, assistantMessageID:
   // here when it precedes any text/reasoning delta. Without this, a step
   // that emits a tool call before text would exclude the tool-argument
   // generation time from the denominator and inflate its TPS.
-  if (state.live.firstCountedAt === 0) state.live.firstCountedAt = time
   if (state.live.toolFirstCountedAt === 0) state.live.toolFirstCountedAt = time
   notify(state)
 }
@@ -1539,10 +1531,7 @@ function toolInputEnd(serverID: string, sessionID: string, assistantMessageID: s
   noteLiveMessage(state, assistantMessageID)
   const time = at > 0 ? at : Date.now()
   markFirstOutput(state.live, time)
-  if (state.live.firstCountedAt === 0) state.live.firstCountedAt = time
   if (state.live.toolFirstCountedAt === 0) state.live.toolFirstCountedAt = time
-  state.live.textLastActivityAt = Math.max(state.live.textLastActivityAt, time)
-  state.live.allLastActivityAt = Math.max(state.live.allLastActivityAt, time)
   state.live.lastActivityAt = Math.max(state.live.lastActivityAt, time)
   state.live.toolChars += typeof text === "string" ? text.length : 0
   notify(state)
@@ -1590,8 +1579,6 @@ function toolEnd(serverID: string, sessionID: string, id: string, assistantMessa
     // A success seen without any earlier tool event still proves the step
     // produced output; without this it would be misclassified as invisible.
     markFirstOutput(state.live, time)
-    state.live.textLastActivityAt = Math.max(state.live.textLastActivityAt, time)
-    state.live.allLastActivityAt = Math.max(state.live.allLastActivityAt, time)
     state.live.lastActivityAt = Math.max(state.live.lastActivityAt, time)
   }
   if (settles || (isCurrent && !ownerClosed)) notify(state)
@@ -1606,8 +1593,6 @@ function streamed(serverID: string, sessionID: string, assistantMessageID: strin
   if (state.live.startedAt > 0 && time < state.live.startedAt) return
   noteLiveMessage(state, assistantMessageID)
   state.live.streamedAt = Math.max(state.live.streamedAt, time)
-  state.live.textLastActivityAt = Math.max(state.live.textLastActivityAt, time)
-  state.live.allLastActivityAt = Math.max(state.live.allLastActivityAt, time)
   state.live.lastActivityAt = Math.max(state.live.lastActivityAt, time)
   // The provider stream is over; tools may still run, but model time ends here.
   if (state.live.startedAt > 0 && time >= state.live.startedAt) {
@@ -1652,13 +1637,13 @@ function finish(
   const reasoningTokens =
     tokens && Number.isFinite(tokens.reasoning) ? Math.max(0, tokens.reasoning) : 0
   const produced = outputTokens + (metricSettings.countReasoning ? reasoningTokens : 0)
-  const end = at > 0 ? at : Date.now()
+  const end = Number.isFinite(at) && at > 0 ? at : Date.now()
   // Only a stream boundary after this step started is usable; anything else
   // is a stale event and must not truncate (and discard) the open span.
-  const streamedEnd = live.streamedAt >= live.startedAt ? live.streamedAt : 0
+  const streamedEnd = live.streamedAt >= live.startedAt && live.streamedAt <= end ? live.streamedAt : 0
   // `step.ended` follows tool settlement. Prefer the provider stream boundary;
   // fall back to the settlement only when the streamed event was missed.
-  const stepEnd = streamedEnd > 0 ? Math.min(end, streamedEnd) : end
+  const stepEnd = streamedEnd || end
   closeRun(state, "step", stepEnd)
   // A step whose `step.started` was missed has no usable baseline. Leave it to
   // the transcript seed instead of dividing by epoch-sized nonsense. The same
@@ -1666,78 +1651,52 @@ function finish(
   // event was missed and its deltas landed in the previous step's live state):
   // recording it would block the correct transcript entry forever.
   const valid =
-    live.startedAt > 0 &&
+    Number.isFinite(live.startedAt) && live.startedAt > 0 &&
     live.startedAt <= end &&
     (!live.stepID || !assistantMessageID || live.stepID === assistantMessageID)
 
   let ratio = live.ratio
 
   if (valid) {
-    // Reasoning tokens can be hidden: the provider reports them but streams no
-    // reasoning output. Measuring from the first visible delta would then
-    // inflate the rate, so the whole step is marked approximate.
-    const hiddenReasoning = reasoningTokens > 0 && !live.sawReasoningOutput
-    const ignoredReasoning = metricSettings.countReasoning && hiddenReasoning
+    const hiddenReasoning = reasoningTokens > 0 && live.reasoningCountedDeltas === 0
 
-    const measured = measureStep({
-      startedAt: live.startedAt,
-      firstOutputAt: live.firstOutputAt,
-      firstCountedAt: live.firstCountedAt,
-      lastDeltaAt: live.lastDeltaAt,
-      lastActivityAt: live.lastActivityAt,
-      streamedAt: streamedEnd,
-      countedDeltas: live.countedDeltas,
-      ignoredReasoning,
-      end,
-      longWaitMs: metricSettings.longWaitMs,
-    })
-
-    if (outputTokens + reasoningTokens > 0) {
-      // Failed attempts never enter the session average: their partial tokens
-      // describe a step the user never received. The successful retry that
-      // follows records its own numbers.
-      if (!failed) {
-        const timing: StoredStepTiming = {
-          startedAt: live.startedAt,
-          firstOutputAt: live.firstOutputAt,
-          streamedAt: streamedEnd,
-          end,
-          textFirstCountedAt: live.textFirstCountedAt,
-          reasoningFirstCountedAt: live.reasoningFirstCountedAt,
-          toolFirstCountedAt: live.toolFirstCountedAt,
-          textLastDeltaAt: live.textLastDeltaAt,
-          reasoningLastDeltaAt: live.reasoningLastDeltaAt,
-          textLastActivityAt: live.textLastActivityAt,
-          allLastActivityAt: live.allLastActivityAt,
-          textDeltas: live.textCountedDeltas,
-          reasoningDeltas: live.reasoningCountedDeltas,
-          sawReasoningOutput: live.sawReasoningOutput,
-        }
-        mergeStep(state, {
-          id: assistantMessageID,
-          tokens: produced,
-          genMs: measured.genMs,
-          waitMs: measured.waitMs,
-          approx: measured.approx,
-          longWait: measured.longWait,
-          fromHistory: false,
-          at: stepEnd,
-          model: live.model,
-          invisible: measured.invisible,
-          outputTokens,
-          reasoningTokens,
-          timing,
-        })
+    // Failed attempts never enter the session average. The successful retry
+    // records its own numbers.
+    if (!failed && outputTokens + reasoningTokens > 0) {
+      const timing: StoredStepTiming = {
+        startedAt: live.startedAt,
+        firstOutputAt: live.firstOutputAt,
+        end,
+        textFirstCountedAt: live.textFirstCountedAt,
+        reasoningFirstCountedAt: live.reasoningFirstCountedAt,
+        toolFirstCountedAt: live.toolFirstCountedAt,
+        textLastDeltaAt: live.textLastDeltaAt,
+        reasoningLastDeltaAt: live.reasoningLastDeltaAt,
+        textDeltas: live.textCountedDeltas,
+        reasoningDeltas: live.reasoningCountedDeltas,
       }
+      mergeStep(state, projectStepEntry({
+        id: assistantMessageID,
+        tokens: produced,
+        requestMs: stepEnd - live.startedAt,
+        requestApprox: streamedEnd === 0,
+        waitMs: 0,
+        longWait: false,
+        fromHistory: false,
+        at: stepEnd,
+        model: live.model,
+        outputTokens,
+        reasoningTokens,
+        timing,
+      }, metricSettings))
+    }
 
-      // Providers and languages differ a lot, so learn an adaptive
-      // chars/token ratio from the previous completed step. The ratio is just
-      // calibration, so partial output from a failed attempt still helps.
-      const chars = live.stepChars + live.toolChars
-      if (chars >= 32 && produced > 0 && !ignoredReasoning) {
-        const sample = clamp(chars / produced, RATIO_MIN, RATIO_MAX)
-        ratio = clamp(live.ratio * 0.5 + sample * 0.5, RATIO_MIN, RATIO_MAX)
-      }
+    // Calibrate with the visible characters for the same token categories.
+    // Partial output from a failed attempt can still calibrate the ratio.
+    const chars = live.textChars + live.toolChars + (metricSettings.countReasoning ? live.reasoningChars : 0)
+    if (chars >= 32 && produced > 0 && !(metricSettings.countReasoning && hiddenReasoning)) {
+      const sample = clamp(chars / produced, RATIO_MIN, RATIO_MAX)
+      ratio = clamp(live.ratio * 0.5 + sample * 0.5, RATIO_MIN, RATIO_MAX)
     }
 
     // A failed attempt is not a completed step: it never updates the
@@ -1750,7 +1709,7 @@ function finish(
         ? {
             ms: ttftMs,
             at: end,
-            approx: hiddenReasoning,
+            approx: hiddenReasoning && !live.reasoningStarted,
             longWait: ttftMs > metricSettings.longWaitMs,
             stale: false,
             model: live.model,
@@ -2063,7 +2022,7 @@ export function attach(data: TrackerSource, serverID: string) {
       const state = ensure(key(serverID, event.data.sessionID))
       noteLiveMessage(state, event.data.assistantMessageID)
       markFirstText(state.live, event.created)
-      state.live.sawReasoningOutput = true
+      state.live.reasoningStarted = true
       notify(state)
     })
     on("session.text.delta", (event) => {

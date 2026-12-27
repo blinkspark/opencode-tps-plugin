@@ -21,12 +21,12 @@ import {
   formatTokens,
   mergeModelDetails,
   modelLabel,
-  rateOf,
   stepKey,
   stepSeries,
   stepsToCsv,
   stepsToJson,
   stepsToMarkdown,
+  timedRate,
   type StepPoint,
 } from "./core/metrics.ts"
 import type { Snapshot } from "./core/tracker.ts"
@@ -107,18 +107,23 @@ function models(dash: Dashboard, prefs: ResolvedGlobalPreferences, width: number
   const { t, lang, bound, ttftLongWait } = dash
   const rows = mergeModelDetails(dash.byModel, dash.modelRuns, dash.modelTtft)
   const time = (ms?: number) => ms === undefined ? "—" : `${bound}${formatDuration(ms)}`
-  const values = rows.map(({ key, totals, run, ttft }) => ({
-    key,
-    model: modelLabel(key, lang),
-    avgRate: !totals ? "—" : `${totals.approxMs > totals.ms / 2 && prefs.showApprox ? "~" : ""}${formatRate(rateOf(totals.tokens, totals.ms))}`,
-    tokens: totals ? formatTokens(totals.tokens) : "—",
-    steps: totals?.steps ?? "—",
-    modelCalls: time(run?.modelMs), toolCalls: time(run?.toolMs), total: time(run?.unionMs),
-    ttftAvg: ttft ? t("models.ttftCell", { value: formatSeconds(ttft.avgMs), steps: ttft.steps, note: ttftLongWait(ttft.longWaitSteps) }) : "—",
-  }))
+  const values = rows.map(({ key, totals, run, ttft }) => {
+    const rate = totals ? timedRate(totals.requestTokens, totals.requestMs) : undefined
+    return {
+      key,
+      model: modelLabel(key, lang),
+      avgRate: rate === undefined ? "—" : `${totals?.requestApprox && prefs.showApprox ? "~" : ""}${formatRate(rate)}`,
+      tokens: totals ? formatTokens(totals.tokens) : "—",
+      steps: totals?.steps ?? "—",
+      modelCalls: time(run?.modelMs), toolCalls: time(run?.toolMs), total: time(run?.unionMs),
+      ttftAvg: ttft ? t("models.ttftCell", { value: formatSeconds(ttft.avgMs), steps: ttft.steps, note: ttftLongWait(ttft.longWaitSteps) }) : "—",
+    }
+  })
   return ui.col({ w: "full", gap: 10 }, [
     title(t("models.title")),
     !rows.length && note(t("models.empty")),
+    dash.totals.requestApprox && note(t("fact.requestEstimated")),
+    dash.totals.requestSteps < dash.totals.steps && note(t("models.timedOnly")),
     width >= 850 && rows.length > 0 ? ui.table({ w: "full", rowKey: "key", striped: true, rows: values,
       columns: COLUMNS.map((key) => ({ key, title: t(`col.${key}`) })) })
       : ui.col({ w: "full", gap: 8 }, values.map((row) => ui.col({ key: row.key, w: "full", pad: 9, gap: 5,
@@ -301,16 +306,26 @@ export function detailsRenderer(
 
       const stepRow = (point: StepPoint) => {
         const id = stepKey(point)
-        const rate = `${point.approx && prefs.showApprox ? "~" : ""}${formatRate(point.rate)} tok/s`
+        const rate = t("steps.generationRate", { rate: point.rate === undefined ? "—" : `${formatRate(point.rate)} tok/s` })
+        const request = point.requestRate === undefined ? t("fact.noRequestTime") : t("fact.requestLine", {
+          rate: `${point.requestApprox && prefs.showApprox ? "~" : ""}${formatRate(point.requestRate)}`,
+          duration: formatSeconds(point.requestMs),
+        })
         return ui.col({ key: id, pad: 7, gap: 4, radius: 5, w: "full", fill: id === selectedStep ? "surface-selected" : "surface-1",
-          help: t("steps.preciseTitle", { tokens: formatExactNumber(point.tokens, lang), gen: formatExactMs(point.genMs, lang), wait: formatExactMs(point.waitMs, lang) }) }, [
+          help: t("steps.preciseTitle", {
+            tokens: formatExactNumber(point.tokens, lang),
+            gen: point.genMs === undefined ? "—" : formatExactMs(point.genMs, lang),
+            request: point.requestMs > 0 ? formatExactMs(point.requestMs, lang) : "—",
+            wait: formatExactMs(point.waitMs, lang),
+          }) }, [
           ui.row({ w: "full", gap: 8, justify: "between" }, [
             ui.text(modelLabel(point.model, lang), { size: 13, weight: "semibold", truncate: true, shrink: true }),
             ui.text(rate, { size: 13, tabular: true, noWrap: true }),
           ]),
           note([clock(point.at), dash.snapshot.descendantCount > 0 ? shortSession(point.sessionID) : "",
-            `${formatTokens(point.tokens)} tok / ${formatSeconds(point.genMs)}` + (point.waitMs > 0 ? t("steps.wait", { wait: formatSeconds(point.waitMs) }) : ""),
+            `${formatTokens(point.tokens)} tok${point.waitMs > 0 ? t("steps.wait", { wait: formatSeconds(point.waitMs) }) : ""}`,
           ].filter(Boolean).join(" · ")),
+          note(request),
           note(stepFlags(t, point, slowIDs.has(id)).join(" · "), point.longWait || slowIDs.has(id) ? "status-warning" : "text-weak"),
         ])
       }
@@ -329,7 +344,7 @@ export function detailsRenderer(
           ]),
           filtered.length === 0 ? note(t(points.length ? "steps.filteredEmpty" : "steps.empty")) : ui.virtualList({
             key: `tps-steps:${key}:${scrollTo}`, w: "full", grow: 1, minH: 0, scrollY: true,
-            count: filtered.length, estimatedRowHeight: 76, version, gap: 4,
+            count: filtered.length, estimatedRowHeight: 92, version, gap: 4,
             scrollToIndex: target < 0 ? undefined : filtered.length - target - 1,
             rowKey: (index) => stepKey(pointAt(index)), renderRow: (index) => stepRow(pointAt(index)),
           }),
@@ -350,7 +365,7 @@ export function detailsRenderer(
               if (value === "bar" || value === "line") update({ chartType: value })
             }) }),
         ]),
-        plot(false) ?? note(t(points.length ? "steps.filteredEmpty" : "charts.empty")),
+        plot(false) ?? note(t(filtered.length ? "charts.untimed" : points.length ? "steps.filteredEmpty" : "charts.empty")),
         title(t("charts.runTitle")), runtimeBreakdown(dash),
         dash.run.total > 0 && note(t("charts.runNote", { total: `${dash.bound}${formatDuration(dash.run.total)}` })),
         title(t("charts.ttftTitle")), ttftChart(dash),

@@ -18,8 +18,8 @@ import {
   liveRowStatus,
   modelLabel,
   modelRunRows,
-  rateOf,
   runtimeWithOpen,
+  timedRate,
   totalsOf,
   trackOf,
   uiLangFromLocale,
@@ -91,24 +91,35 @@ export function measureDashboard({ snapshot, cache }: FamilyView, prefs: Resolve
       : t(liveStatus === "paused" ? "fact.paused" : "fact.idle"),
     liveModels.length > 0 ? t("metric.currentModels", { models: liveModels.join(", ") }) : "",
   ]
-  const lastRate = latest ? rateOf(latest.tokens, latest.genMs) : undefined
-  const lastValue = latest && lastRate !== undefined ? `${approximate(latest.approx)}${formatRate(lastRate)}` : undefined
+  const lastRate = latest ? timedRate(latest.tokens, latest.genMs) : undefined
+  const lastRequestRate = latest ? timedRate(latest.tokens, latest.requestMs) : undefined
+  const lastRequest = lastRequestRate === undefined ? undefined
+    : `${approximate(latest?.requestApprox === true)}${formatRate(lastRequestRate)}`
+  const previousFallback = lastRate === undefined && (latest || snapshot.running)
+    ? lastRequest === undefined ? "—" : t("badge.previousRequest", { rate: lastRequest }) : undefined
   const lastNotes = latest ? [
-    t("fact.prevLine", { tokens: formatTokens(latest.tokens), gen: formatSeconds(latest.genMs),
-      source: t(!latest.approx ? "fact.noWait" : latest.fromHistory || latest.invisible ? "fact.fullStep" : "fact.window") }),
+    latest.genMs === undefined ? t("fact.noGeneration")
+      : t("fact.prevLine", { tokens: formatTokens(latest.tokens), gen: formatSeconds(latest.genMs) }),
+    lastRequest === undefined ? t("fact.noRequestTime") : t("fact.requestLine", {
+      rate: lastRequest, duration: formatSeconds(latest.requestMs),
+    }),
+    latest.requestApprox && lastRequest !== undefined ? t("fact.requestEstimated") : "",
     t("metric.prevModel", { model: model(latest.model) }),
   ] : [t("fact.noSteps")]
 
-  const average = rateOf(totals.tokens, totals.ms)
-  const averageApprox = totals.approxMs > totals.ms / 2
+  const average = timedRate(totals.requestTokens, totals.requestMs)
+  const averageValue = average === undefined ? "—" : `${approximate(totals.requestApprox)}${formatRate(average)}`
   const waitNotes = [
-    totals.ordinaryWaitMs > 0 ? t("fact.ordinaryWaitExcluded", { wait: formatDuration(totals.ordinaryWaitMs) }) : "",
-    totals.longWaitSteps > 0 ? count("fact.longWaitExcluded", totals.longWaitSteps, { wait: formatDuration(totals.longWaitMs) }) : "",
+    totals.ordinaryWaitMs > 0 ? t("fact.ordinaryWaitIncluded", { wait: formatDuration(totals.ordinaryWaitMs) }) : "",
+    totals.longWaitSteps > 0 ? count("fact.longWaitIncluded", totals.longWaitSteps, { wait: formatDuration(totals.longWaitMs) }) : "",
     totals.invisibleSteps > 0 ? count("fact.invisibleSteps", totals.invisibleSteps, { wait: formatDuration(totals.invisibleWaitMs) }) : "",
-    totals.approxMs > 0 ? t("fact.partialApprox") : "",
+    totals.requestApprox ? t("fact.requestEstimated") : "",
   ]
   const averageNotes = totals.steps > 0 ? [
-    count("fact.countedSteps", totals.steps, { tokens: formatTokens(totals.tokens), duration: formatDuration(totals.ms) }),
+    average === undefined ? t("fact.noRequestTime") : count("fact.countedSteps", totals.requestSteps, {
+      tokens: formatTokens(totals.requestTokens), duration: formatDuration(totals.requestMs),
+    }),
+    totals.steps > totals.requestSteps ? count("fact.untimedRequests", totals.steps - totals.requestSteps) : "",
     ...waitNotes,
   ] : [t("fact.noSteps")]
 
@@ -156,19 +167,24 @@ export function measureDashboard({ snapshot, cache }: FamilyView, prefs: Resolve
       notes: liveNotes,
     },
     previous: {
-      value: lastValue === undefined ? "—" : `${lastValue} tok/s`,
-      short: lastValue,
-      exact: latest && lastRate !== undefined ? `${latest.approx ? "~" : ""}${formatExactRate(lastRate, lang)} tok/s · ${number(latest.tokens)} tok` : "",
+      value: lastRate === undefined ? "—" : `${formatRate(lastRate)} tok/s`,
+      short: lastRate === undefined ? undefined : formatRate(lastRate),
+      fallback: previousFallback,
+      exact: latest && lastRate !== undefined ? `${formatExactRate(lastRate, lang)} tok/s · ${number(latest.tokens)} tok` : "",
       notes: lastNotes,
     },
     average: {
-      value: totals.steps > 0 ? `${approximate(averageApprox)}${formatRate(average)}` : "—",
-      exact: totals.steps > 0 ? `${averageApprox ? "~" : ""}${formatExactRate(average, lang)} tok/s · ${number(totals.tokens)} tok / ${formatExactMs(totals.ms, lang)}` : "",
+      value: average === undefined ? "—" : `${averageValue} tok/s`,
+      short: totals.steps > 0 ? t("badge.requestAverage", { rate: averageValue }) : undefined,
+      exact: average === undefined ? "" : `${totals.requestApprox ? "~" : ""}${formatExactRate(average, lang)} tok/s · ${number(totals.requestTokens)} tok / ${formatExactMs(totals.requestMs, lang)}`,
       notes: averageNotes,
-      models: () => modelNotes("badge.byModelAvg", byModel.map(({ key, totals: row }) => t("badge.modelRow", {
-        model: model(key), suffix: row.approxMs > row.ms / 2 ? "~" : "", rate: formatRate(rateOf(row.tokens, row.ms)),
-        tokens: formatTokens(row.tokens), steps: row.steps,
-      }))),
+      models: () => modelNotes("badge.byModelAvg", byModel.map(({ key, totals: row }) => {
+        const rate = timedRate(row.requestTokens, row.requestMs)
+        return t("badge.modelRow", {
+          model: model(key), rate: rate === undefined ? "—" : `${row.requestApprox ? "~" : ""}${formatRate(rate)} tok/s`,
+          tokens: formatTokens(row.requestTokens), steps: row.requestSteps,
+        })
+      })),
     },
     runtime: {
       value: run.total > 0 ? `${bound}${formatDuration(run.total)}` : "—",
@@ -197,7 +213,8 @@ export function measureDashboard({ snapshot, cache }: FamilyView, prefs: Resolve
     },
     summary: () => buildSessionSummary({
       snapshot, totals, cache, runTotalMs: run.total, runModelMs: run.model, runToolMs: run.tool, incomplete,
-      note: [historyNote, cache?.incomplete ? t("cache.incomplete") : ""].filter(Boolean).join("\n"),
+      note: [historyNote, totals.requestApprox ? t("fact.requestEstimated") : "",
+        cache?.incomplete ? t("cache.incomplete") : ""].filter(Boolean).join("\n"),
     }),
   }
 }

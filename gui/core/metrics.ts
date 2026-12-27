@@ -1,7 +1,6 @@
 // Metric calculations and formatting shared by Desktop and the TUI.
 
 export const WINDOW_MS = 2_000
-export const MIN_SPAN_MS = 350
 export const MIN_AVG_SPAN_MS = 500
 export const MIN_AVG_DELTAS = 3
 export const TICK_MS = 200
@@ -9,7 +8,6 @@ export const DEFAULT_CHARS_PER_TOKEN = 4
 export const RATIO_MIN = 0.5
 export const RATIO_MAX = 12
 export const LONG_WAIT_MS = 10_000
-export const MIN_FALLBACK_MS = 250
 /** A tool that reports no completion for this long stops adding run time. */
 export const TOOL_RUN_CAP_MS = 30 * 60_000
 /** Bucket for steps whose event or transcript message carries no model. */
@@ -41,11 +39,14 @@ export function modelKey(model?: ModelRef): string {
 export interface StepEntry {
   id: string
   tokens: number
-  genMs: number
+  /** Request start to stream end, or to settlement when no stream end is known. */
+  requestMs: number
+  requestApprox?: boolean
+  /** Generation time is available only with enough observed stream data. */
+  genMs?: number
   waitMs: number
-  approx: boolean
   longWait: boolean
-  /** Seeded from the transcript, which only has full-step timing. */
+  /** Seeded from the transcript, without the original stream deltas. */
   fromHistory: boolean
   at: number
   /** Model key of the step, when the event or transcript message carries it. */
@@ -70,18 +71,14 @@ export interface StepEntry {
 export interface StoredStepTiming {
   startedAt: number
   firstOutputAt: number
-  streamedAt: number
   end: number
   textFirstCountedAt: number
   reasoningFirstCountedAt: number
   toolFirstCountedAt: number
   textLastDeltaAt: number
   reasoningLastDeltaAt: number
-  textLastActivityAt: number
-  allLastActivityAt: number
   textDeltas: number
   reasoningDeltas: number
-  sawReasoningOutput: boolean
 }
 
 export interface StepMetricSettings {
@@ -91,10 +88,11 @@ export interface StepMetricSettings {
 
 export interface Totals {
   tokens: number
-  ms: number
+  requestTokens: number
+  requestMs: number
+  requestSteps: number
+  requestApprox: boolean
   waitMs: number
-  approxMs: number
-  /** Only waits split out of the visible generation window. */
   ordinaryWaitMs: number
   longWaitMs: number
   longWaitSteps: number
@@ -140,13 +138,12 @@ export interface RunInfo extends RunTrack {
 }
 
 export interface StepTimingInput {
-  longWaitMs?: number
   startedAt: number
   /** First output of any kind (text, reasoning, or tool-call arguments). */
   firstOutputAt: number
   firstCountedAt: number
+  firstDeltaAt: number
   lastDeltaAt: number
-  lastActivityAt: number
   streamedAt: number
   countedDeltas: number
   ignoredReasoning: boolean
@@ -154,11 +151,8 @@ export interface StepTimingInput {
 }
 
 export interface StepMeasurement {
-  genMs: number
+  genMs?: number
   waitMs: number
-  approx: boolean
-  longWait: boolean
-  reliable: boolean
   /** No visible output, so the wait cannot be split from generation. */
   invisible: boolean
 }
@@ -167,7 +161,8 @@ export function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value))
 }
 
-export function formatRate(value: number): string {
+export function formatRate(value: number | undefined): string {
+  if (value === undefined) return "—"
   if (!Number.isFinite(value) || value <= 0) return "0"
   if (value >= 10) return String(Math.round(value))
   // 9.95 rounds to 10 at one decimal; show the integer form like larger rates.
@@ -390,7 +385,11 @@ export function unionRunInfos(runs: readonly RunInfo[]): RunInfo {
 }
 
 export function rateOf(tokens: number, ms: number): number {
-  return tokens / (Math.max(1, ms) / 1_000)
+  return tokens / (ms / 1_000)
+}
+
+export function timedRate(tokens: number, ms: number | undefined): number | undefined {
+  return ms !== undefined && Number.isFinite(ms) && ms > 0 ? rateOf(tokens, ms) : undefined
 }
 
 export interface LiveRateOptions {
@@ -398,99 +397,72 @@ export interface LiveRateOptions {
   countReasoning?: boolean
 }
 
-export function liveRate(
-  samples: readonly Sample[],
-  firstCountedAt: number,
-  ratio: number,
-  now: number,
-  opts: LiveRateOptions = {},
-): number | undefined {
-  if (firstCountedAt === 0) return undefined
+function hasStreamEvidence(count: number, first: number, last: number) {
+  return count >= MIN_AVG_DELTAS && last - first >= MIN_AVG_SPAN_MS
+}
 
-  const from = Math.max(firstCountedAt, now - (opts.windowMs ?? WINDOW_MS))
+function windowChars(samples: readonly Sample[], from: number, now: number, countReasoning: boolean) {
   let chars = 0
   let count = 0
+  let first = Infinity
+  let last = 0
 
   for (const sample of samples) {
-    if (sample.at >= from && (opts.countReasoning !== false || sample.kind !== "reasoning")) {
+    if (sample.at >= from && sample.at <= now && (countReasoning || sample.kind !== "reasoning")) {
       chars += sample.chars
       count += 1
+      first = Math.min(first, sample.at)
+      last = Math.max(last, sample.at)
     }
   }
 
-  // The window is empty during tool execution or a long pause. Hiding the
-  // value is better than showing a misleading ~0 tok/s.
-  if (count === 0) return undefined
-
-  const span = Math.max(MIN_SPAN_MS, now - from) / 1_000
-  return chars / ratio / span
+  return hasStreamEvidence(count, first, last) ? chars : undefined
 }
 
 /** The parts of a live step state the family-rate helpers read. */
 export interface LiveWindowLike {
   samples: readonly Sample[]
-  firstCountedAt: number
   ratio: number
-  stepChars: number
   toolChars: number
   startedAt: number
   firstOutputAt: number
-  textChars?: number
-  reasoningChars?: number
-  textFirstCountedAt?: number
-  reasoningFirstCountedAt?: number
-  toolFirstCountedAt?: number
-}
-
-function selectedFirstCountedAt(live: LiveWindowLike, countReasoning: boolean): number {
-  if (live.textFirstCountedAt === undefined && live.reasoningFirstCountedAt === undefined && live.toolFirstCountedAt === undefined) {
-    return live.firstCountedAt
-  }
-  const choices = [live.textFirstCountedAt ?? 0, live.toolFirstCountedAt ?? 0]
-  if (countReasoning) choices.push(live.reasoningFirstCountedAt ?? 0)
-  const positive = choices.filter((value) => value > 0)
-  return positive.length ? Math.min(...positive) : 0
+  streamedAt: number
+  textChars: number
+  reasoningChars: number
+  textFirstCountedAt: number
+  reasoningFirstCountedAt: number
 }
 
 /**
- * Combined live rate across the running members of a session family. Each
- * member contributes its window chars converted with its own chars/token
- * ratio; the span runs from the earliest counted output (clipped to the
- * sliding window). With one member this is exactly `liveRate`.
+ * Each running member needs its own stream evidence. A member that flushes
+ * one large chunk must not inflate another member's live measurement.
  */
 export function familyLiveRate(lives: readonly LiveWindowLike[], now: number, opts: LiveRateOptions = {}): number | undefined {
   const countReasoning = opts.countReasoning !== false
-  const active = lives.filter((live) => selectedFirstCountedAt(live, countReasoning) > 0)
-  if (active.length === 0) return undefined
-
-  const from = Math.max(
-    Math.min(...active.map((live) => selectedFirstCountedAt(live, countReasoning))),
-    now - (opts.windowMs ?? WINDOW_MS),
-  )
+  const cutoff = now - (opts.windowMs ?? WINDOW_MS)
+  let from = now
   let tokens = 0
-  let count = 0
-  for (const live of active) {
-    for (const sample of live.samples) {
-      if (sample.at >= from && (countReasoning || sample.kind !== "reasoning")) {
-        tokens += sample.chars / live.ratio
-        count += 1
-      }
-    }
+  for (const live of lives) {
+    if (live.streamedAt > 0) continue
+    const first = Math.min(
+      live.textFirstCountedAt || Infinity,
+      countReasoning ? live.reasoningFirstCountedAt || Infinity : Infinity,
+    )
+    const start = Math.max(cutoff, first)
+    const chars = windowChars(live.samples, start, now, countReasoning)
+    if (chars === undefined) continue
+    from = Math.min(from, start)
+    tokens += chars / live.ratio
   }
-  if (count === 0) return undefined
-
-  const span = Math.max(MIN_SPAN_MS, now - from) / 1_000
-  return tokens / span
+  return timedRate(tokens, now - from)
 }
 
 /** Estimated tokens produced so far by the running members, family-wide. */
 export function familyLiveTokens(lives: readonly LiveWindowLike[], opts: LiveRateOptions = {}): number {
   const countReasoning = opts.countReasoning !== false
   return lives.reduce((sum, live) => {
-    const stepChars = live.textChars !== undefined || live.reasoningChars !== undefined
-      ? (live.textChars ?? 0) + (countReasoning ? (live.reasoningChars ?? 0) : 0)
-      : live.stepChars
-    return sum + (stepChars + live.toolChars) / live.ratio
+    const chars = live.textChars + (countReasoning ? live.reasoningChars : 0) + live.toolChars
+    return sum + chars / live.ratio
   }, 0)
 }
 
@@ -510,8 +482,8 @@ export type LiveRowStatus = "live" | "waiting-first-token" | "paused" | "idle"
 
 /**
  * What the details overview's live TPS row shows. The live value is never
- * replaced by the previous step's rate: with an empty window the row reports
- * its status instead, and the previous step keeps its own row.
+ * replaced by the previous step's rate: with too little live data the row
+ * reports its status instead, and the previous step keeps its own row.
  */
 export function liveRowStatus(input: {
   running: boolean
@@ -524,64 +496,35 @@ export function liveRowStatus(input: {
 }
 
 /**
- * Splits a step into the generation window and the silent wait before the first
- * visible token. The wait (provider queueing, rate limits, hidden reasoning)
- * is deliberately kept out of `genMs` so it never dilutes the average speed.
+ * A request can spend time producing tokens before the client sees any of
+ * them. Only use a generation window when actual payload deltas span time;
+ * a late stream-end event or a burst of deltas is not enough evidence.
  */
 export function measureStep(input: StepTimingInput): StepMeasurement {
   const {
     startedAt,
     firstOutputAt,
     firstCountedAt,
+    firstDeltaAt,
     lastDeltaAt,
-    lastActivityAt,
     streamedAt,
     countedDeltas,
     ignoredReasoning,
     end,
   } = input
 
-  const timingStart = firstCountedAt > 0 ? firstCountedAt : firstOutputAt
-  // The provider stream ends before tools settle. Once `streamedAt` is known,
-  // later tool activity must not extend the model's generation window.
-  const observedEnd =
-    streamedAt > 0 ? Math.max(streamedAt, lastDeltaAt) : Math.max(lastActivityAt, lastDeltaAt)
-  const observedSpan = timingStart > 0 && observedEnd >= timingStart ? observedEnd - timingStart : 0
-  const reliable =
-    !ignoredReasoning && countedDeltas >= MIN_AVG_DELTAS && observedSpan >= MIN_AVG_SPAN_MS
+  const genMs = !ignoredReasoning && startedAt > 0 && firstCountedAt >= startedAt &&
+    firstDeltaAt >= firstCountedAt && lastDeltaAt <= streamedAt && streamedAt <= end &&
+    hasStreamEvidence(countedDeltas, firstDeltaAt, lastDeltaAt)
+    ? streamedAt - firstCountedAt : undefined
 
-  // Fully hidden output (reasoning tokens reported, nothing streamed) has no
-  // visible window to split. Report the whole attempt as the wait; the caller
-  // marks the entry invisible and keeps the full duration in the denominator.
+  // With no visible output the entire request elapsed before any observation.
   const invisible = startedAt > 0 && firstOutputAt === 0
-  const waitMs =
-    startedAt > 0
-      ? invisible
-        ? Math.max(0, (streamedAt > 0 ? streamedAt : end) - startedAt)
-        : firstOutputAt > 0
-          ? Math.max(0, firstOutputAt - startedAt)
-          : 0
-      : 0
-  const longWait = waitMs > (input.longWaitMs ?? LONG_WAIT_MS)
+  const requestEnd = streamedAt || end
+  const waitEnd = invisible ? requestEnd : firstOutputAt
+  const waitMs = startedAt > 0 && waitEnd <= requestEnd ? Math.max(0, waitEnd - startedAt) : 0
 
-  let genMs: number
-  if (reliable) {
-    const from = Math.max(startedAt, timingStart)
-    genMs = Math.max(1, observedEnd - from)
-  } else {
-    // Prefer the visible-content window, never the request start. A provider
-    // that flushes one big chunk would otherwise divide by a near-zero span,
-    // so keep a floor; a step with no visible event at all falls back to the
-    // full duration and is marked approximate.
-    const from = timingStart > 0 ? timingStart : firstOutputAt > 0 ? firstOutputAt : startedAt
-    const span = observedEnd > from ? observedEnd - from : 0
-    genMs =
-      !invisible && from > 0
-        ? Math.max(MIN_FALLBACK_MS, span)
-        : Math.max(1, (streamedAt > 0 ? streamedAt : end) - startedAt)
-  }
-
-  return { genMs, waitMs, approx: !reliable, longWait, reliable, invisible }
+  return { genMs, waitMs, invisible }
 }
 
 /** Reapply the current reasoning/long-wait settings to a retained step. */
@@ -591,50 +534,49 @@ export function projectStepEntry(entry: StepEntry, settings: StepMetricSettings)
   const tokens = outputTokens + (settings.countReasoning ? reasoningTokens : 0)
   let genMs = entry.genMs
   let waitMs = entry.waitMs
-  let approx = entry.approx
-  let longWait = entry.longWait
   let invisible = entry.invisible ?? false
 
   if (entry.timing) {
     const timing = entry.timing
-    const firstChoices = [timing.textFirstCountedAt, timing.toolFirstCountedAt]
-    if (settings.countReasoning) firstChoices.push(timing.reasoningFirstCountedAt)
-    const positive = firstChoices.filter((value) => value > 0)
+    const firstDeltaAt = Math.min(
+      timing.textFirstCountedAt || Infinity,
+      settings.countReasoning ? timing.reasoningFirstCountedAt || Infinity : Infinity,
+    )
     const measured = measureStep({
       startedAt: timing.startedAt,
       firstOutputAt: timing.firstOutputAt,
-      firstCountedAt: positive.length ? Math.min(...positive) : 0,
+      firstCountedAt: Math.min(firstDeltaAt, timing.toolFirstCountedAt || Infinity),
+      firstDeltaAt,
       lastDeltaAt: settings.countReasoning
         ? Math.max(timing.textLastDeltaAt, timing.reasoningLastDeltaAt)
         : timing.textLastDeltaAt,
-      lastActivityAt: settings.countReasoning ? timing.allLastActivityAt : timing.textLastActivityAt,
-      streamedAt: timing.streamedAt,
+      streamedAt: entry.requestApprox ? 0 : entry.at,
       countedDeltas: timing.textDeltas + (settings.countReasoning ? timing.reasoningDeltas : 0),
-      ignoredReasoning: settings.countReasoning && reasoningTokens > 0 && !timing.sawReasoningOutput,
+      ignoredReasoning: settings.countReasoning && reasoningTokens > 0 && timing.reasoningDeltas === 0,
       end: timing.end,
-      longWaitMs: settings.longWaitMs,
     })
     genMs = measured.genMs
     waitMs = measured.waitMs
-    approx = measured.approx
-    longWait = measured.longWait
     invisible = measured.invisible
   }
+  const longWait = waitMs > settings.longWaitMs
 
   if (
     entry.tokens === tokens && entry.genMs === genMs && entry.waitMs === waitMs &&
-    entry.approx === approx && entry.longWait === longWait && invisible === (entry.invisible ?? false)
+    entry.longWait === longWait && invisible === (entry.invisible ?? false)
   ) {
     return entry
   }
-  return { ...entry, tokens, genMs, waitMs, approx, longWait, invisible }
+  return { ...entry, tokens, genMs, waitMs, longWait, invisible }
 }
 
 export function totalsOf(entries: Iterable<StepEntry>): Totals {
   let tokens = 0
-  let ms = 0
+  let requestTokens = 0
+  let requestMs = 0
+  let requestSteps = 0
+  let requestApprox = false
   let waitMs = 0
-  let approxMs = 0
   let ordinaryWaitMs = 0
   let longWaitMs = 0
   let longWaitSteps = 0
@@ -644,9 +586,13 @@ export function totalsOf(entries: Iterable<StepEntry>): Totals {
 
   for (const step of entries) {
     tokens += step.tokens
-    ms += step.genMs
+    if (Number.isFinite(step.requestMs) && step.requestMs > 0) {
+      requestTokens += step.tokens
+      requestMs += step.requestMs
+      requestSteps += 1
+      requestApprox ||= step.requestApprox === true
+    }
     waitMs += step.waitMs
-    if (step.approx) approxMs += step.genMs
     if (step.invisible) {
       invisibleSteps += 1
       invisibleWaitMs += step.waitMs
@@ -659,7 +605,7 @@ export function totalsOf(entries: Iterable<StepEntry>): Totals {
     steps += 1
   }
 
-  return { tokens, ms, waitMs, approxMs, ordinaryWaitMs, longWaitMs, longWaitSteps, invisibleWaitMs, invisibleSteps, steps }
+  return { tokens, requestTokens, requestMs, requestSteps, requestApprox, waitMs, ordinaryWaitMs, longWaitMs, longWaitSteps, invisibleWaitMs, invisibleSteps, steps }
 }
 
 /** Session totals split by model key, so tooltips can show one row per model. */
@@ -807,10 +753,12 @@ export interface StepPoint {
   sessionID: string
   model: string
   tokens: number
-  genMs: number
+  requestMs: number
+  requestApprox: boolean
+  requestRate?: number
+  genMs?: number
   waitMs: number
-  rate: number
-  approx: boolean
+  rate?: number
   longWait: boolean
   fromHistory: boolean
   invisible: boolean
@@ -827,10 +775,12 @@ function stepPoint(step: StepEntry): StepPoint {
     sessionID: step.sessionID ?? "",
     model: step.model ?? UNKNOWN_MODEL,
     tokens: step.tokens,
+    requestMs: step.requestMs,
+    requestApprox: step.requestApprox ?? false,
+    requestRate: timedRate(step.tokens, step.requestMs),
     genMs: step.genMs,
     waitMs: step.waitMs,
-    rate: rateOf(step.tokens, step.genMs),
-    approx: step.approx,
+    rate: timedRate(step.tokens, step.genMs),
     longWait: step.longWait,
     fromHistory: step.fromHistory,
     invisible: step.invisible ?? false,
@@ -850,26 +800,16 @@ export function stepKey(target: { sessionID?: string; id: string }): string {
   return `${target.sessionID ?? ""}\n${target.id}`
 }
 
-export interface StepBar {
+type TimedStepPoint = StepPoint & { requestRate: number }
+
+export interface StepBar extends TimedStepPoint {
   x: number
   y: number
   w: number
   h: number
-  approx: boolean
-  longWait: boolean
-  invisible: boolean
-  fromHistory: boolean
   slow: boolean
   /** The newest sampled point; charts highlight it. */
   last: boolean
-  id: string
-  sessionID: string
-  at: number
-  model: string
-  tokens: number
-  genMs: number
-  waitMs: number
-  rate: number
 }
 
 export interface StepBars {
@@ -878,9 +818,11 @@ export interface StepBars {
   plotTop: number
   plotBottom: number
   maxRate: number
+  peakApprox: boolean
   /** Arithmetic mean of every point's rate (逐步平均), regardless of sampling. */
   average: number
-  /** Generation-time-weighted mean (会话平均): total tokens / total time. */
+  averageApprox: boolean
+  /** Request-time-weighted mean (会话平均): total tokens / total request time. */
   sessionAverage: number
   averageY: number
   sampledCount: number
@@ -888,7 +830,7 @@ export interface StepBars {
   bars: StepBar[]
 }
 
-function sampledIndices(points: readonly StepPoint[], count: number): number[] {
+function sampledIndices(points: readonly TimedStepPoint[], count: number): number[] {
   if (points.length <= count) return points.map((_, index) => index)
   if (count === 1) return [points.length - 1]
   if (count === 2) return [0, points.length - 1]
@@ -904,8 +846,8 @@ function sampledIndices(points: readonly StepPoint[], count: number): number[] {
       let lowest = from
       let highest = from
       for (let index = from + 1; index < to; index++) {
-        if (points[index]!.rate < points[lowest]!.rate) lowest = index
-        if (points[index]!.rate > points[highest]!.rate) highest = index
+        if (points[index]!.requestRate < points[lowest]!.requestRate) lowest = index
+        if (points[index]!.requestRate > points[highest]!.requestRate) highest = index
       }
       chosen.add(lowest)
       chosen.add(highest)
@@ -915,7 +857,7 @@ function sampledIndices(points: readonly StepPoint[], count: number): number[] {
   if (chosen.size < count) {
     let peak = 0
     for (let index = 1; index < points.length; index++) {
-      if (points[index]!.rate > points[peak]!.rate) peak = index
+      if (points[index]!.requestRate > points[peak]!.requestRate) peak = index
     }
     if (!chosen.has(peak)) chosen.add(peak)
   }
@@ -923,10 +865,10 @@ function sampledIndices(points: readonly StepPoint[], count: number): number[] {
   return Array.from(chosen).sort((a, b) => a - b).slice(0, count)
 }
 
-/** Down-sampled per-step TPS bars shared by the full chart and the overview hero.
+/** Down-sampled request throughput bars shared by the chart and overview.
  * Sampling keeps the first/last steps and each time bucket's fastest/slowest
  * step, so the plotted peak matches the unbinned maximum. Averages always use
- * every point in `points`, never just the drawn subset. */
+ * every timed point in `points`, never just the drawn subset. */
 export function stepBars(
   points: readonly StepPoint[],
   opts: { width: number; height: number; maxBars: number; slowIDs?: ReadonlySet<string> },
@@ -934,53 +876,48 @@ export function stepBars(
   const { width, height, maxBars } = opts
   const bottom = height - 18
   const top = 10
-  let maxRate = 0
+  const timed = points.filter((point): point is TimedStepPoint => point.requestRate !== undefined)
+  let peak: TimedStepPoint | undefined
   let rateSum = 0
   let tokens = 0
-  let genMs = 0
-  for (const point of points) {
-    if (point.rate > maxRate) maxRate = point.rate
-    rateSum += point.rate
+  let requestMs = 0
+  let averageApprox = false
+  for (const point of timed) {
+    if (!peak || point.requestRate > peak.requestRate) peak = point
+    rateSum += point.requestRate
     tokens += point.tokens
-    genMs += point.genMs
+    requestMs += point.requestMs
+    averageApprox ||= point.requestApprox
   }
+  const maxRate = peak?.requestRate ?? 0
   const scale = maxRate || 1
-  const count = Math.min(points.length, Math.max(1, Math.floor(maxBars)))
-  const sampled = points.length ? sampledIndices(points, count).map((index) => points[index]!) : []
+  const count = Math.min(timed.length, Math.max(1, Math.floor(maxBars)))
+  const sampled = count > 0 ? sampledIndices(timed, count).map((index) => timed[index]!) : []
   const barWidth = Math.max(1, (width - 16) / Math.max(1, sampled.length))
-  const average = points.length > 0 ? rateSum / points.length : 0
+  const average = timed.length > 0 ? rateSum / timed.length : 0
   return {
     width,
     height,
     plotTop: top,
     plotBottom: bottom,
     maxRate,
+    peakApprox: peak?.requestApprox ?? false,
     average,
-    sessionAverage: points.length > 0 ? rateOf(tokens, genMs) : 0,
+    averageApprox,
+    sessionAverage: timedRate(tokens, requestMs) ?? 0,
     averageY: bottom - (average / scale) * (bottom - top),
     sampledCount: sampled.length,
-    total: points.length,
+    total: timed.length,
     bars: sampled.map((point, index) => {
-      const barHeight = (point.rate / scale) * (bottom - top)
+      const barHeight = (point.requestRate / scale) * (bottom - top)
       return {
+        ...point,
         x: 8 + index * barWidth,
         y: bottom - barHeight,
         w: Math.max(1, barWidth - 1),
         h: Math.max(0, barHeight),
-        approx: point.approx,
-        longWait: point.longWait,
-        invisible: point.invisible,
-        fromHistory: point.fromHistory,
         slow: opts.slowIDs?.has(stepKey(point)) ?? false,
         last: index === sampled.length - 1,
-        id: point.id,
-        sessionID: point.sessionID,
-        at: point.at,
-        model: point.model,
-        tokens: point.tokens,
-        genMs: point.genMs,
-        waitMs: point.waitMs,
-        rate: point.rate,
       }
     }),
   }
@@ -1124,9 +1061,13 @@ function csvField(value: string | number): string {
   return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text
 }
 
+function roundedRate(value: number | undefined): number | null {
+  return value === undefined ? null : Math.round(value * 100) / 100
+}
+
 /** Step-by-step export rows, oldest first, one line per counted step. */
 export function stepsToCsv(points: readonly StepPoint[]): string {
-  const lines = ["at,session,model,tokens,gen_ms,wait_ms,rate_tps,approx,long_wait,from_history,invisible"]
+  const lines = ["at,session,model,tokens,gen_ms,wait_ms,rate_tps,approx,long_wait,from_history,invisible,request_ms,request_tps,request_approx"]
   for (const point of points) {
     lines.push(
       [
@@ -1134,13 +1075,16 @@ export function stepsToCsv(points: readonly StepPoint[]): string {
         csvField(point.sessionID),
         csvField(point.model),
         point.tokens,
-        Math.round(point.genMs),
+        point.genMs === undefined ? "" : Math.round(point.genMs),
         Math.round(point.waitMs),
-        (Math.round(point.rate * 100) / 100).toString(),
-        point.approx ? "~" : "",
+        roundedRate(point.rate) ?? "",
+        "", // Generation rates are no longer estimated from short windows.
         point.longWait ? "long-wait" : "",
         point.fromHistory ? "history" : "",
         point.invisible ? "invisible" : "",
+        point.requestMs > 0 ? Math.round(point.requestMs) : "",
+        roundedRate(point.requestRate) ?? "",
+        point.requestRate !== undefined && point.requestApprox ? "~" : "",
       ].join(","),
     )
   }
@@ -1159,14 +1103,17 @@ export function stepsToJson(points: readonly StepPoint[], slowIDs?: ReadonlySet<
       session: point.sessionID,
       model: point.model,
       tokens: point.tokens,
-      genMs: Math.round(point.genMs),
+      genMs: point.genMs === undefined ? null : Math.round(point.genMs),
       waitMs: Math.round(point.waitMs),
-      rateTps: Math.round(point.rate * 100) / 100,
-      approx: point.approx,
+      rateTps: roundedRate(point.rate),
+      approx: false,
       longWait: point.longWait,
       fromHistory: point.fromHistory,
       invisible: point.invisible,
       slow: slowIDs?.has(stepKey(point)) ?? false,
+      requestMs: point.requestMs > 0 ? Math.round(point.requestMs) : null,
+      requestTps: roundedRate(point.requestRate),
+      requestApprox: point.requestRate !== undefined && point.requestApprox,
     })),
   }, null, 2) + "\n"
 }
@@ -1174,12 +1121,12 @@ export function stepsToJson(points: readonly StepPoint[], slowIDs?: ReadonlySet<
 /** Markdown-table step export, oldest first. */
 export function stepsToMarkdown(points: readonly StepPoint[], slowIDs?: ReadonlySet<string>): string {
   const lines = [
-    "| Time | Model | Session | TPS | Tokens | Gen ms | Wait ms | Flags |",
-    "| --- | --- | --- | ---: | ---: | ---: | ---: | --- |",
+    "| Time | Model | Session | Generation TPS | Tokens | Gen ms | Wait ms | Request tok/s | Request ms | Flags |",
+    "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
   ]
   for (const point of points) {
     const flags = [
-      point.approx ? "~" : "",
+      point.requestRate !== undefined && point.requestApprox ? "request-approx" : "",
       point.longWait ? "long-wait" : "",
       point.fromHistory ? "history" : "",
       point.invisible ? "invisible" : "",
@@ -1189,10 +1136,12 @@ export function stepsToMarkdown(points: readonly StepPoint[], slowIDs?: Readonly
       new Date(point.at).toISOString(),
       markdownField(point.model),
       markdownField(point.sessionID),
-      `${point.approx ? "~" : ""}${Math.round(point.rate * 100) / 100}`,
+      roundedRate(point.rate) ?? "—",
       point.tokens,
-      Math.round(point.genMs),
+      point.genMs === undefined ? "—" : Math.round(point.genMs),
       Math.round(point.waitMs),
+      roundedRate(point.requestRate) ?? "—",
+      point.requestMs > 0 ? Math.round(point.requestMs) : "—",
       flags,
     ].map((value) => ` ${value} `).join("|") + "|")
   }
@@ -1201,7 +1150,7 @@ export function stepsToMarkdown(points: readonly StepPoint[], slowIDs?: Readonly
 
 export interface SessionSummary {
   avgSuffix: string
-  avgRate: number
+  avgRate?: number
   tokens: number
   ms: number
   steps: number
@@ -1217,7 +1166,7 @@ export interface SessionSummary {
   cacheRead?: number
   cacheWrite?: number
   cacheInput?: number
-  models: ReadonlyArray<{ key: string; rate: number; suffix: string; tokens: number; steps: number }>
+  models: ReadonlyArray<{ key: string; rate?: number; suffix: string; tokens: number; steps: number }>
   /** Descendant (subagent) sessions aggregated into these numbers; 0/absent for a lone session. */
   subagentCount?: number
   note?: string
@@ -1226,22 +1175,23 @@ export interface SessionSummary {
 /** Plain-text summary for the clipboard / a saved .md file. */
 export function formatSessionSummary(summary: SessionSummary, lang: UiLang = "zh"): string {
   const bound = summary.runBound ? "≥" : ""
-  const average = summary.steps > 0 ? `${summary.avgSuffix}${formatRate(summary.avgRate)} tok/s` : "—"
+  const requestRate = (value: number | undefined, suffix: string) => value === undefined ? "—" : `${suffix}${formatRate(value)} tok/s`
+  const average = summary.steps > 0 ? requestRate(summary.avgRate, summary.avgSuffix) : "—"
   const stepWord = (count: number) => (lang === "en" ? (count === 1 ? "step" : "steps") : "步")
   const lines =
     lang === "en"
       ? [
           "# TPS session summary",
           "",
-          `- Session average: ${average}`,
-          `- Counted: ${formatTokens(summary.tokens)} tok / ${formatDuration(summary.ms)} · ${summary.steps} ${stepWord(summary.steps)}`,
+          `- Session request throughput: ${average}`,
+          `- Timed requests: ${formatTokens(summary.tokens)} tok / ${formatDuration(summary.ms)} · ${summary.steps} ${stepWord(summary.steps)}`,
           `- Session run: ${bound}${formatDuration(summary.runTotalMs)} (model calls ${bound}${formatDuration(summary.runModelMs)}, tool calls ${bound}${formatDuration(summary.runToolMs)})`,
         ]
       : [
           "# TPS 会话统计",
           "",
-          `- 会话平均：${average}`,
-          `- 已统计：${formatTokens(summary.tokens)} tok / ${formatDuration(summary.ms)} · ${summary.steps} 步`,
+          `- 会话请求吞吐：${average}`,
+          `- 有计时的请求：${formatTokens(summary.tokens)} tok / ${formatDuration(summary.ms)} · ${summary.steps} 步`,
           `- 本会话运行：${bound}${formatDuration(summary.runTotalMs)}（模型调用 ${bound}${formatDuration(summary.runModelMs)}，工具调用 ${bound}${formatDuration(summary.runToolMs)}）`,
         ]
   if (summary.subagentCount && summary.subagentCount > 0) {
@@ -1279,12 +1229,12 @@ export function formatSessionSummary(summary: SessionSummary, lang: UiLang = "zh
     lines.push(lang === "en" ? `- Cache hit rate: ${percent} (${counts})` : `- 缓存命中率：${percent}（${counts}）`)
   }
   if (summary.models.length > 1) {
-    lines.push("", lang === "en" ? "By model (avg · tokens · steps):" : "按模型（平均 · token · 步数）：")
+    lines.push("", lang === "en" ? "Timed requests by model (throughput · tokens · steps):" : "按模型统计有计时的请求（吞吐 · token · 步数）：")
     for (const item of summary.models) {
       lines.push(
         lang === "en"
-          ? `- ${modelLabel(item.key, lang)}: ${item.suffix}${formatRate(item.rate)} tok/s · ${formatTokens(item.tokens)} tok · ${item.steps} ${stepWord(item.steps)}`
-          : `- ${modelLabel(item.key, lang)}：${item.suffix}${formatRate(item.rate)} tok/s · ${formatTokens(item.tokens)} tok · ${item.steps} 步`,
+          ? `- ${modelLabel(item.key, lang)}: ${requestRate(item.rate, item.suffix)} · ${formatTokens(item.tokens)} tok · ${item.steps} ${stepWord(item.steps)}`
+          : `- ${modelLabel(item.key, lang)}：${requestRate(item.rate, item.suffix)} · ${formatTokens(item.tokens)} tok · ${item.steps} 步`,
       )
     }
   }

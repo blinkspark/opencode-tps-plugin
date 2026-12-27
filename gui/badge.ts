@@ -6,7 +6,7 @@ export function renderBadge(view: View, dash: Dashboard, prefs: ResolvedGlobalPr
   const { t, live, previous, average, runtime, firstToken, cacheHit } = dash
   const brief = prefs.compactMode === "compact" || (prefs.compactMode === "auto" && compact)
   const liveOrLast = live.short !== undefined ? live.short + (brief ? "" : " tok/s")
-    : previous.short !== undefined ? previous.short + (brief ? "" : " avg") : undefined
+    : previous.short !== undefined ? previous.short + (brief ? "" : " avg") : previous.fallback
   const help = (...lines: (string | undefined)[]) => [...lines, dash.subagents, t("badge.clickHint")].filter(Boolean).join("\n")
   const segment = (value: string, tooltip: string, color: Color = "text-base") =>
     ui.text(value, { size: 12, color, tabular: true, noWrap: true, help: tooltip })
@@ -16,7 +16,7 @@ export function renderBadge(view: View, dash: Dashboard, prefs: ResolvedGlobalPr
     t(live.short !== undefined ? "metric.liveName" : "metric.prevName"),
     live.exact, ...live.notes, previous.exact, ...previous.notes,
   ), live.short !== undefined ? "status-success" : "text-weak"))
-  if (average.value !== "—") parts.push(segment(average.value, help(
+  if (average.short !== undefined) parts.push(segment(average.short, help(
     t("metric.sessionName"), average.exact, ...average.notes, dash.historyNote, ...average.models(),
   )))
   if (dash.run.total > 0) parts.push(segment(runtime.short, help(

@@ -280,6 +280,49 @@ async function mount({ tree = {}, read = (id) => page([message(id)]), list, pref
 }
 
 {
+  const app = await mount({ read: () => page([message("earlier", 100)]) })
+  app.emit("session.step.started")
+  app.advance(10_991)
+  app.emit("session.reasoning.started")
+  for (const interval of [10, 20, 31]) {
+    app.advance(interval)
+    app.emit("session.text.delta", { delta: "Buffered output" })
+  }
+  assert.match(text(app.header()), /— \(req 100\)/, "a short burst does not replace the previous rate with live TPS")
+  app.emit("session.step.streamed")
+  app.advance(2_000)
+  app.emit("session.step.ended", { tokens: { ...tokens(0, 0, 175), reasoning: 132 } })
+  assert.match(text(app.header()), /— \(req 28\) · req avg 34/)
+  assert.match(app.panelText(), /Previous generation TPS —/)
+  assert.match(app.panelText(), /Request throughput: 28 tok\/s/)
+  assert.doesNotMatch(app.panelText(), /1,?228/)
+  app.command("copy-summary")
+  assert.match(app.copies.at(-1), /Session request throughput: 34 tok\/s/)
+  const completed = JSON.parse((await app.export("steps-json")).content).steps.at(-1)
+  assert.equal(completed.rateTps, null)
+  assert.equal(completed.requestMs, 11_052)
+  assert.equal(completed.requestTps, 27.78)
+
+  app.select("models")
+  assert.match(app.panelText(), /Request tok\/s: 28/)
+  app.select("charts")
+  assert.match(app.panelText(), /Per-step avg 64 tok\/s/)
+
+  const streamed = { assistantMessageID: "long-enough" }
+  app.emit("session.step.started", streamed)
+  for (const interval of [1_000, 300, 300]) {
+    app.advance(interval)
+    app.emit("session.text.delta", { ...streamed, delta: "Streaming text" })
+  }
+  assert.match(text(app.header()), /~[\d.]+ tok\/s/, "a sustained stream shows live TPS")
+  app.advance(400)
+  app.emit("session.step.streamed", streamed)
+  app.emit("session.step.ended", { ...streamed, tokens: tokens(0, 0, 120) })
+  assert.match(text(app.header()), /120 avg/, "a sustained stream keeps its generation TPS after completion")
+  app.close()
+}
+
+{
   const rows = Array.from({ length: 250 }, (_, index) => message(`m-${index}`, index ? 15 : 999, 2_000 + 1_000 * index))
   const app = await mount({ read: (id, params) => id !== "root" ? page([]) : params.cursor ? page(rows.slice(0, 50)) : page(rows.slice(50), "old/+=") })
   assert.equal(app.reads[1].cursor, "old/+=", "opaque cursors are encoded once")

@@ -23,9 +23,9 @@ import {
   formatTokens,
   groupTotalsByModel,
   latestStep,
-  rateOf,
   runtimeWithOpen,
   sumTokenUsage,
+  timedRate,
   totalsOf,
   trackOf,
 } from "../gui/core/metrics.ts"
@@ -154,11 +154,6 @@ function useSessionView(
     const now = Date.now()
     const totals = totalsOf(state.entries.values())
     const latest = latestStep(state.entries.values())
-    const cacheValues = state.familyIDs.map((id) =>
-      tracker.memberUsage(serverID, id, context.data.session.get(id)?.tokens),
-    )
-    const cache = sumTokenUsage(cacheValues)
-    const cacheTotal = cache ? cache.input + cache.read + cache.write : 0
 
     let ttft = state.ttft
     let ttftPending = false
@@ -197,8 +192,6 @@ function useSessionView(
       toolRunMs: runtimeWithOpen(trackOf(state.run, "tool"), now),
       ttft,
       ttftPending,
-      cacheRate: cache && cacheTotal > 0 ? cache.read / cacheTotal : undefined,
-      cacheIncomplete: cacheValues.some((usage) => !usage?.cache),
     }
   })
 
@@ -216,34 +209,34 @@ type SessionView = {
   toolRunMs: number
   ttft: tracker.TtftInfo | undefined
   ttftPending: boolean
-  cacheRate: number | undefined
-  cacheIncomplete: boolean
 }
 
-function previousRate(view: SessionView) {
-  return view.latest ? rateOf(view.latest.tokens, view.latest.genMs) : undefined
+function requestRateText(tokens: number, ms: number, approx?: boolean): string {
+  const rate = timedRate(tokens, ms)
+  return rate === undefined ? "—" : `${approx ? "~" : ""}${formatRate(rate)}`
 }
 
 function statusLine(view: SessionView) {
   const pieces: string[] = []
-  const lastRate = previousRate(view)
+  const last = view.latest
 
   if (view.liveRate !== undefined) {
     pieces.push(`TPS ~${formatRate(view.liveRate)}`)
-  } else if (view.latest && lastRate !== undefined) {
-    pieces.push(`TPS ${view.latest.approx ? "~" : ""}${formatRate(lastRate)} avg`)
+  } else if (last) {
+    const rate = timedRate(last.tokens, last.genMs)
+    const request = last.requestMs > 0 ? ` (req ${requestRateText(last.tokens, last.requestMs, last.requestApprox)})` : ""
+    pieces.push(rate === undefined ? `TPS —${request}` : `TPS ${formatRate(rate)} avg`)
+  } else if (view.state.running) {
+    pieces.push("TPS —")
   }
 
-  if (view.totals.steps > 0) {
-    const approx = view.totals.approxMs > view.totals.ms / 2 ? "~" : ""
-    pieces.push(`avg ${approx}${formatRate(rateOf(view.totals.tokens, view.totals.ms))}`)
+  const { totals } = view
+  if (totals.steps > 0) {
+    pieces.push(`req avg ${requestRateText(totals.requestTokens, totals.requestMs, totals.requestApprox)}`)
   }
   if (view.runMs > 0) pieces.push(`run ${formatCompactDuration(view.runMs)}`)
   if (view.ttft) {
     pieces.push(`TTFT ${view.ttft.approx || view.ttft.longWait ? "~" : ""}${formatSeconds(view.ttft.ms)}${view.ttftPending ? "…" : ""}`)
-  }
-  if (view.cacheRate !== undefined) {
-    pieces.push(`cache ${view.cacheIncomplete ? "≥" : ""}${formatPercent(view.cacheRate)}`)
   }
   if (view.state.history === "partial" || view.state.history === "failed") {
     pieces.push(`history ${view.state.history}`)
@@ -253,19 +246,16 @@ function statusLine(view: SessionView) {
 }
 
 function previousStepLine(view: SessionView): string {
-  const speed = previousRate(view)
-  if (!view.latest || speed === undefined) return "—"
-
-  const approximate = view.latest.approx ? "~" : ""
-  return `${approximate}${formatRate(speed)} tok/s · ${formatTokens(view.latest.tokens)} tokens`
+  const last = view.latest
+  if (!last) return "—"
+  const rate = timedRate(last.tokens, last.genMs)
+  return rate === undefined ? "—" : `${formatRate(rate)} tok/s · ${formatTokens(last.tokens)} tokens`
 }
 
-function sessionAverageLine(view: SessionView): string {
-  if (view.totals.steps === 0) return "—"
-
-  const approximate = view.totals.approxMs > view.totals.ms / 2 ? "~" : ""
-  const speed = formatRate(rateOf(view.totals.tokens, view.totals.ms))
-  return `${approximate}${speed} tok/s · ${formatTokens(view.totals.tokens)} tokens · ${view.totals.steps} steps`
+function sessionRequestLine(totals: SessionView["totals"]): string {
+  if (totals.requestSteps === 0) return "—"
+  const speed = requestRateText(totals.requestTokens, totals.requestMs, totals.requestApprox)
+  return `${speed} tok/s · ${formatTokens(totals.requestTokens)} tokens · ${totals.requestSteps}/${totals.steps} timed steps`
 }
 
 function ttftLine(view: SessionView): string {
@@ -307,24 +297,38 @@ function TpsDetails(props: {
   const lines = createMemo(() => {
     const current = view()
     const history = current.state.historyProgress
+    const cacheValues = current.state.familyIDs.map((id) =>
+      tracker.memberUsage(props.serverID, id, props.context.data.session.get(id)?.tokens),
+    )
+    const cache = sumTokenUsage(cacheValues)
+    const cacheTotal = cache ? cache.input + cache.read + cache.write : 0
+    const cacheRate = cache && cacheTotal > 0 ? cache.read / cacheTotal : undefined
+    const cacheIncomplete = cacheValues.some((usage) => !usage?.cache)
+    const last = current.latest
+    const lastRequest = last && last.requestMs > 0
+      ? `${requestRateText(last.tokens, last.requestMs, last.requestApprox)} tok/s · ${formatTokens(last.tokens)} tokens / ${formatSeconds(last.requestMs)}` : "—"
     const rows = [
       `Live TPS: ${current.liveRate === undefined ? "—" : `~${formatRate(current.liveRate)} tok/s (${formatTokens(current.liveTokens)} tokens)`}`,
-      `Previous step: ${previousStepLine(current)}`,
-      `Session average: ${sessionAverageLine(current)}`,
+      `Previous generation TPS: ${previousStepLine(current)}`,
+      `Previous request throughput: ${lastRequest}`,
+      `Session request throughput: ${sessionRequestLine(current.totals)}`,
       `Run time: ${formatCompactDuration(current.runMs)} · model ${formatCompactDuration(current.modelRunMs)} · tools ${formatCompactDuration(current.toolRunMs)}`,
       `TTFT: ${ttftLine(current)}`,
-      `Cache hit: ${current.cacheRate === undefined ? "unavailable" : `${current.cacheIncomplete ? "≥" : ""}${formatPercent(current.cacheRate)}`}`,
+      `Cache hit: ${cacheRate === undefined ? "unavailable" : `${cacheIncomplete ? "≥" : ""}${formatPercent(cacheRate)}`}`,
       `History: ${current.state.history} · ${history.complete}/${history.total} reads complete`,
     ]
+    if (current.totals.steps > 0) {
+      rows.push("Request throughput includes first-token wait. ~ uses step settlement when the stream end is missing.")
+    }
     if (current.state.historyReason === "history-limit") {
       rows.push(`Backfill limit: ${formatExactNumber(BACKFILL_LIMIT)} assistant messages per session.`)
     }
 
     const models = modelRows()
     if (models.length > 1) {
-      rows.push("", "Models:")
+      rows.push("", "Models (request throughput):")
       for (const { key, totals } of models) {
-        rows.push(`  ${key}: ${formatRate(rateOf(totals.tokens, totals.ms))} tok/s · ${formatTokens(totals.tokens)} tokens`)
+        rows.push(`  ${key}: ${sessionRequestLine(totals)}`)
       }
     }
 
@@ -332,8 +336,10 @@ function TpsDetails(props: {
     if (recentSteps.length > 0) {
       rows.push("", "Recent steps:")
       for (const step of recentSteps) {
-        const approximate = step.approx ? "~" : ""
-        rows.push(`  ${approximate}${formatRate(rateOf(step.tokens, step.genMs))} tok/s · ${formatTokens(step.tokens)} tokens · ${formatCompactDuration(step.genMs)}${step.model ? ` · ${step.model}` : ""}`)
+        const generation = timedRate(step.tokens, step.genMs)
+        const request = requestRateText(step.tokens, step.requestMs, step.requestApprox)
+        const genTime = step.genMs === undefined ? "" : ` · gen ${formatCompactDuration(step.genMs)}`
+        rows.push(`  TPS ${formatRate(generation)} · req ${request} · ${formatTokens(step.tokens)} tokens${genTime}${step.model ? ` · ${step.model}` : ""}`)
       }
     }
 

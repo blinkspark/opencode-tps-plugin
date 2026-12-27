@@ -2,9 +2,9 @@ import type { SessionMessageInfo } from "@opencode/client/promise"
 import * as tracker from "./tracker.ts"
 
 /**
- * Seed run time and session-average steps from a transcript page.
- * Observed steps win over these entries when both refer to the same
- * assistantMessageID, and repeated reads are idempotent.
+ * Seed run time and request throughput from a transcript page.
+ * Observed generation windows stay intact; a transcript can supply a missed
+ * stream-end timestamp. Repeated reads are idempotent.
  */
 export function seedTranscript(
   messages: readonly SessionMessageInfo[],
@@ -22,13 +22,16 @@ export function seedTranscript(
 
     // Run time counts failed and interrupted work too: the time was spent.
     // The stream end is the model window; `completed` can include tool time.
-    const modelEnd = message.time?.streamed ?? message.time?.completed
+    const created = message.time?.created ?? 0
+    const streamed = message.time?.streamed
+    const streamEnd = streamed != null && Number.isFinite(streamed) && streamed >= created ? streamed : undefined
+    const modelEnd = streamEnd ?? message.time?.completed
     if (modelEnd) {
       tracker.seedRun(
         serverID,
         sessionID,
         `step:${message.id}:${modelEnd}`,
-        message.time?.created ?? 0,
+        created,
         modelEnd,
         false,
         message.model,
@@ -55,12 +58,9 @@ export function seedTranscript(
       )
     }
 
-    // Failed/aborted attempts never count toward the session average, so a
+    // Failed/aborted attempts never count toward request throughput, so a
     // reloaded transcript must not seed them either.
-    if (!message.tokens || message.error) continue
-
-    const end = message.time?.streamed ?? message.time?.completed
-    if (!end) continue
+    if (!message.tokens || message.error || !modelEnd) continue
 
     // Raw output/reasoning are retained by the tracker; the active setting
     // only controls the current projection, so toggling it needs no reseed.
@@ -70,10 +70,11 @@ export function seedTranscript(
       sessionID,
       message.id,
       tokenCount(message.tokens.output),
-      message.time?.created ?? 0,
-      end,
+      created,
+      modelEnd,
       message.model,
       tokenCount(message.tokens.reasoning),
+      { fromSettlement: streamEnd === undefined, firstToken: message.time?.firstToken },
     )
   }
 }
