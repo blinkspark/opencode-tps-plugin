@@ -1,6 +1,7 @@
 /** @jsxImportSource @opentui/solid */
 
-import { Show, batch, createComputed, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
+import { For, Show, batch, createComputed, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
+import { TextAttributes, type RGBA } from "@opentui/core"
 import { Plugin } from "@opencode/plugin/tui"
 import type { PanelInput } from "@opencode/plugin/tui/context"
 import type { Context } from "@opencode/plugin/tui/plugin"
@@ -14,6 +15,7 @@ import {
 import { seedTranscript } from "../gui/core/seed.ts"
 import {
   TICK_MS,
+  UNKNOWN_MODEL,
   familyLiveRate,
   familyLiveTokens,
   formatCompactDuration,
@@ -217,6 +219,87 @@ function requestRateText(tokens: number, ms: number, approx?: boolean): string {
   return rate === undefined ? "—" : `${approx ? "~" : ""}${formatRate(rate)}`
 }
 
+type TpsTheme = Context["theme"]
+type StatTone = "default" | "muted" | "accent" | "warning"
+
+type StatTileModel = {
+  key: string
+  label: string
+  value: string
+  hint: string
+  tone?: StatTone
+}
+
+function toneColor(theme: TpsTheme, tone: StatTone | undefined): RGBA {
+  if (tone === "muted") return theme.text.faint
+  if (tone === "accent") return theme.hue.accent[400]
+  if (tone === "warning") return theme.text.feedback.warning.base
+  return theme.text.base
+}
+
+function modelColor(theme: TpsTheme, index: number): RGBA {
+  const palette = theme.categorical
+  if (palette.length === 0) return theme.hue.accent[400]
+  const scale = palette[index % palette.length] ?? palette[0]
+  return scale ? scale[400] : theme.hue.accent[400]
+}
+
+function historyStatusColor(theme: TpsTheme, status: tracker.Snapshot["history"]): RGBA {
+  if (status === "complete") return theme.text.feedback.success.base
+  if (status === "partial") return theme.text.feedback.warning.base
+  if (status === "failed") return theme.text.feedback.error.base
+  if (status === "loading") return theme.text.feedback.info.base
+  return theme.text.muted
+}
+
+function requestRateLabel(totals: SessionView["totals"]): string {
+  if (totals.requestSteps === 0) return "—"
+  const rate = requestRateText(totals.requestTokens, totals.requestMs, totals.requestApprox)
+  return rate === "—" ? "—" : `${rate} tok/s`
+}
+
+function requestDetailLabel(totals: SessionView["totals"], compact = false): string {
+  if (totals.requestSteps === 0) return "no timed steps"
+  return `${formatTokens(totals.requestTokens)} tokens · ${totals.requestSteps}/${totals.steps} timed${compact ? "" : " steps"}`
+}
+
+function StatTile(props: {
+  theme: TpsTheme
+  label: string
+  value: string
+  hint: string
+  tone?: StatTone
+}) {
+  return (
+    <box
+      flexGrow={1}
+      flexBasis={0}
+      minWidth={0}
+      flexDirection="column"
+      backgroundColor={props.theme.background.raised.high}
+      border={["top"]}
+      borderColor={props.theme.border.base}
+      paddingLeft={1}
+      paddingRight={1}
+    >
+      <text fg={props.theme.text.muted} wrapMode="none" truncate>
+        {props.label}
+      </text>
+      <text
+        fg={toneColor(props.theme, props.tone)}
+        attributes={TextAttributes.BOLD}
+        wrapMode="none"
+        truncate
+      >
+        {props.value}
+      </text>
+      <text fg={props.theme.text.faint} wrapMode="word">
+        {props.hint}
+      </text>
+    </box>
+  )
+}
+
 function statusLine(view: SessionView) {
   const pieces: string[] = []
   const last = view.latest
@@ -244,31 +327,6 @@ function statusLine(view: SessionView) {
   }
 
   return pieces.join(" · ")
-}
-
-function previousStepLine(view: SessionView): string {
-  const last = view.latest
-  if (!last) return "—"
-  const rate = timedRate(last.tokens, last.genMs)
-  return rate === undefined ? "—" : `${formatRate(rate)} tok/s · ${formatTokens(last.tokens)} tokens`
-}
-
-function sessionRequestLine(totals: SessionView["totals"]): string {
-  if (totals.requestSteps === 0) return "—"
-  const speed = requestRateText(totals.requestTokens, totals.requestMs, totals.requestApprox)
-  return `${speed} tok/s · ${formatTokens(totals.requestTokens)} tokens · ${totals.requestSteps}/${totals.steps} timed steps`
-}
-
-function ttftLine(view: SessionView): string {
-  if (!view.ttft) return "—"
-
-  const approximate = view.ttft.approx || view.ttft.longWait ? "~" : ""
-  const pending = view.ttftPending ? " (waiting)" : ""
-  const average = view.state.ttftAverage
-  const averageText = average.steps > 0
-    ? ` · avg ${formatSeconds(average.totalMs / average.steps)} (${average.steps} steps)`
-    : ""
-  return `${approximate}${formatSeconds(view.ttft.ms)}${pending}${averageText}`
 }
 
 function TpsStatus(props: {
@@ -302,68 +360,482 @@ function TpsDetails(props: {
       },
     ],
   }))
+
+  const surface = () =>
+    props.panel.presentation === "panel"
+      ? props.context.theme.background.raised.base
+      : props.context.theme.background.base
+  const gutter = () => (props.panel.width < 44 ? 1 : 2)
+  const columns = createMemo(() => {
+    const width = props.panel.width
+    if (width >= 96) return 3
+    if (width >= 64) return 2
+    return 1
+  })
+
   const steps = createMemo(() => [...view().state.entries.values()]
     .sort((left, right) => right.at - left.at)
     .slice(0, 8))
   const modelRows = createMemo(() => groupTotalsByModel(view().state.entries.values())
     .sort((left, right) => right.totals.tokens - left.totals.tokens))
-  const lines = createMemo(() => {
-    const current = view()
-    const history = current.state.historyProgress
-    const cacheValues = current.state.familyIDs.map((id) =>
+  const modelItems = createMemo(() => modelRows().map(({ key, totals }, index) => {
+    const rate = requestRateLabel(totals)
+    return {
+      key,
+      color: modelColor(props.context.theme, index),
+      rate,
+      detail: requestDetailLabel(totals),
+      timed: rate !== "—",
+    }
+  }))
+  const modelPalette = createMemo(() => new Map(modelItems().map((item) => [item.key, item.color])))
+  const cacheSummary = createMemo(() => {
+    const values = view().state.familyIDs.map((id) =>
       tracker.memberUsage(props.serverID, id, props.context.data.session.get(id)?.tokens),
     )
-    const cache = sumTokenUsage(cacheValues)
-    const cacheTotal = cache ? cache.input + cache.read + cache.write : 0
-    const cacheRate = cache && cacheTotal > 0 ? cache.read / cacheTotal : undefined
-    const cacheIncomplete = cacheValues.some((usage) => !usage?.cache)
+    const cache = sumTokenUsage(values)
+    const total = cache ? cache.input + cache.read + cache.write : 0
+    return {
+      rate: cache && total > 0 ? cache.read / total : undefined,
+      incomplete: values.some((usage) => !usage?.cache),
+    }
+  })
+  const tiles = createMemo<StatTileModel[]>(() => {
+    const current = view()
     const last = current.latest
-    const lastRequest = last && last.requestMs > 0
-      ? `${requestRateText(last.tokens, last.requestMs, last.requestApprox)} tok/s · ${formatTokens(last.tokens)} tokens / ${formatSeconds(last.requestMs)}` : "—"
-    const rows = [
-      `Live TPS: ${current.liveRate === undefined ? "—" : `~${formatRate(current.liveRate)} tok/s (${formatTokens(current.liveTokens)} tokens)`}`,
-      `Previous generation TPS: ${previousStepLine(current)}`,
-      `Previous request throughput: ${lastRequest}`,
-      `Session request throughput: ${sessionRequestLine(current.totals)}`,
-      `Run time: ${formatCompactDuration(current.runMs)} · model ${formatCompactDuration(current.modelRunMs)} · tools ${formatCompactDuration(current.toolRunMs)}`,
-      `TTFT: ${ttftLine(current)}`,
-      `Cache hit: ${cacheRate === undefined ? "unavailable" : `${cacheIncomplete ? "≥" : ""}${formatPercent(cacheRate)}`}`,
-      `History: ${current.state.history} · ${history.complete}/${history.total} reads complete`,
+    const lastRate = last ? timedRate(last.tokens, last.genMs) : undefined
+    const lastRequestRate = last && last.requestMs > 0
+      ? requestRateText(last.tokens, last.requestMs, last.requestApprox)
+      : undefined
+    const lastHint = last
+      ? `${formatTokens(last.tokens)} tokens${
+        lastRequestRate === undefined
+          ? ""
+          : ` · req ${lastRequestRate}${lastRequestRate === "—" ? "" : " tok/s"} · ${formatSeconds(last.requestMs)}`
+      }`
+      : "no completed step yet"
+    const average = current.state.ttftAverage
+    const averageHint = average.steps > 0
+      ? `avg ${formatSeconds(average.totalMs / average.steps)} · ${average.steps} steps`
+      : ""
+    const ttft = current.ttft
+    const ttftHint = ttft
+      ? [current.ttftPending ? "waiting for first token" : "", averageHint].filter(Boolean).join(" · ") || "first-token latency"
+      : "no timing samples"
+    const cache = cacheSummary()
+    const sessionRate = requestRateLabel(current.totals)
+    return [
+      {
+        key: "live",
+        label: "LIVE TPS",
+        value: current.liveRate === undefined ? "—" : `~${formatRate(current.liveRate)} tok/s`,
+        hint: current.liveRate === undefined
+          ? current.state.running ? "streaming · rate pending" : "no active generation"
+          : `${formatTokens(current.liveTokens)} tokens · ${props.options.liveWindowMs / 1_000}s window`,
+        tone: current.liveRate === undefined ? "muted" : "accent",
+      },
+      {
+        key: "last",
+        label: "LAST GENERATION",
+        value: lastRate === undefined ? "—" : `${formatRate(lastRate)} tok/s`,
+        hint: lastHint,
+        tone: lastRate === undefined ? "muted" : "default",
+      },
+      {
+        key: "session",
+        label: "SESSION REQUEST",
+        value: sessionRate,
+        hint: requestDetailLabel(current.totals, true),
+        tone: sessionRate === "—" ? "muted" : "default",
+      },
+      {
+        key: "ttft",
+        label: "TTFT",
+        value: ttft === undefined
+          ? "—"
+          : `${ttft.approx || ttft.longWait ? "~" : ""}${formatSeconds(ttft.ms)}${current.ttftPending ? "…" : ""}`,
+        hint: ttftHint,
+        tone: ttft === undefined ? "muted" : current.ttftPending ? "accent" : ttft.longWait ? "warning" : "default",
+      },
+      {
+        key: "cache",
+        label: "CACHE HIT",
+        value: cache.rate === undefined ? "—" : `${cache.incomplete ? "≥" : ""}${formatPercent(cache.rate)}`,
+        hint: cache.rate === undefined
+          ? "unavailable"
+          : cache.incomplete ? "lower bound · incomplete" : "cache read / prompt tokens",
+        tone: cache.rate === undefined ? "muted" : "default",
+      },
+      {
+        key: "runtime",
+        label: "RUN TIME",
+        value: formatCompactDuration(current.runMs),
+        hint: `model ${formatCompactDuration(current.modelRunMs)} · tools ${formatCompactDuration(current.toolRunMs)}`,
+        tone: "default",
+      },
     ]
-    if (current.totals.steps > 0) {
-      rows.push("Request throughput includes first-token wait. ~ uses step settlement when the stream end is missing.")
+  })
+  const tileRows = createMemo(() => {
+    const all = tiles()
+    const count = columns()
+    const rows: Array<Array<StatTileModel | undefined>> = []
+    for (let index = 0; index < all.length; index += count) {
+      const row: Array<StatTileModel | undefined> = all.slice(index, index + count)
+      while (row.length < count) row.push(undefined)
+      rows.push(row)
     }
-    if (current.state.historyReason === "history-limit") {
-      rows.push(`Backfill limit: ${formatExactNumber(BACKFILL_LIMIT)} assistant messages per session.`)
-    }
-
-    const models = modelRows()
-    if (models.length > 1) {
-      rows.push("", "Models (request throughput):")
-      for (const { key, totals } of models) {
-        rows.push(`  ${key}: ${sessionRequestLine(totals)}`)
-      }
-    }
-
-    const recentSteps = steps()
-    if (recentSteps.length > 0) {
-      rows.push("", "Recent steps:")
-      for (const step of recentSteps) {
-        const generation = timedRate(step.tokens, step.genMs)
-        const request = requestRateText(step.tokens, step.requestMs, step.requestApprox)
-        const genTime = step.genMs === undefined ? "" : ` · gen ${formatCompactDuration(step.genMs)}`
-        rows.push(`  TPS ${formatRate(generation)} · req ${request} · ${formatTokens(step.tokens)} tokens${genTime}${step.model ? ` · ${step.model}` : ""}`)
-      }
-    }
-
-    rows.push("", "Run /tps to open this panel. Press Escape to close.")
     return rows
+  })
+  const historyInfo = createMemo(() => {
+    const state = view().state
+    return {
+      status: state.history,
+      color: historyStatusColor(props.context.theme, state.history),
+      detail: `${state.historyProgress.complete}/${state.historyProgress.total} reads complete`,
+      reason: state.historyReason === "history-limit"
+        ? `Backfill limit: ${formatExactNumber(BACKFILL_LIMIT)} assistant messages per session.`
+        : undefined,
+    }
+  })
+  const stepRows = createMemo(() => {
+    const palette = modelPalette()
+    return steps().map((step) => {
+      const model = step.model ?? UNKNOWN_MODEL
+      const generation = timedRate(step.tokens, step.genMs)
+      const request = requestRateText(step.tokens, step.requestMs, step.requestApprox)
+      return {
+        key: `${step.sessionID ?? ""}:${step.id}`,
+        color: palette.get(model) ?? props.context.theme.text.muted,
+        tps: formatRate(generation),
+        hasTps: generation !== undefined,
+        req: request,
+        tokens: formatTokens(step.tokens),
+        gen: step.genMs === undefined ? "—" : formatCompactDuration(step.genMs),
+        model,
+      }
+    })
   })
 
   return (
-    <scrollbox>
-      <text fg={props.context.theme.text.base}>{lines().join("\n")}</text>
-    </scrollbox>
+    <box width="100%" height="100%" flexDirection="column" backgroundColor={surface()}>
+      <box
+        flexDirection="row"
+        alignItems="center"
+        gap={1}
+        flexShrink={0}
+        paddingLeft={gutter()}
+        paddingRight={gutter()}
+        paddingTop={1}
+      >
+        <text
+          fg={props.context.theme.hue.accent[400]}
+          attributes={TextAttributes.BOLD}
+          wrapMode="none"
+          flexShrink={0}
+        >
+          TPS
+        </text>
+        <text
+          fg={props.context.theme.text.muted}
+          wrapMode="none"
+          truncate
+          flexGrow={1}
+          minWidth={0}
+        >
+          {props.options.includeSubagents && view().state.descendantCount > 0
+            ? `session statistics · ${view().state.descendantCount} subagents`
+            : "session statistics"}
+        </text>
+        <Show when={view().state.running}>
+          <text
+            fg={props.context.theme.text.feedback.success.base}
+            wrapMode="none"
+            flexShrink={0}
+          >
+            ● live
+          </text>
+        </Show>
+      </box>
+
+      <scrollbox flexGrow={1} minHeight={0} horizontalScrollbarOptions={{ visible: false }}>
+        <box
+          flexDirection="column"
+          gap={1}
+          paddingLeft={gutter()}
+          paddingRight={gutter()}
+          paddingTop={1}
+          paddingBottom={1}
+        >
+          <box flexDirection="column" gap={1} flexShrink={0}>
+            <For each={tileRows()}>
+              {(row) => (
+                <box flexDirection="row" gap={1} alignItems="stretch" flexShrink={0}>
+                  <For each={row}>
+                    {(tile) => tile ? (
+                      <StatTile
+                        theme={props.context.theme}
+                        label={tile.label}
+                        value={tile.value}
+                        hint={tile.hint}
+                        tone={tile.tone}
+                      />
+                    ) : (
+                      <box flexGrow={1} flexBasis={0} minWidth={0} />
+                    )}
+                  </For>
+                </box>
+              )}
+            </For>
+          </box>
+
+          <box
+            flexShrink={0}
+            flexDirection="column"
+            backgroundColor={props.context.theme.background.raised.high}
+            border={["top"]}
+            borderColor={props.context.theme.border.base}
+            paddingLeft={1}
+            paddingRight={1}
+          >
+            <box flexDirection="row" gap={1} alignItems="flex-start">
+              <text
+                fg={props.context.theme.text.muted}
+                attributes={TextAttributes.BOLD}
+                wrapMode="none"
+                flexShrink={0}
+              >
+                HISTORY
+              </text>
+              <text
+                fg={historyInfo().color}
+                attributes={TextAttributes.BOLD}
+                wrapMode="none"
+                flexShrink={0}
+              >
+                ● {historyInfo().status}
+              </text>
+              <text
+                fg={props.context.theme.text.muted}
+                wrapMode="word"
+                flexGrow={1}
+                minWidth={0}
+              >
+                {historyInfo().detail}
+              </text>
+            </box>
+            <Show when={historyInfo().reason}>
+              <text fg={props.context.theme.text.faint} wrapMode="word">
+                {historyInfo().reason}
+              </text>
+            </Show>
+          </box>
+
+          <Show when={modelItems().length > 1}>
+            <box flexDirection="column" flexShrink={0}>
+              <box flexDirection="row" gap={1} alignItems="center">
+                <text
+                  fg={props.context.theme.text.muted}
+                  attributes={TextAttributes.BOLD}
+                  wrapMode="none"
+                >
+                  MODELS
+                </text>
+                <text fg={props.context.theme.text.faint} wrapMode="none">
+                  request throughput
+                </text>
+              </box>
+              <For each={modelItems()}>
+                {(item) => (
+                  <box flexDirection="row" gap={1} alignItems="flex-start" flexShrink={0}>
+                    <text fg={item.color} wrapMode="none" flexShrink={0}>
+                      ●
+                    </text>
+                    <box flexDirection="column" flexGrow={1} minWidth={0}>
+                      <text fg={props.context.theme.text.base} wrapMode="none" truncate>
+                        {item.key}
+                      </text>
+                      <text fg={props.context.theme.text.muted} wrapMode="none" truncate>
+                        {item.detail}
+                      </text>
+                    </box>
+                    <text
+                      fg={item.timed ? props.context.theme.text.base : props.context.theme.text.faint}
+                      attributes={item.timed ? TextAttributes.BOLD : 0}
+                      wrapMode="none"
+                      flexShrink={0}
+                    >
+                      {item.rate}
+                    </text>
+                  </box>
+                )}
+              </For>
+            </box>
+          </Show>
+
+          <box flexDirection="column" flexShrink={0}>
+            <box flexDirection="row" gap={1} alignItems="center">
+              <text
+                fg={props.context.theme.text.muted}
+                attributes={TextAttributes.BOLD}
+                wrapMode="none"
+              >
+                RECENT STEPS
+              </text>
+              <text fg={props.context.theme.text.faint} wrapMode="none">
+                newest first
+              </text>
+            </box>
+            <Show
+              when={stepRows().length > 0}
+              fallback={
+                <text fg={props.context.theme.text.muted} wrapMode="none">
+                  No timed steps yet.
+                </text>
+              }
+            >
+              <box flexDirection="row" gap={1} flexShrink={0}>
+                <box width={1} flexShrink={0} />
+                <text
+                  fg={props.context.theme.text.faint}
+                  width={6}
+                  textAlign="right"
+                  wrapMode="none"
+                  flexShrink={0}
+                >
+                  TPS
+                </text>
+                <text
+                  fg={props.context.theme.text.faint}
+                  width={6}
+                  textAlign="right"
+                  wrapMode="none"
+                  flexShrink={0}
+                >
+                  REQ
+                </text>
+                <text
+                  fg={props.context.theme.text.faint}
+                  width={6}
+                  textAlign="right"
+                  wrapMode="none"
+                  flexShrink={0}
+                >
+                  TOKENS
+                </text>
+                <text
+                  fg={props.context.theme.text.faint}
+                  width={6}
+                  textAlign="right"
+                  wrapMode="none"
+                  flexShrink={0}
+                >
+                  GEN
+                </text>
+                <text
+                  fg={props.context.theme.text.faint}
+                  wrapMode="none"
+                  truncate
+                  flexGrow={1}
+                  minWidth={0}
+                >
+                  MODEL
+                </text>
+              </box>
+              <For each={stepRows()}>
+                {(row) => (
+                  <box flexDirection="row" gap={1} alignItems="flex-start" flexShrink={0}>
+                    <text fg={row.color} width={1} wrapMode="none" flexShrink={0}>
+                      ●
+                    </text>
+                    <text
+                      fg={row.hasTps ? props.context.theme.text.base : props.context.theme.text.faint}
+                      attributes={row.hasTps ? TextAttributes.BOLD : 0}
+                      width={6}
+                      textAlign="right"
+                      wrapMode="none"
+                      flexShrink={0}
+                    >
+                      {row.tps}
+                    </text>
+                    <text
+                      fg={row.req === "—" ? props.context.theme.text.faint : props.context.theme.text.base}
+                      width={6}
+                      textAlign="right"
+                      wrapMode="none"
+                      flexShrink={0}
+                    >
+                      {row.req}
+                    </text>
+                    <text
+                      fg={props.context.theme.text.muted}
+                      width={6}
+                      textAlign="right"
+                      wrapMode="none"
+                      flexShrink={0}
+                    >
+                      {row.tokens}
+                    </text>
+                    <text
+                      fg={props.context.theme.text.muted}
+                      width={6}
+                      textAlign="right"
+                      wrapMode="none"
+                      flexShrink={0}
+                    >
+                      {row.gen}
+                    </text>
+                    <text
+                      fg={props.context.theme.text.muted}
+                      wrapMode="none"
+                      truncate
+                      flexGrow={1}
+                      minWidth={0}
+                    >
+                      {row.model}
+                    </text>
+                  </box>
+                )}
+              </For>
+            </Show>
+          </box>
+
+          <Show when={view().totals.steps > 0}>
+            <text
+              fg={props.context.theme.text.muted}
+              wrapMode="word"
+              flexShrink={0}
+            >
+              Request throughput includes first-token wait. ~ uses step settlement when the stream end is missing.
+            </text>
+          </Show>
+        </box>
+      </scrollbox>
+
+      <box
+        flexShrink={0}
+        flexDirection="row"
+        alignItems="center"
+        gap={1}
+        border={["top"]}
+        borderColor={props.context.theme.border.base}
+        paddingLeft={gutter()}
+        paddingRight={gutter()}
+        paddingTop={1}
+        paddingBottom={1}
+      >
+        <text
+          fg={props.context.theme.text.base}
+          bg={props.context.theme.background.raised.max}
+          attributes={TextAttributes.BOLD}
+          wrapMode="none"
+        >
+          {" Esc "}
+        </text>
+        <text fg={props.context.theme.text.muted} wrapMode="none">
+          close
+        </text>
+      </box>
+    </box>
   )
 }
 
