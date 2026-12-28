@@ -15,7 +15,7 @@ Live and previous-step generation TPS, session request throughput, run time and 
 ### TUI support
 
 - The prompt footer shows live or previous-step generation TPS, session request throughput, run time and TTFT. OpenCode shows the cache percentage in its own status area.
-- Run `/tps` or choose **TPS: Open details** from the command palette for model stats, cache hit rate and recent steps.
+- Run `/tps` or choose **TPS: Open details** from the command palette for model stats, cache hit rate and recent steps; press `Esc` while the panel is focused to close it.
 - The TUI shares Desktop's event tracker and pages through up to **2,000 assistant messages per session** (10 pages of up to 200). Subagent descendants are included by default. The footer and `/tps` show `partial` when the limit leaves more history unread, and `failed` if the read fails; both mean the totals can be incomplete.
 - TUI options are configured in the plugin entry: `countReasoning`, `includeSubagents`, `liveWindowMs` (`1000`, `2000`, `3000` or `5000`) and `longWaitMs` (`5000`, `10000`, `15000` or `30000`). Desktop's native settings page remains available for its GUI preferences.
 
@@ -227,7 +227,7 @@ Session request throughput (`req avg`) counts a successful retry once using that
 ### TUI 支持
 
 - 提示栏显示实时或上一轮生成 TPS、会话请求吞吐、运行时间和 TTFT。缓存百分比由 OpenCode 自带的状态栏显示。
-- 输入 `/tps`，或在命令面板选择 **TPS: Open details**，打开包含模型统计、缓存命中率和最近步骤的详情面板。
+- 输入 `/tps`，或在命令面板选择 **TPS: Open details**，打开包含模型统计、缓存命中率和最近步骤的详情面板；面板聚焦时按 `Esc` 关闭。
 - TUI 与 Desktop 共用事件 tracker，默认聚合 subagent 后代会话。TUI **每个会话最多回填 2,000 条 assistant 消息**（最多 10 页，每页最多 200 条）；达到上限后还有更早历史时，提示栏和 `/tps` 详情显示 `partial`，读取失败时显示 `failed`，两者都表示统计可能不完整。
 - TUI 可在插件配置项中设置 `countReasoning`、`includeSubagents`、`liveWindowMs`（`1000`、`2000`、`3000` 或 `5000`）和 `longWaitMs`（`5000`、`10000`、`15000` 或 `30000`）。Desktop 的 GUI 偏好仍可在原生设置页中配置。
 

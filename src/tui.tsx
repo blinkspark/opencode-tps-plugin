@@ -2,6 +2,7 @@
 
 import { Show, batch, createComputed, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
 import { Plugin } from "@opencode/plugin/tui"
+import type { PanelInput } from "@opencode/plugin/tui/context"
 import type { Context } from "@opencode/plugin/tui/plugin"
 import {
   HISTORY_PAGE_LIMIT,
@@ -284,11 +285,23 @@ function TpsStatus(props: {
 
 function TpsDetails(props: {
   context: Context
+  panel: PanelInput
   serverID: string
   sessionID: string
   options: ReturnType<typeof readOptions>
 }) {
   const view = useSessionView(props.context, props.serverID, props.sessionID, props.options)
+  props.context.keymap.layer(() => ({
+    commands: [
+      {
+        id: `${PANEL_ID}.close`,
+        title: "Close TPS details",
+        group: "TPS",
+        bind: "escape",
+        run: () => props.panel.close(),
+      },
+    ],
+  }))
   const steps = createMemo(() => [...view().state.entries.values()]
     .sort((left, right) => right.at - left.at)
     .slice(0, 8))
@@ -380,7 +393,9 @@ export default Plugin.define({
       append: "session.panel",
       render: (panel) => (
         <Show when={panel.name === PANEL_ID && panel.sessionID} keyed>
-          {(sessionID) => <TpsDetails context={context} serverID={serverID} sessionID={sessionID} options={options} />}
+          {(sessionID) => (
+            <TpsDetails context={context} panel={panel} serverID={serverID} sessionID={sessionID} options={options} />
+          )}
         </Show>
       ),
     })
