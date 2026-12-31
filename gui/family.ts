@@ -199,7 +199,7 @@ export function watchFamily(ctx: WindowContext, globals: StoreValue<GlobalPrefer
   }
 
   tracker.configure(preferences)
-  Sessions.RoutedChanged.Connect(route)
+  Sessions.RoutedChanged.Connect(() => route(Sessions.Routed()))
   Sessions.Changed.Connect((session) => {
     const eventSource = sources.get(session.serverId)
     if (eventSource) tracker.reconcileActivity(session.serverId, session.id, eventSource.source)
